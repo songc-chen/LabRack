@@ -69,3 +69,11 @@ DEV_DIR="${LABRACK_DEV_DIR:-${LABGPU_DEV_DIR:-/dev}}"
 for idx in "${GPU_INDICES[@]}"; do
     setfacl -m "u:${JOB_USER}:rw" "${DEV_DIR}/nvidia${idx}"
 done
+
+# Grant matching ACLs on NVIDIA control devices so Slurm GPU jobs continue to
+# work when NVreg_DeviceFileMode=0660 / NVreg_DeviceFileGID=gpu-monitor is active.
+for ctrl in nvidiactl nvidia-uvm nvidia-uvm-tools nvidia-modeset; do
+    if [ -e "${DEV_DIR}/${ctrl}" ]; then
+        setfacl -m "u:${JOB_USER}:rw" "${DEV_DIR}/${ctrl}" || true
+    fi
+done

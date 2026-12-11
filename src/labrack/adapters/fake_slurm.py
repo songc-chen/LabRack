@@ -549,7 +549,15 @@ class FakeSlurmAdapter:
 
     def validate_path(self, node_id: str, local_username: str, path: str) -> bool:
         self._ensure_reachable(node_id)
+        if (node_id, local_username, path) in self._existing_paths:
+            return True
         if self._allow_all_paths:
-            return bool(path)
-        return (node_id, local_username, path) in self._existing_paths
+            normalized = path.strip()
+            if not normalized:
+                return False
+            # Reject obvious non-existent sentinel paths in demo mode unless explicitly registered
+            if normalized.startswith(("/missing", "/nonexistent", "/does-not-exist")):
+                return False
+            return True
+        return False
 

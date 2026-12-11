@@ -6,15 +6,37 @@
 # MaxSubmitJobsPerUser cap, and (optionally) native Exclusive Reservations.
 #
 # Usage:
-#   bash scripts/smoke_test_pilot.sh [--with-admin-tests]
+#   bash scripts/smoke_test_pilot.sh [--with-admin-tests] [--as-user <regular-user>]
 
 set -euo pipefail
 export LC_ALL=C
 
 WITH_ADMIN=0
-if [ "${1:-}" = "--with-admin-tests" ]; then
-    WITH_ADMIN=1
-fi
+AS_USER=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --with-admin-tests)
+            WITH_ADMIN=1
+            shift
+            ;;
+        --as-user)
+            if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+                echo "Error: --as-user requires a username" >&2
+                exit 2
+            fi
+            AS_USER="$2"
+            shift 2
+            ;;
+        -h|--help)
+            sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "Error: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
 
 PASS=0
 FAIL=0
@@ -51,8 +73,24 @@ if [ "$(id -u)" -ne 0 ]; then
     else
         pass "T1b: regular user rejected from self-submitting --qos=priority"
     fi
+elif [ -n "${AS_USER}" ]; then
+    if ! id "${AS_USER}" >/dev/null 2>&1; then
+        fail "T1b: --as-user '${AS_USER}' does not exist"
+    else
+        if command -v runuser >/dev/null 2>&1; then
+            if runuser -u "${AS_USER}" -- sbatch --qos=priority --time=00:01:00 --wrap="hostname" >/dev/null 2>&1; then
+                fail "T1b: regular user '${AS_USER}' unexpectedly allowed to self-submit --qos=priority"
+            else
+                pass "T1b: regular user '${AS_USER}' rejected from self-submitting --qos=priority"
+            fi
+        elif su -s /bin/bash "${AS_USER}" -c 'sbatch --qos=priority --time=00:01:00 --wrap="hostname"' >/dev/null 2>&1; then
+            fail "T1b: regular user '${AS_USER}' unexpectedly allowed to self-submit --qos=priority"
+        else
+            pass "T1b: regular user '${AS_USER}' rejected from self-submitting --qos=priority"
+        fi
+    fi
 else
-    skip "T1b: skipped priority self-submit check (running as root)"
+    skip "T1b: skipped priority self-submit check (running as root; pass --as-user <user> to test non-admin rejection)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -168,7 +206,11 @@ if [ "${WITH_ADMIN}" -eq 1 ]; then
     RES_NAME="smoke_res_$(date +%s)"
     ME="$(id -un)"
     HOST_SHORT="$(hostname -s)"
-    if sudo scontrol create reservation \
+    SCONTROL_ADMIN=(scontrol)
+    if [ "$(id -u)" -ne 0 ]; then
+        SCONTROL_ADMIN=(sudo scontrol)
+    fi
+    if "${SCONTROL_ADMIN[@]}" create reservation \
         ReservationName="${RES_NAME}" \
         StartTime=now \
         Duration=00:05:00 \
@@ -178,7 +220,7 @@ if [ "${WITH_ADMIN}" -eq 1 ]; then
         Flags=IGNORE_JOBS >/dev/null 2>&1; then
         RES_OUT="$(srun --reservation="${RES_NAME}" --gres=gpu:1 --cpus-per-task=2 --mem=2G --time=00:01:00 \
             bash -c 'echo RES_OK' 2>/dev/null || true)"
-        sudo scontrol delete ReservationName="${RES_NAME}" >/dev/null 2>&1 || true
+        "${SCONTROL_ADMIN[@]}" delete ReservationName="${RES_NAME}" >/dev/null 2>&1 || true
         if [ "${RES_OUT}" = "RES_OK" ]; then
             pass "T7: native partial-GPU Exclusive Reservation (Flags=IGNORE_JOBS) created, used, and early-released"
         else

@@ -108,3 +108,13 @@ for idx in "${GPU_INDICES[@]}"; do
     fi
     setfacl -x "u:${JOB_USER}" "${DEV_DIR}/nvidia${idx}" || true
 done
+
+# Revoke NVIDIA control-device ACLs only when the user holds no other active
+# RUNNING GPU job on this node.
+if [ "${#HELD_INDICES[@]}" -eq 0 ]; then
+    for ctrl in nvidiactl nvidia-uvm nvidia-uvm-tools nvidia-modeset; do
+        if [ -e "${DEV_DIR}/${ctrl}" ]; then
+            setfacl -x "u:${JOB_USER}" "${DEV_DIR}/${ctrl}" || true
+        fi
+    done
+fi

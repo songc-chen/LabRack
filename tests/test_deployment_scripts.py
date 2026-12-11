@@ -71,6 +71,7 @@ def _run_acl_script(
     squeue_exit: int = 0,
     scontrol_by_jid: Optional[Dict[str, str]] = None,
     include_squeue_in_path: bool = True,
+    include_ctrl_devs: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Execute prolog_gpu_acl.sh or epilog_gpu_acl.sh in an isolated temp harness."""
     bash_script_path = _to_bash_path(script_path)
@@ -105,6 +106,7 @@ touch "$WORK_TMP/setfacl.log"
 for i in 0 1 2 3; do
     touch "$WORK_TMP/dev/nvidia$i"
 done
+{("touch \"$WORK_TMP/dev/nvidiactl\" \"$WORK_TMP/dev/nvidia-uvm\" \"$WORK_TMP/dev/nvidia-uvm-tools\" \"$WORK_TMP/dev/nvidia-modeset\"" if include_ctrl_devs else "")}
 
 cat <<'EOF' > "$WORK_TMP/bin/setfacl"
 #!/usr/bin/env bash
@@ -357,6 +359,49 @@ def test_epilog_gpu_acl_preserves_other_running_jobs_including_ranges_and_fails_
     assert logs_bad == []
 
 
+@requires_bash
+def test_prolog_and_epilog_manage_nvidia_control_device_acls() -> None:
+    prolog = SCRIPTS_DIR / "slurm" / "prolog_gpu_acl.sh"
+    epilog = SCRIPTS_DIR / "slurm" / "epilog_gpu_acl.sh"
+
+    # Prolog grants allocated GPU + existing NVIDIA control devices
+    proc_grant, logs_grant = _run_acl_script(
+        prolog,
+        env={"SLURM_JOB_USER": "alice", "SLURM_JOB_GPUS": "1"},
+        include_ctrl_devs=True,
+    )
+    assert proc_grant.returncode == 0, proc_grant.stderr
+    granted_devs = [ln.rsplit("/", 1)[-1] for ln in logs_grant]
+    assert granted_devs == ["nvidia1", "nvidiactl", "nvidia-uvm", "nvidia-uvm-tools", "nvidia-modeset"]
+    assert all(ln.startswith("-m u:alice:rw ") for ln in logs_grant)
+
+    # Epilog preserves control devices while another RUNNING GPU job of alice exists
+    proc_keep, logs_keep = _run_acl_script(
+        epilog,
+        env={"SLURM_JOB_USER": "alice", "SLURM_JOB_ID": "201", "SLURM_JOB_GPUS": "1"},
+        squeue_stdout="201\n202\n",
+        scontrol_by_jid={
+            "202": "JobId=202 UserId=alice(1001) JobState=RUNNING GRES_IDX=gpu:rtx6000ada:1(IDX:0)",
+        },
+        include_ctrl_devs=True,
+    )
+    assert proc_keep.returncode == 0, proc_keep.stderr
+    kept_revoked = [ln.rsplit("/", 1)[-1] for ln in logs_keep]
+    assert kept_revoked == ["nvidia1"]
+
+    # Epilog revokes control devices once alice holds no other active GPU job
+    proc_clear, logs_clear = _run_acl_script(
+        epilog,
+        env={"SLURM_JOB_USER": "alice", "SLURM_JOB_ID": "202", "SLURM_JOB_GPUS": "0"},
+        squeue_stdout="202\n",
+        include_ctrl_devs=True,
+    )
+    assert proc_clear.returncode == 0, proc_clear.stderr
+    cleared_devs = [ln.rsplit("/", 1)[-1] for ln in logs_clear]
+    assert cleared_devs == ["nvidia0", "nvidiactl", "nvidia-uvm", "nvidia-uvm-tools", "nvidia-modeset"]
+    assert all(ln.startswith("-x u:alice ") for ln in logs_clear)
+
+
 # ---------------------------------------------------------------------------
 # 3. Static/config validation of templates, examples, and documentation
 # ---------------------------------------------------------------------------
@@ -553,6 +598,8 @@ def test_build_slurm_2311_dry_run_and_skip_slurm_apt() -> None:
     assert "/etc/modprobe.d/nvidia-labrack.conf" in setup_src
     assert "NVreg_DeviceFileGID=" in setup_src
     assert "NVreg_DeviceFileMode=0660" in setup_src
+    assert "update-initramfs -u" in setup_src
+    assert "/proc/driver/nvidia/params" in setup_src
     assert "systemctl enable --now labrack-gpu-perms.service" in setup_src
     assert "ln -sf /opt/labrack/.venv/bin/labrack /usr/local/bin/labrack" in setup_src
     assert "ln -sf /opt/labrack/.venv/bin/lab /usr/local/bin/lab" in setup_src
@@ -560,5 +607,23 @@ def test_build_slurm_2311_dry_run_and_skip_slurm_apt() -> None:
     assert setup_src.index("systemctl enable --now slurmctld") < setup_src.index(
         "sacctmgr -i modify qos dev set MaxTRESPerJob=gres/gpu=1"
     )
+
+    smoke_sh = _to_bash_path(SCRIPTS_DIR / "smoke_test_pilot.sh")
+    smoke_help = _run_bash(f"bash {shlex.quote(smoke_sh)} --help")
+    assert smoke_help.returncode == 0
+    assert "--as-user" in smoke_help.stdout
+    smoke_bad = _run_bash(f"bash {shlex.quote(smoke_sh)} --as-user")
+    assert smoke_bad.returncode == 2
+
+
+def test_fake_slurm_demo_rejects_missing_sentinel_paths() -> None:
+    from labrack.adapters.fake_slurm import FakeSlurmAdapter
+
+    adapter = FakeSlurmAdapter(allow_all_paths=True)
+    assert adapter.validate_path("node-1", "alice", "/home/alice/project") is True
+    assert adapter.validate_path("node-1", "alice", "/missing/l3") is False
+    assert adapter.validate_path("node-1", "alice", "/nonexistent/work") is False
+    adapter.register_path("node-1", "alice", "/missing/l3")
+    assert adapter.validate_path("node-1", "alice", "/missing/l3") is True
 
 

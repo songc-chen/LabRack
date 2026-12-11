@@ -155,7 +155,12 @@ ALLOC_MEM_MB=$(( REAL_MEM_MB - RESERVE_MEM_MB ))
 if [ "${ALLOC_MEM_MB}" -lt 1024 ]; then ALLOC_MEM_MB=1024; fi
 
 # ~80% of allocatable CPU/RAM divided by GPU count (~20% elastic headroom at full GPU occupancy)
+# Align DefCpuPerGPU down to a whole physical core multiple when SMT (ThreadsPerCore > 1) is enabled
+# so CR_Core_Memory does not unexpectedly round odd logical-CPU requests up by one thread.
 DEF_CPU_PER_GPU=$(( ALLOC_CPUS * 80 / 100 / GPU_COUNT ))
+if [ "${THREADS_PER_CORE}" -gt 1 ] && [ "${DEF_CPU_PER_GPU}" -ge "${THREADS_PER_CORE}" ]; then
+    DEF_CPU_PER_GPU=$(( (DEF_CPU_PER_GPU / THREADS_PER_CORE) * THREADS_PER_CORE ))
+fi
 if [ "${DEF_CPU_PER_GPU}" -lt 1 ]; then DEF_CPU_PER_GPU=1; fi
 DEF_MEM_PER_GPU_MB=$(( ALLOC_MEM_MB * 80 / 100 / GPU_COUNT ))
 if [ "${DEF_MEM_PER_GPU_MB}" -lt 1024 ]; then DEF_MEM_PER_GPU_MB=1024; fi
@@ -446,6 +451,10 @@ cat > /etc/modprobe.d/nvidia-labrack.conf <<EOF
 options nvidia NVreg_DeviceFileGID=${GPU_MONITOR_GID} NVreg_DeviceFileMode=0660
 EOF
 chmod 644 /etc/modprobe.d/nvidia-labrack.conf
+if command -v update-initramfs >/dev/null 2>&1; then
+    echo "==> Updating initramfs so /etc/modprobe.d/nvidia-labrack.conf takes effect on reboot..."
+    update-initramfs -u || true
+fi
 
 printf '%s\n' "${UDEV_RULE_CONTENT}" > /etc/udev/rules.d/99-labrack-permissions.rules
 chmod 644 /etc/udev/rules.d/99-labrack-permissions.rules
@@ -572,4 +581,15 @@ sinfo -N -l
 echo ""
 sacctmgr show qos format=Name%10,Priority%8,MaxWall%12,MaxJobsPU%10,MaxSubmitPU%12,MaxTRES%16
 echo ""
+if [ -r /proc/driver/nvidia/params ]; then
+    LOADED_DEV_MODE="$(awk '/^DeviceFileMode:/ {print $2}' /proc/driver/nvidia/params 2>/dev/null || true)"
+    LOADED_DEV_GID="$(awk '/^DeviceFileGID:/ {print $2}' /proc/driver/nvidia/params 2>/dev/null || true)"
+    if [ "${LOADED_DEV_MODE}" != "432" ] || [ "${LOADED_DEV_GID}" != "${GPU_MONITOR_GID}" ]; then
+        echo "WARNING: Loaded NVIDIA kernel module still reports DeviceFileMode=${LOADED_DEV_MODE:-unknown} DeviceFileGID=${LOADED_DEV_GID:-unknown}"
+        echo "         (expected DeviceFileMode=432 [octal 0660] DeviceFileGID=${GPU_MONITOR_GID})."
+        echo "         Reboot the workstation in a maintenance window so /etc/modprobe.d/nvidia-labrack.conf"
+        echo "         takes effect and root nvidia-smi/nvidia-modprobe calls never drift /dev/nvidia* back to 0666."
+        echo ""
+    fi
+fi
 echo "Pilot setup completed cleanly. Next: run scripts/smoke_test_pilot.sh"
