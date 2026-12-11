@@ -1,0 +1,41 @@
+# systemd unit for the central LabRack Thin Helper Layer web/API service.
+#
+# Install to: /etc/systemd/system/labrack-helper.service
+# Enable:     sudo systemctl daemon-reload && sudo systemctl enable --now labrack-helper
+#
+# Prerequisites:
+#   1. Dedicated non-root service account `labrack` (`useradd -r -s /usr/sbin/nologin labrack`)
+#   2. Persistent state dir `/var/lib/labrack` owned by `labrack:labrack`
+#   3. Fleet config at `/etc/labrack/fleet.yaml`
+#   4. Secret env file `/etc/labrack/helper.env` (`chmod 0640`, owned by `root:labrack`)
+#      containing LABRACK_HMAC_SECRET, node agent tokens, and optional notifier secrets.
+
+[Unit]
+Description=LabRack Thin Helper Layer (Web Dashboard, API & Fairshare/Patrol Loop)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=labrack
+Group=labrack
+WorkingDirectory=/opt/labrack
+StateDirectory=labrack
+EnvironmentFile=/etc/labrack/helper.env
+# Alternative if invoking via uv directly:
+# ExecStart=/usr/local/bin/uv run --no-sync python -m labgpu --config /etc/labrack/fleet.yaml --host 0.0.0.0 --port 8000
+ExecStart=/opt/labrack/.venv/bin/python -m labgpu --config /etc/labrack/fleet.yaml --host 0.0.0.0 --port 8000
+Restart=on-failure
+RestartSec=5
+
+# Service hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/labrack
+LockPersonality=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target

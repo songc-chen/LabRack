@@ -1,0 +1,146 @@
+/*
+ * Tailwind v4 + shadcn/ui theme bridge.
+ * Values live in tokens.css; this file only maps them to shadcn/Tailwind names,
+ * so editing a token restyles legacy classes and shadcn components alike.
+ * Dark mode follows the existing data-theme attribute on <html>.
+ */
+
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  --background: var(--bg-canvas);
+  --foreground: var(--text-primary);
+  --card: var(--bg-surface);
+  --card-foreground: var(--text-primary);
+  --popover: var(--bg-surface);
+  --popover-foreground: var(--text-primary);
+  --primary: var(--color-blue-solid);
+  --primary-foreground: #ffffff;
+  --secondary: var(--bg-surface-subtle);
+  --secondary-foreground: var(--text-primary);
+  --muted: var(--bg-surface-subtle);
+  --muted-foreground: var(--text-secondary);
+  --accent: var(--bg-surface-hover);
+  --accent-foreground: var(--text-primary);
+  --destructive: var(--color-red-solid);
+  --border: var(--border-hairline);
+  --input: var(--border-strong);
+  --ring: var(--color-blue-solid);
+  --radius: 12px;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  /* Text hierarchy and surface planes from DESIGN.md */
+  --color-text-secondary: var(--text-secondary);
+  --color-text-tertiary: var(--text-tertiary);
+  --color-surface: var(--bg-surface);
+  --color-surface-subtle: var(--bg-surface-subtle);
+  --color-surface-hover: var(--bg-surface-hover);
+  --color-sidebar-bg: var(--bg-sidebar);
+  --color-header-bg: var(--bg-header);
+  --color-overlay: var(--bg-overlay);
+  --color-hairline: var(--border-hairline);
+  --color-strong: var(--border-strong);
+
+  /* Semantic tones (DESIGN.md "Color semantics"): text-tone-green, bg-tone-green-soft, ... */
+  --color-tone-green: var(--color-green);
+  --color-tone-green-solid: var(--color-green-solid);
+  --color-tone-green-soft: var(--color-green-soft);
+  --color-tone-green-fill: var(--color-green-fill);
+  --color-tone-blue: var(--color-blue);
+  --color-tone-blue-solid: var(--color-blue-solid);
+  --color-tone-blue-soft: var(--color-blue-soft);
+  --color-tone-blue-fill: var(--color-blue-fill);
+  --color-tone-teal: var(--color-teal);
+  --color-tone-teal-solid: var(--color-teal-solid);
+  --color-tone-teal-soft: var(--color-teal-soft);
+  --color-tone-teal-fill: var(--color-teal-fill);
+  --color-tone-purple: var(--color-purple);
+  --color-tone-purple-solid: var(--color-purple-solid);
+  --color-tone-purple-soft: var(--color-purple-soft);
+  --color-tone-purple-fill: var(--color-purple-fill);
+  --color-tone-amber: var(--color-amber);
+  --color-tone-amber-solid: var(--color-amber-solid);
+  --color-tone-amber-soft: var(--color-amber-soft);
+  --color-tone-amber-fill: var(--color-amber-fill);
+  --color-tone-red: var(--color-red);
+  --color-tone-red-solid: var(--color-red-solid);
+  --color-tone-red-soft: var(--color-red-soft);
+  --color-tone-red-fill: var(--color-red-fill);
+  --color-tone-gray: var(--color-gray);
+  --color-tone-gray-soft: var(--color-gray-soft);
+  --color-tone-gray-fill: var(--color-gray-fill);
+
+  /* Resource allocation palette (CPU & RAM ownership) */
+  --color-alloc-gpu-0: var(--alloc-gpu-0);
+  --color-alloc-gpu-1: var(--alloc-gpu-1);
+  --color-alloc-gpu-2: var(--alloc-gpu-2);
+  --color-alloc-gpu-3: var(--alloc-gpu-3);
+  --color-alloc-cpu-0: var(--alloc-cpu-0);
+  --color-alloc-cpu-1: var(--alloc-cpu-1);
+  --color-alloc-cpu-2: var(--alloc-cpu-2);
+  --color-alloc-cpu-3: var(--alloc-cpu-3);
+  --color-alloc-os-stripe: var(--alloc-os-stripe);
+  --color-alloc-os-bg: var(--alloc-os-bg);
+  --color-alloc-free-bg: var(--alloc-free-bg);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 6px);
+  --radius-xl: calc(var(--radius) + 10px);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  :where(button, a, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid var(--color-blue-solid);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+.alloc-os-hatch {
+  background-color: var(--alloc-os-bg);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--alloc-os-stripe) 0,
+    var(--alloc-os-stripe) 2.5px,
+    transparent 2.5px,
+    transparent 5.5px
+  );
+}

@@ -1,0 +1,3 @@
+# Sanitized Slurm gres.conf Example (explicit device nodes; avoids Ubuntu APT NVML build dependency)
+# Example for a 4-GPU workstation:
+NodeName=<HOSTNAME> Name=gpu Type=<GPU_TYPE> File=/dev/nvidia[0-3]

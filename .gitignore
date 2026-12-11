@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.ppk
+*.p12
+secrets/
+config/local.*
+config/*.local.yaml
+config/*.local.yml
+config/*.local.json
+config/*.local.toml
+
+# Logs & Databases
+*.log
+*.sqlite
+*.sqlite3
+*.db
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Frontend dependencies & build output
+node_modules/
+frontend/dist/

@@ -1,0 +1,163 @@
+/* Apple-inspired minimalist design tokens (adaptive Light & Dark mode) */
+
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+    "Segoe UI", Roboto, "Helvetica Neue", "PingFang SC", "Noto Sans SC",
+    sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas,
+    monospace;
+
+  /* Light elevation palette */
+  --bg-canvas: #f5f5f7;
+  --bg-sidebar: rgba(247, 247, 249, 0.88);
+  --bg-surface: #ffffff;
+  --bg-surface-subtle: #f5f5f7;
+  --bg-surface-hover: #f0f1f4;
+  --bg-header: rgba(245, 245, 247, 0.78);
+  --bg-overlay: rgba(15, 23, 42, 0.28);
+
+  --border-hairline: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.14);
+
+  --text-primary: #1d1d1f;
+  --text-secondary: #515154;
+  --text-tertiary: #6e6e73;
+
+  /* Apple system semantic colors */
+  --color-green: #248a3d;
+  --color-green-solid: #34c759;
+  --color-green-soft: rgba(52, 199, 89, 0.13);
+  --color-green-fill: rgba(52, 199, 89, 0.12);
+
+  --color-blue: #0071e3;
+  --color-blue-solid: #007aff;
+  --color-blue-soft: rgba(0, 122, 255, 0.12);
+  --color-blue-fill: rgba(0, 122, 255, 0.13);
+
+  --color-teal: #0b849e;
+  --color-teal-solid: #32ade6;
+  --color-teal-soft: rgba(50, 173, 230, 0.15);
+  --color-teal-fill: rgba(50, 173, 230, 0.16);
+
+  --color-purple: #8944ab;
+  --color-purple-solid: #af52de;
+  --color-purple-soft: rgba(175, 82, 222, 0.13);
+  --color-purple-fill: rgba(175, 82, 222, 0.15);
+
+  --color-amber: #b25000;
+  --color-amber-solid: #ff9500;
+  --color-amber-soft: rgba(255, 149, 0, 0.14);
+  --color-amber-fill: rgba(255, 149, 0, 0.14);
+
+  --color-red: #d70015;
+  --color-red-solid: #ff3b30;
+  --color-red-soft: rgba(255, 59, 48, 0.12);
+  --color-red-fill: rgba(255, 59, 48, 0.13);
+
+  --color-gray: #6e6e73;
+  --color-gray-soft: rgba(142, 142, 147, 0.14);
+  --color-gray-fill: rgba(142, 142, 147, 0.12);
+
+  /* Resource allocation palette (CPU & RAM ownership, WCAG SC 1.4.11 >= 3.0:1) */
+  --alloc-gpu-0: #007aff;
+  --alloc-gpu-1: #0e8fa8;
+  --alloc-gpu-2: #5856d6;
+  --alloc-gpu-3: #3b6ea5;
+  --alloc-cpu-0: #64748b;
+  --alloc-cpu-1: #a66e2e;
+  --alloc-cpu-2: #9d5486;
+  --alloc-cpu-3: #3b8273;
+  --alloc-os-stripe: #7e7e85;
+  --alloc-os-bg: rgba(142, 142, 147, 0.14);
+  --alloc-free-bg: var(--bg-surface-subtle);
+  --alloc-cpu-mix-pct: 22%;
+  --alloc-cpu-mix-hover-pct: 42%;
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 6px 20px rgba(0, 0, 0, 0.03);
+  --shadow-card-hover: 0 4px 14px rgba(0, 0, 0, 0.06),
+    0 12px 28px rgba(0, 0, 0, 0.04);
+  --shadow-drawer: -12px 0 36px rgba(0, 0, 0, 0.12);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.18);
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --radius-xl: 22px;
+  --radius-pill: 999px;
+
+  --sidebar-width: 244px;
+  --header-height: 60px;
+  --content-max-width: 1120px;
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #000000;
+  --bg-sidebar: rgba(22, 22, 24, 0.9);
+  --bg-surface: #1c1c1e;
+  --bg-surface-subtle: #262629;
+  --bg-surface-hover: #2c2c2e;
+  --bg-header: rgba(16, 16, 18, 0.78);
+  --bg-overlay: rgba(0, 0, 0, 0.62);
+
+  --border-hairline: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.17);
+
+  --text-primary: #f5f5f7;
+  --text-secondary: #aeaeb2;
+  --text-tertiary: #8e8e93;
+
+  --color-green: #30d158;
+  --color-green-solid: #30d158;
+  --color-green-soft: rgba(48, 209, 88, 0.16);
+  --color-green-fill: rgba(48, 209, 88, 0.14);
+
+  --color-blue: #409cff;
+  --color-blue-solid: #0a84ff;
+  --color-blue-soft: rgba(10, 132, 255, 0.18);
+  --color-blue-fill: rgba(10, 132, 255, 0.18);
+
+  --color-teal: #64d2ff;
+  --color-teal-solid: #64d2ff;
+  --color-teal-soft: rgba(100, 210, 255, 0.16);
+  --color-teal-fill: rgba(100, 210, 255, 0.17);
+
+  --color-purple: #da8fff;
+  --color-purple-solid: #bf5af2;
+  --color-purple-soft: rgba(191, 90, 242, 0.18);
+  --color-purple-fill: rgba(191, 90, 242, 0.18);
+
+  --color-amber: #ffd426;
+  --color-amber-solid: #ff9f0a;
+  --color-amber-soft: rgba(255, 159, 10, 0.18);
+  --color-amber-fill: rgba(255, 159, 10, 0.16);
+
+  --color-red: #ff6961;
+  --color-red-solid: #ff453a;
+  --color-red-soft: rgba(255, 69, 58, 0.18);
+  --color-red-fill: rgba(255, 69, 58, 0.16);
+
+  --color-gray: #98989d;
+  --color-gray-soft: rgba(142, 142, 147, 0.18);
+  --color-gray-fill: rgba(142, 142, 147, 0.16);
+
+  /* Resource allocation palette (Dark mode, WCAG SC 1.4.11 >= 3.0:1) */
+  --alloc-gpu-0: #0a84ff;
+  --alloc-gpu-1: #5ac8fa;
+  --alloc-gpu-2: #7d7aff;
+  --alloc-gpu-3: #6ba3e0;
+  --alloc-cpu-0: #94a3b8;
+  --alloc-cpu-1: #d9a05b;
+  --alloc-cpu-2: #ce84b6;
+  --alloc-cpu-3: #68b5a5;
+  --alloc-os-stripe: #7c7c84;
+  --alloc-os-bg: rgba(142, 142, 147, 0.16);
+  --alloc-free-bg: var(--bg-surface-subtle);
+  --alloc-cpu-mix-pct: 26%;
+  --alloc-cpu-mix-hover-pct: 42%;
+
+  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03), 0 8px 24px rgba(0, 0, 0, 0.32);
+  --shadow-card-hover: 0 4px 16px rgba(0, 0, 0, 0.45),
+    0 12px 32px rgba(0, 0, 0, 0.36);
+  --shadow-drawer: -16px 0 48px rgba(0, 0, 0, 0.56);
+  --shadow-modal: 0 28px 72px rgba(0, 0, 0, 0.65);
+}

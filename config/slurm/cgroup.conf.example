@@ -1,0 +1,6 @@
+# Sanitized Slurm cgroup.conf Example (Ubuntu 24.04 / Slurm 23.11 / cgroup v2)
+CgroupPlugin=cgroup/v2
+ConstrainCores=yes
+ConstrainRAMSpace=yes
+ConstrainDevices=yes
+ConstrainSwapSpace=no

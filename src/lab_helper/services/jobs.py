@@ -1,0 +1,830 @@
+"""Authenticated job submission, cancellation, and owner-private history service (#05)."""
+
+from __future__ import annotations
+
+import secrets
+from datetime import datetime, timezone
+from typing import Callable, List, Optional, Tuple
+
+from lab_helper.adapters.ports import (
+    AdapterError,
+    NodePrivilegeError,
+    NodeUnreachableError,
+    SlurmAdapter,
+)
+from lab_helper.config import HelperConfig
+from lab_helper.identity import IdentityResolver
+from lab_helper.models import (
+    JobOwnerRef,
+    PublicJobView,
+    RawJobSubmission,
+    RawSlurmJob,
+)
+from lab_helper.schemas.jobs import (
+    CompletedJobView,
+    JobCancelResponse,
+    JobRerunRequest,
+    JobSubmitRequest,
+    JobSubmitResponse,
+    JobTemplateView,
+    MyHistoryResponse,
+    MyJobsResponse,
+)
+from lab_helper.store import JobTemplateRecord, OperationalStore
+from lab_helper.translator import normalize_slurm_state, translate_job_state
+
+ClockFn = Callable[[], datetime]
+
+_ACTIVE_RUNNING_STATES = {"running", "starting", "suspended", "completing"}
+_TERMINAL_STATES = {"completed", "cancelled", "timeout", "failed"}
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class JobValidationError(ValueError):
+    """Raised when a job request violates node capacity, QOS, or path rules (HTTP 400)."""
+
+
+class JobForbiddenError(PermissionError):
+    """Raised when policy, account mapping, or ownership forbids an action (HTTP 403)."""
+
+
+class JobNotFoundError(LookupError):
+    """Raised when a workstation, job, or template is not found (HTTP 404)."""
+
+
+class JobUnavailableError(RuntimeError):
+    """Raised when the target workstation's Slurm adapter is unreachable (HTTP 503)."""
+
+
+def _format_estimated_window(
+    now: datetime, estimated: Optional[datetime]
+) -> Optional[str]:
+    if estimated is None:
+        return None
+    delta_minutes = max(0, int((estimated - now).total_seconds() // 60))
+    if delta_minutes < 1:
+        return "in <1 min"
+    if delta_minutes < 60:
+        return f"in ~{delta_minutes}m"
+    hours, mins = divmod(delta_minutes, 60)
+    if mins == 0:
+        return f"in ~{hours}h"
+    return f"in ~{hours}h {mins}m"
+
+
+class JobsService:
+    """Handles proportional defaults, validation, reservation auto-attach, and private history."""
+
+    def __init__(
+        self,
+        *,
+        config: HelperConfig,
+        slurm: SlurmAdapter,
+        store: OperationalStore,
+        identity: Optional[IdentityResolver] = None,
+        clock: ClockFn = _utc_now,
+    ) -> None:
+        self._config = config
+        self._slurm = slurm
+        self._store = store
+        self._identity = identity or IdentityResolver(config.users)
+        self._clock = clock
+
+    def submit_job(
+        self,
+        owner_user_id: str,
+        req: JobSubmitRequest,
+        *,
+        source: str = "web",
+        from_rerun: bool = False,
+        existing_template_id: Optional[str] = None,
+        existing_created_at: Optional[datetime] = None,
+    ) -> JobSubmitResponse:
+        policy = self._config.policy
+        if not policy.allow_web_submit and source in {"web", "agent"}:
+            raise JobForbiddenError(
+                "Web and Agent job submission is disabled by policy (allow_web_submit=False). "
+                "Use the lab CLI or native Slurm commands."
+            )
+
+        node = self._config.get_node(req.node_id)
+        if node is None:
+            raise JobNotFoundError(f"Unknown workstation: {req.node_id}")
+
+        local_username = self._identity.local_username_for(owner_user_id, req.node_id)
+        if not local_username:
+            raise JobForbiddenError(
+                f"User '{owner_user_id}' has no mapped local Linux account on workstation '{req.node_id}'."
+            )
+
+        proportional_defaults_applied = req.cpus is None or req.mem_gb is None
+        is_cpu_only = req.gpu_count == 0
+        if is_cpu_only:
+            default_cpu_cores = min(4, node.resolved_cpu_partition_max_cpus)
+            cpus = req.cpus if req.cpus is not None else max(1, default_cpu_cores)
+            mem_gb = (
+                float(req.mem_gb)
+                if req.mem_gb is not None
+                else min(
+                    node.resolved_cpu_partition_max_mem_gb,
+                    round(cpus * node.default_mem_gb_per_cpu, 1),
+                )
+            )
+        else:
+            cpus = (
+                req.cpus
+                if req.cpus is not None
+                else node.default_cpus_per_gpu * req.gpu_count
+            )
+            mem_gb = (
+                float(req.mem_gb)
+                if req.mem_gb is not None
+                else float(node.default_mem_gb_per_gpu * req.gpu_count)
+            )
+
+        # Immediate over-capacity checks against physical / allocatable node bounds.
+        if req.gpu_count > node.gpu_count:
+            raise JobValidationError(
+                f"Requested {req.gpu_count} GPUs exceeds {node.node_id} physical capacity "
+                f"({node.gpu_count} GPUs). Reduce --gpus to <= {node.gpu_count}."
+            )
+        if not is_cpu_only and req.min_vram_gb is not None and req.min_vram_gb > node.gpu_vram_gb:
+            raise JobValidationError(
+                f"Requested minimum VRAM ({req.min_vram_gb:g} GB) exceeds {node.node_id} "
+                f"per-GPU VRAM ({node.gpu_vram_gb} GB {node.gpu_model}). Choose a workstation with larger VRAM."
+            )
+        if cpus > node.allocatable_cpus:
+            raise JobValidationError(
+                f"Requested {cpus} CPUs exceeds {node.node_id} allocatable CPU capacity "
+                f"({node.allocatable_cpus} cores; {node.total_cpus - node.allocatable_cpus} reserved for OS/SSH). "
+                f"Reduce --cpus to <= {node.allocatable_cpus}."
+            )
+        if mem_gb > node.allocatable_mem_gb:
+            raise JobValidationError(
+                f"Requested {mem_gb:g} GB RAM exceeds {node.node_id} allocatable memory "
+                f"({node.allocatable_mem_gb} GB). Reduce --mem to <= {node.allocatable_mem_gb} GB."
+            )
+
+        partition = (
+            req.partition.strip()
+            if req.partition and req.partition.strip()
+            else (node.cpu_partition if is_cpu_only else node.partition)
+        )
+        if not is_cpu_only and partition == node.cpu_partition:
+            raise JobValidationError(
+                f"GPU jobs (--gpus {req.gpu_count}) cannot target the CPU-only '{node.cpu_partition}' "
+                f"partition on {node.node_id}. Submit to '{node.partition}' or omit partition."
+            )
+        if is_cpu_only and partition != node.cpu_partition:
+            raise JobValidationError(
+                f"CPU-only jobs (--gpus 0) must target the '{node.cpu_partition}' partition on "
+                f"{node.node_id} (cannot target '{partition}')."
+            )
+        if is_cpu_only:
+            if cpus > node.resolved_cpu_partition_max_cpus:
+                raise JobValidationError(
+                    f"Requested {cpus} CPUs exceeds {node.node_id} '{node.cpu_partition}' partition ceiling "
+                    f"({node.resolved_cpu_partition_max_cpus} cores). Reduce --cpus to <= {node.resolved_cpu_partition_max_cpus}."
+                )
+            if mem_gb > node.resolved_cpu_partition_max_mem_gb:
+                raise JobValidationError(
+                    f"Requested {mem_gb:g} GB RAM exceeds {node.node_id} '{node.cpu_partition}' partition ceiling "
+                    f"({node.resolved_cpu_partition_max_mem_gb:g} GB). Reduce --mem to <= {node.resolved_cpu_partition_max_mem_gb:g} GB."
+                )
+
+        # QOS gating: agent tokens cannot submit priority/long directly (even for admins);
+        # regular users submit dev or normal directly; priority/long require admin approval.
+        if req.qos in {"priority", "long"} and (
+            source == "agent" or not self._identity.is_admin(owner_user_id)
+        ):
+            raise JobForbiddenError(
+                f"Direct submission with qos='{req.qos}' is restricted"
+                + (" for agent tokens" if source == "agent" else "")
+                + ". Submit with qos='normal' and use Priority Request to ask for elevated priority or extended walltime."
+            )
+
+        if req.walltime_minutes is None:
+            walltime_minutes = (
+                min(60, policy.dev_qos_max_walltime_minutes)
+                if req.qos == "dev"
+                else min(720, policy.normal_qos_max_walltime_minutes)
+            )
+        else:
+            walltime_minutes = req.walltime_minutes
+
+        if req.qos == "dev":
+            if req.gpu_count not in (0, 1):
+                raise JobValidationError(
+                    "Interactive dev QOS allows at most 1 GPU per job (0 for CPU-only, 1 for GPU). Use qos='normal' for multi-GPU jobs."
+                )
+            if walltime_minutes > policy.dev_qos_max_walltime_minutes:
+                raise JobValidationError(
+                    f"Requested walltime {walltime_minutes}m exceeds dev QOS limit "
+                    f"({policy.dev_qos_max_walltime_minutes}m). Use qos='normal' for longer runs."
+                )
+        elif req.qos == "normal":
+            if walltime_minutes > policy.normal_qos_max_walltime_minutes:
+                raise JobValidationError(
+                    f"Requested walltime {walltime_minutes}m exceeds normal QOS limit "
+                    f"({policy.normal_qos_max_walltime_minutes}m). Submit with <= {policy.normal_qos_max_walltime_minutes}m "
+                    "and request an extended walltime exception."
+                )
+        elif req.qos == "long":
+            if walltime_minutes > policy.long_qos_max_walltime_minutes:
+                raise JobValidationError(
+                    f"Requested walltime {walltime_minutes}m exceeds long QOS limit "
+                    f"({policy.long_qos_max_walltime_minutes}m)."
+                )
+        elif req.qos == "priority":
+            if walltime_minutes > policy.priority_qos_max_walltime_minutes:
+                raise JobValidationError(
+                    f"Requested walltime {walltime_minutes}m exceeds priority QOS limit "
+                    f"({policy.priority_qos_max_walltime_minutes}m)."
+                )
+
+        if is_cpu_only and walltime_minutes > node.cpu_partition_max_walltime_minutes:
+            raise JobValidationError(
+                f"Requested walltime {walltime_minutes}m exceeds {node.node_id} '{node.cpu_partition}' "
+                f"partition limit ({node.cpu_partition_max_walltime_minutes}m / "
+                f"{node.cpu_partition_max_walltime_minutes // 60}h). "
+                f"Reduce --time to <= {node.cpu_partition_max_walltime_minutes}m."
+            )
+
+        work_dir = req.work_dir.strip()
+        if not work_dir:
+            raise JobValidationError(
+                "work_dir must be a non-empty directory path on the target workstation."
+            )
+
+        script_path = (
+            req.script_path.strip()
+            if req.script_path and req.script_path.strip()
+            else None
+        )
+        command = (
+            req.command.strip() if req.command and req.command.strip() else None
+        )
+        if not command and req.args and req.args.strip():
+            command = req.args.strip()
+
+        if not script_path and not command:
+            raise JobValidationError(
+                "Provide at least one of script_path or command."
+            )
+        if source == "web" and not from_rerun and not script_path:
+            raise JobValidationError(
+                "Web submission requires an existing local script_path on the target workstation."
+            )
+
+        # Verify work_dir and script_path exist on target workstation.
+        try:
+            if not self._slurm.validate_path(req.node_id, local_username, work_dir):
+                raise JobValidationError(
+                    f"Working directory '{work_dir}' does not exist or is not accessible to '{local_username}' on {req.node_id}."
+                )
+            if script_path is not None and not self._slurm.validate_path(
+                req.node_id, local_username, script_path
+            ):
+                raise JobValidationError(
+                    f"Script path '{script_path}' does not exist or is not accessible to '{local_username}' on {req.node_id}."
+                )
+        except (NodeUnreachableError, NodePrivilegeError) as exc:
+            raise JobUnavailableError(str(exc)) from exc
+        except AdapterError as exc:
+            raise JobValidationError(str(exc)) from exc
+
+        now = self._clock()
+        reservation_name = (
+            req.reservation_name.strip()
+            if req.reservation_name and req.reservation_name.strip()
+            else None
+        )
+        if reservation_name is None and not is_cpu_only:
+            try:
+                reservations = self._slurm.list_reservations(req.node_id)
+            except NodeUnreachableError as exc:
+                raise JobUnavailableError(str(exc)) from exc
+            except AdapterError as exc:
+                raise JobValidationError(str(exc)) from exc
+
+            for res in reservations:
+                if (
+                    res.start_time <= now < res.end_time
+                    and local_username in res.local_usernames
+                    and (res.whole_node or req.gpu_count <= res.gpu_count)
+                ):
+                    reservation_name = res.reservation_name
+                    break
+
+        submission = RawJobSubmission(
+            node_id=req.node_id,
+            local_username=local_username,
+            partition=partition,
+            qos=req.qos,
+            gpu_count=req.gpu_count,
+            cpus=cpus,
+            mem_gb=mem_gb,
+            min_vram_gb=req.min_vram_gb,
+            walltime_limit_minutes=walltime_minutes,
+            work_dir=work_dir,
+            script_path=script_path,
+            command=command,
+            reservation_name=reservation_name,
+        )
+
+        try:
+            raw_job = self._slurm.submit_job(submission)
+        except (NodeUnreachableError, NodePrivilegeError) as exc:
+            raise JobUnavailableError(str(exc)) from exc
+        except AdapterError as exc:
+            raise JobValidationError(str(exc)) from exc
+
+        template_id = existing_template_id or f"tpl_{secrets.token_hex(8)}"
+        created_at = existing_created_at or now
+        self._store.upsert_job_template(
+            JobTemplateRecord(
+                template_id=template_id,
+                owner_user_id=owner_user_id,
+                node_id=req.node_id,
+                local_username=local_username,
+                last_job_id=raw_job.job_id,
+                qos=req.qos,
+                gpu_count=req.gpu_count,
+                cpus=cpus,
+                mem_gb=mem_gb,
+                walltime_minutes=walltime_minutes,
+                work_dir=work_dir,
+                script_path=script_path,
+                command=command,
+                reservation_name=reservation_name,
+                partition=partition,
+                min_vram_gb=req.min_vram_gb,
+                created_at=created_at,
+                updated_at=now,
+            )
+        )
+
+        public_job = self._to_public_job(raw_job, now)
+        return JobSubmitResponse(
+            job=public_job,
+            template_id=template_id,
+            local_username=local_username,
+            cpus=cpus,
+            mem_gb=mem_gb,
+            proportional_defaults_applied=proportional_defaults_applied,
+            reservation_name=reservation_name,
+        )
+
+    def cancel_job(
+        self, actor_user_id: str, node_id: str, job_id: str
+    ) -> JobCancelResponse:
+        if self._config.get_node(node_id) is None:
+            raise JobNotFoundError(f"Unknown workstation: {node_id}")
+
+        try:
+            raw_job = self._slurm.get_job(node_id, job_id)
+        except (NodeUnreachableError, NodePrivilegeError) as exc:
+            raise JobUnavailableError(str(exc)) from exc
+        except AdapterError as exc:
+            raise JobValidationError(str(exc)) from exc
+
+        if raw_job is None:
+            raise JobNotFoundError(
+                f"Job {job_id} not found on workstation {node_id}"
+            )
+
+        owner = self._identity.resolve(node_id, raw_job.local_username)
+        if owner.user_id != actor_user_id:
+            raise JobForbiddenError("You can only cancel your own jobs")
+
+        normalized = normalize_slurm_state(raw_job.raw_state)
+        if normalized in _TERMINAL_STATES:
+            raise JobValidationError(
+                f"Job {job_id} is already in terminal state ({raw_job.raw_state})"
+            )
+
+        try:
+            self._slurm.cancel_job(node_id, job_id)
+        except (NodeUnreachableError, NodePrivilegeError) as exc:
+            raise JobUnavailableError(str(exc)) from exc
+        except AdapterError as exc:
+            raise JobValidationError(str(exc)) from exc
+
+        audit_id = f"aud_{secrets.token_hex(8)}"
+        self._store.append_audit_log(
+            audit_id=audit_id,
+            actor_user_id=actor_user_id,
+            action="job_cancel",
+            node_id=node_id,
+            target_id=job_id,
+            reason="Owner requested cancellation",
+            details={
+                "local_username": raw_job.local_username,
+                "qos": raw_job.qos,
+                "prior_state": raw_job.raw_state,
+            },
+            created_at=self._clock(),
+        )
+        return JobCancelResponse(
+            cancelled=True,
+            node_id=node_id,
+            job_id=job_id,
+            audit_id=audit_id,
+        )
+
+    def get_my_jobs(self, owner_user_id: str) -> MyJobsResponse:
+        now = self._clock()
+        owner_ref = self._resolve_owner_ref(owner_user_id)
+        running_jobs: List[PublicJobView] = []
+        pending_jobs: List[PublicJobView] = []
+        unavailable: List[str] = []
+
+        for node in self._config.nodes:
+            try:
+                raw_jobs = self._slurm.list_jobs(node.node_id)
+            except AdapterError:
+                unavailable.append(node.node_id)
+                continue
+
+            pending_sorted = sorted(
+                [
+                    j
+                    for j in raw_jobs
+                    if normalize_slurm_state(j.raw_state) == "pending"
+                ],
+                key=lambda j: (-j.priority, j.nice, j.submitted_at, j.job_id),
+            )
+            queue_rank_by_id = {
+                j.job_id: idx for idx, j in enumerate(pending_sorted, start=1)
+            }
+
+            for raw_job in raw_jobs:
+                job_owner = self._identity.resolve(
+                    raw_job.node_id, raw_job.local_username
+                )
+                if job_owner.user_id != owner_user_id:
+                    continue
+                normalized = normalize_slurm_state(raw_job.raw_state)
+                if normalized in _ACTIVE_RUNNING_STATES:
+                    running_jobs.append(self._to_public_job(raw_job, now))
+                elif normalized == "pending":
+                    pending_jobs.append(
+                        self._to_public_job(
+                            raw_job,
+                            now,
+                            queue_position=queue_rank_by_id.get(raw_job.job_id),
+                        )
+                    )
+
+        templates = [
+            self._to_template_view(tpl)
+            for tpl in self._store.list_job_templates(owner_user_id)
+        ]
+        return MyJobsResponse(
+            generated_at=now,
+            owner=owner_ref,
+            jobs=running_jobs + pending_jobs,
+            running_jobs=running_jobs,
+            pending_jobs=pending_jobs,
+            templates=templates,
+            unavailable_node_ids=unavailable,
+        )
+
+    def get_my_history(self, owner_user_id: str) -> MyHistoryResponse:
+        now = self._clock()
+        owner_ref = self._resolve_owner_ref(owner_user_id)
+        template_records = self._store.list_job_templates(owner_user_id)
+        templates = [self._to_template_view(tpl) for tpl in template_records]
+
+        template_by_node_job: dict[Tuple[str, str], str] = {}
+        for tpl in template_records:
+            if tpl.last_job_id:
+                template_by_node_job[(tpl.node_id, tpl.last_job_id)] = tpl.template_id
+
+        completed_jobs: List[CompletedJobView] = []
+        unavailable: List[str] = []
+
+        for node in self._config.nodes:
+            local_username = self._identity.local_username_for(
+                owner_user_id, node.node_id
+            )
+            if not local_username:
+                continue
+            try:
+                raw_completed = self._slurm.list_completed_jobs(
+                    node.node_id, local_username=local_username, limit=50
+                )
+            except AdapterError:
+                unavailable.append(node.node_id)
+                continue
+
+            for raw_job in raw_completed:
+                if (
+                    self._identity.resolve(
+                        raw_job.node_id, raw_job.local_username
+                    ).user_id
+                    != owner_user_id
+                ):
+                    continue
+                completed_jobs.append(
+                    CompletedJobView(
+                        job_id=raw_job.job_id,
+                        node_id=raw_job.node_id,
+                        local_username=raw_job.local_username,
+                        state=normalize_slurm_state(raw_job.raw_state),
+                        qos=raw_job.qos,
+                        gpu_count=raw_job.gpu_count,
+                        cpus=raw_job.cpus,
+                        mem_gb=raw_job.mem_gb,
+                        walltime_limit_minutes=raw_job.walltime_limit_minutes,
+                        elapsed_minutes=raw_job.elapsed_minutes,
+                        submitted_at=raw_job.submitted_at,
+                        started_at=raw_job.started_at,
+                        reservation_name=raw_job.reservation_name,
+                        work_dir=raw_job.work_dir,
+                        script_path=raw_job.script_path,
+                        command=raw_job.command,
+                        template_id=template_by_node_job.get(
+                            (raw_job.node_id, raw_job.job_id)
+                        ),
+                    )
+                )
+
+        completed_jobs.sort(key=lambda j: j.submitted_at, reverse=True)
+        return MyHistoryResponse(
+            generated_at=now,
+            owner=owner_ref,
+            templates=templates,
+            completed_jobs=completed_jobs,
+            unavailable_node_ids=unavailable,
+        )
+
+    def rerun_template(
+        self,
+        owner_user_id: str,
+        template_id: str,
+        overrides: Optional[JobRerunRequest] = None,
+        *,
+        source: str = "web",
+    ) -> JobSubmitResponse:
+        if not self._config.policy.allow_web_submit:
+            raise JobForbiddenError(
+                "Web and Agent job submission is disabled by policy (allow_web_submit=False)."
+            )
+
+        tpl = self._store.get_job_template(template_id)
+        if tpl is None:
+            raise JobNotFoundError(f"Job template '{template_id}' not found")
+        if tpl.owner_user_id != owner_user_id:
+            raise JobForbiddenError("Job templates are strictly owner-private")
+
+        has_overrides = overrides is not None and any(
+            v is not None
+            for v in (
+                overrides.node_id,
+                overrides.qos,
+                overrides.gpu_count,
+                overrides.cpus,
+                overrides.mem_gb,
+                overrides.min_vram_gb,
+                overrides.walltime_minutes,
+                overrides.work_dir,
+                overrides.script_path,
+                overrides.command,
+                overrides.partition,
+                overrides.reservation_name,
+            )
+        )
+
+        if overrides and overrides.node_id is not None:
+            new_node_id = overrides.node_id.strip()
+            if not new_node_id:
+                raise JobValidationError(
+                    "node_id must be a non-empty workstation identifier."
+                )
+        else:
+            new_node_id = tpl.node_id
+        node_changed = new_node_id != tpl.node_id
+
+        if overrides and overrides.work_dir is not None:
+            new_work_dir = overrides.work_dir.strip()
+            if not new_work_dir:
+                raise JobValidationError(
+                    "work_dir must be a non-empty directory path on the target workstation."
+                )
+        else:
+            new_work_dir = tpl.work_dir
+
+        # Mutually-exclusive script_path / command override handling:
+        # - Both non-empty -> reject with 400.
+        # - One non-empty -> switch cleanly to that launch mode (clearing the other).
+        # - One explicitly passed as empty string -> clear that field.
+        # - Both None -> inherit template's original launch fields.
+        raw_sp = overrides.script_path if overrides is not None else None
+        raw_cmd = overrides.command if overrides is not None else None
+        sp_clean = raw_sp.strip() if raw_sp is not None else None
+        cmd_clean = raw_cmd.strip() if raw_cmd is not None else None
+        if sp_clean and cmd_clean:
+            raise JobValidationError(
+                "Provide either script_path or command in rerun overrides, not both."
+            )
+        if sp_clean:
+            final_script_path: Optional[str] = sp_clean
+            final_command: Optional[str] = None
+        elif cmd_clean:
+            final_script_path = None
+            final_command = cmd_clean
+        elif raw_sp is not None or raw_cmd is not None:
+            final_script_path = None if raw_sp is not None else tpl.script_path
+            final_command = None if raw_cmd is not None else tpl.command
+        else:
+            final_script_path = tpl.script_path
+            final_command = tpl.command
+
+        new_gpu_count = (
+            overrides.gpu_count
+            if overrides and overrides.gpu_count is not None
+            else tpl.gpu_count
+        )
+        pool_changed = (new_gpu_count == 0) != (tpl.gpu_count == 0)
+        recompute_defaults = pool_changed or node_changed or (new_gpu_count != tpl.gpu_count)
+
+        if overrides and overrides.partition is not None and overrides.partition.strip():
+            final_partition: Optional[str] = overrides.partition.strip()
+        elif pool_changed or node_changed:
+            final_partition = None
+        else:
+            final_partition = tpl.partition
+
+        req = JobSubmitRequest(
+            node_id=new_node_id,
+            qos=(overrides.qos if overrides and overrides.qos else tpl.qos),  # type: ignore[arg-type]
+            gpu_count=new_gpu_count,
+            cpus=(
+                overrides.cpus
+                if overrides and overrides.cpus is not None
+                else (None if recompute_defaults else tpl.cpus)
+            ),
+            mem_gb=(
+                overrides.mem_gb
+                if overrides and overrides.mem_gb is not None
+                else (None if recompute_defaults else tpl.mem_gb)
+            ),
+            min_vram_gb=(
+                overrides.min_vram_gb
+                if overrides and overrides.min_vram_gb is not None
+                else (None if new_gpu_count == 0 else tpl.min_vram_gb)
+            ),
+            walltime_minutes=(
+                overrides.walltime_minutes
+                if overrides and overrides.walltime_minutes is not None
+                else tpl.walltime_minutes
+            ),
+            work_dir=new_work_dir,
+            script_path=final_script_path,
+            command=final_command,
+            reservation_name=(
+                overrides.reservation_name
+                if overrides and overrides.reservation_name is not None
+                else None
+            ),
+            partition=final_partition,
+        )
+        return self.submit_job(
+            owner_user_id,
+            req,
+            source=source,
+            from_rerun=True,
+            existing_template_id=None if has_overrides else tpl.template_id,
+            existing_created_at=None if has_overrides else tpl.created_at,
+        )
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _resolve_owner_ref(self, user_id: str) -> JobOwnerRef:
+        resolved = self._identity.resolve_user_ref(user_id)
+        if resolved is not None:
+            return resolved
+        return JobOwnerRef(user_id=user_id, display_name=user_id, is_mapped=False)
+
+    @staticmethod
+    def _to_template_view(tpl: JobTemplateRecord) -> JobTemplateView:
+        return JobTemplateView(
+            template_id=tpl.template_id,
+            owner_user_id=tpl.owner_user_id,
+            node_id=tpl.node_id,
+            local_username=tpl.local_username,
+            last_job_id=tpl.last_job_id,
+            qos=tpl.qos,  # type: ignore[arg-type]
+            gpu_count=tpl.gpu_count,
+            cpus=tpl.cpus,
+            mem_gb=tpl.mem_gb,
+            walltime_minutes=tpl.walltime_minutes,
+            work_dir=tpl.work_dir,
+            script_path=tpl.script_path,
+            command=tpl.command,
+            reservation_name=tpl.reservation_name,
+            created_at=tpl.created_at,
+            updated_at=tpl.updated_at,
+        )
+
+    def _to_public_job(
+        self,
+        raw: RawSlurmJob,
+        now: datetime,
+        *,
+        queue_position: Optional[int] = None,
+    ) -> PublicJobView:
+        owner = self._identity.resolve(raw.node_id, raw.local_username)
+        normalized = normalize_slurm_state(raw.raw_state)
+        estimated_window = _format_estimated_window(now, raw.estimated_start_at)
+        yield_rec = self._store.get_yield_override(raw.node_id, raw.job_id)
+        voluntary_yield_active = (
+            yield_rec.active if yield_rec is not None else raw.voluntary_yield_active
+        )
+        swap_rec = self._store.get_swap_applied_offset(raw.node_id, raw.job_id)
+        swap_consent_tag = (
+            swap_rec.consent_tag
+            if swap_rec is not None and swap_rec.consent_tag
+            else raw.swap_consent_tag
+        )
+        explanation = translate_job_state(
+            raw.raw_state,
+            raw.raw_reason,
+            qos=raw.qos,
+            gpu_count=raw.gpu_count,
+            is_cpu_only=(raw.gpu_count == 0),
+            requested_cpus=raw.cpus,
+            requested_mem_gb=raw.mem_gb,
+            voluntary_yield_active=voluntary_yield_active,
+            estimated_start_window=estimated_window,
+        )
+
+        remaining_minutes: Optional[int] = None
+        if normalized in {"running", "completing"}:
+            remaining_minutes = max(
+                0, raw.walltime_limit_minutes - raw.elapsed_minutes
+            )
+
+        badges: List[str] = []
+        if raw.qos == "dev":
+            badges.append("Interactive dev")
+        elif raw.qos == "priority":
+            badges.append("Admin priority")
+        if raw.reservation_name:
+            badges.append(f"Reservation: {raw.reservation_name}")
+        if swap_consent_tag:
+            badges.append(swap_consent_tag)
+        if voluntary_yield_active:
+            badges.append("Stepped back")
+        yield_resume_rec = self._store.get_yield_resume_override(
+            raw.node_id, raw.job_id
+        )
+        if (
+            yield_resume_rec is not None
+            and yield_resume_rec.active
+            and normalized == "pending"
+        ):
+            badges.append("Yielded & re-queued")
+
+        return PublicJobView(
+            job_id=raw.job_id,
+            node_id=raw.node_id,
+            owner=owner,
+            state=normalized,
+            qos=raw.qos,
+            partition=raw.partition,
+            is_cpu_only=(raw.gpu_count == 0),
+            gpu_count=raw.gpu_count,
+            allocated_gpu_indices=list(raw.allocated_gpu_indices),
+            allocated_cpu_cores=(
+                list(raw.allocated_cpu_cores)
+                if normalized in _ACTIVE_RUNNING_STATES
+                else []
+            ),
+            mem_observed_used_gb=(
+                raw.mem_observed_used_gb
+                if normalized in _ACTIVE_RUNNING_STATES
+                else None
+            ),
+            requested_cpus=raw.cpus,
+            requested_mem_gb=raw.mem_gb,
+            enforceable_limit=(
+                raw.enforced_limit if normalized in _ACTIVE_RUNNING_STATES else None
+            ),
+            walltime_limit_minutes=raw.walltime_limit_minutes,
+            elapsed_minutes=raw.elapsed_minutes,
+            remaining_minutes=remaining_minutes,
+            submitted_at=raw.submitted_at,
+            started_at=raw.started_at,
+            estimated_start_at=raw.estimated_start_at,
+            queue_position=queue_position,
+            reservation_name=raw.reservation_name,
+            state_explanation=explanation,
+            badges=badges,
+        )

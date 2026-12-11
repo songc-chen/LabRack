@@ -1,0 +1,91 @@
+# Sanitized Slurm 23.11 Single-Node Pilot Configuration Example (Ubuntu 24.04 / Route 2)
+# Replace placeholder tokens (<HOSTNAME>, <SOCKETS>, <CORES_PER_SOCKET>, <THREADS_PER_CORE>,
+# <RESERVE_CORES>, <REAL_MEM_MB>, <RESERVE_MEM_MB>, <GPU_TYPE>, <GPU_COUNT>)
+# or generate automatically via scripts/setup_pilot_node.sh.
+#
+# 4-tier QOS configuration (provisioned in slurmdbd via sacctmgr):
+#   - dev:      Priority=2000, MaxWall=02:00:00, MaxJobsPerUser=1, MaxTRESPerJob=gres/gpu=1
+#   - normal:   Priority=1000, MaxWall=3-00:00:00, MaxSubmitJobsPerUser=5 (default user QOS)
+#   - long:     Priority=1000, MaxWall=7-00:00:00, MaxSubmitJobsPerUser=5 (admin-approved >72h; Fairshare Nice applies)
+#   - priority: Priority=5000, MaxWall=7-00:00:00 (admin-approved urgent exception; PreemptMode=OFF)
+#
+# Signed Nice (-10000..+10000) & Reservations:
+#   Register the non-root `labrack` service account in slurmdbd with `AdminLevel=Operator`
+#   (e.g. `sacctmgr -i modify user labrack set AdminLevel=Operator`) or invoke as `SlurmUser`
+#   so Route-2 `scontrol` can apply negative `Nice` offsets for Peer Queue Swaps and manage reservations.
+
+ClusterName=lab-<HOSTNAME>
+SlurmctldHost=<HOSTNAME>(127.0.0.1)
+
+SlurmUser=slurm
+SlurmctldPort=6817
+SlurmdPort=6818
+AuthType=auth/munge
+StateSaveLocation=/var/spool/slurm/ctld
+SlurmdSpoolDir=/var/spool/slurm/d
+SlurmctldPidFile=/run/slurmctld.pid
+SlurmdPidFile=/run/slurmd.pid
+SlurmctldLogFile=/var/log/slurm/slurmctld.log
+SlurmdLogFile=/var/log/slurm/slurmd.log
+
+# Process tracking & kernel cgroup enforcement (cgroup v2 on Ubuntu 24.04)
+ProctrackType=proctrack/cgroup
+TaskPlugin=task/cgroup,task/affinity
+ReturnToService=2
+
+# Proactive GPU Hard Enforcement:
+# Paired with scripts/udev/99-labgpu-permissions.rules (0660 root:gpu-monitor),
+# Prolog/Epilog dynamically grant/revoke per-job setfacl access on allocated /dev/nvidia<idx>.
+Prolog=/etc/slurm/prolog_gpu_acl.sh
+Epilog=/etc/slurm/epilog_gpu_acl.sh
+
+# Scheduling: whole-GPU exclusive + multi-GPU gang + EASY Backfill, zero auto-preemption
+SchedulerType=sched/backfill
+SelectType=select/cons_tres
+SelectTypeParameters=CR_Core_Memory
+GresTypes=gpu
+PreemptMode=OFF
+EnforcePartLimits=ALL
+KillWait=60
+
+# Priority: QOS tiers + continuous Age boost (prevents starvation under capped Nice overlay)
+# PriorityWeightQOS=10000 math: default `priority` (10,000) > `normal` + max 7d `Age` (2,000 + 5,000 = 7,000);
+# `dev` (4,000) stays bounded so it does not starve aged `normal` jobs; signed `Nice` (-10,000..+10,000)
+# covers the 8,000 gap so peer-consented Voluntary Yield, Peer Queue Swaps, and Yield & Re-queue take
+# precedence cleanly without altering any job's QOS.
+PriorityType=priority/multifactor
+PriorityDecayHalfLife=3-0
+PriorityMaxAge=7-0
+PriorityWeightAge=5000
+PriorityWeightQOS=10000
+PriorityWeightFairshare=1000
+PriorityFavorSmall=NO
+
+# Local accounting & QOS enforcement (single-node Route 2; no cross-node slurmdbd)
+AccountingStorageType=accounting_storage/slurmdbd
+AccountingStorageHost=127.0.0.1
+AccountingStoragePort=6819
+AccountingStorageEnforce=limits,qos
+AccountingStorageTRES=gres/gpu
+JobCompType=jobcomp/none
+
+# Keep native squeue transparent (no PrivateData=jobs)
+PrivateData=none
+
+# Node definition (OS & VS Code Remote-SSH CPU/RAM headroom excluded via CoreSpecCount/MemSpecLimit
+# and further bounded by scripts/systemd/user-.slice.d/lab-headroom.conf)
+#
+# Slurm 23.11 Native Defaults (zero custom Slurm plugins):
+# - DefMemPerCPU=<DEF_MEM_PER_CPU_MB> globally (NEVER DefMemPerNode) so bare `sbatch -c` never locks 100% RAM.
+# - Partition `main`: DefCpuPerGPU & DefMemPerGPU sized to ~80% of allocatable CPU/RAM divided by GPU count,
+#   leaving ~20% elastic headroom at full GPU occupancy (explicit `--cpus-per-task`/`--mem` can override up to 100%).
+# - Partition `cpu`: asymmetric CPU-only pool with shorter MaxTime=1-00:00:00, MaxCPUsPerNode=<CPU_PART_MAX_CPUS>,
+#   and Partition QOS `cpu_pool` (`sacctmgr add qos cpu_pool GrpTRES=cpu=<CPU_PART_MAX_CPUS>,mem=<CPU_PART_MAX_MEM_MB>M,gres/gpu=0`)
+#   capping aggregate CPU-only usage at ~45% (40%-50% ceiling) so idle GPUs are never starved.
+DefMemPerCPU=<DEF_MEM_PER_CPU_MB>
+NodeName=<HOSTNAME> NodeAddr=127.0.0.1 Sockets=<SOCKETS> CoresPerSocket=<CORES_PER_SOCKET> ThreadsPerCore=<THREADS_PER_CORE> CoreSpecCount=<RESERVE_CORES> RealMemory=<REAL_MEM_MB> MemSpecLimit=<RESERVE_MEM_MB> Gres=gpu:<GPU_TYPE>:<GPU_COUNT> State=UNKNOWN
+
+# Primary GPU partition (100% access when no CPU-only jobs run; ~80% per-GPU elastic defaults)
+PartitionName=main Nodes=<HOSTNAME> Default=YES MaxTime=7-00:00:00 State=UP OverSubscribe=NO DefCpuPerGPU=<DEF_CPU_PER_GPU> DefMemPerGPU=<DEF_MEM_PER_GPU_MB>
+# Asymmetric CPU-only partition (45% GrpTRES ceiling via Partition QOS cpu_pool; gres/gpu=0)
+PartitionName=cpu Nodes=<HOSTNAME> Default=NO MaxTime=1-00:00:00 State=UP OverSubscribe=NO DefMemPerCPU=<DEF_MEM_PER_CPU_MB> MaxCPUsPerNode=<CPU_PART_MAX_CPUS> QOS=cpu_pool

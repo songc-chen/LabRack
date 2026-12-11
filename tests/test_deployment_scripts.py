@@ -1,0 +1,564 @@
+"""Deployment script, Prolog/Epilog ACL, udev/systemd/Slurm config, and doc tests (#11)."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Dict, Optional
+
+import pytest
+import yaml
+
+from lab_helper.config import load_config
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+CONFIG_DIR = REPO_ROOT / "config"
+DOCS_DIR = REPO_ROOT / "docs"
+
+
+def _can_run_bash() -> bool:
+    if os.name != "nt":
+        return shutil.which("bash") is not None
+    if shutil.which("wsl") is None:
+        return False
+    probe = subprocess.run(
+        ["wsl", "bash", "-lc", "command -v bash"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    return probe.returncode == 0
+
+
+def _to_bash_path(path: Path) -> str:
+    if os.name != "nt":
+        return str(path)
+    resolved = path.resolve()
+    drive = resolved.drive.rstrip(":").lower()
+    if drive:
+        tail = resolved.as_posix().split(":", 1)[1].lstrip("/")
+        return f"/mnt/{drive}/{tail}"
+    return resolved.as_posix()
+
+
+def _run_bash(script_body: str, *, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+    cmd = ["bash", "-s"] if os.name != "nt" else ["wsl", "bash", "-s"]
+    proc = subprocess.run(
+        cmd,
+        input=script_body.replace("\r\n", "\n").encode("utf-8"),
+        capture_output=True,
+        check=False,
+        timeout=timeout,
+    )
+    return subprocess.CompletedProcess(
+        args=proc.args,
+        returncode=proc.returncode,
+        stdout=proc.stdout.decode("utf-8", errors="replace"),
+        stderr=proc.stderr.decode("utf-8", errors="replace"),
+    )
+
+
+def _run_acl_script(
+    script_path: Path,
+    *,
+    env: Dict[str, str],
+    squeue_stdout: str = "",
+    squeue_exit: int = 0,
+    scontrol_by_jid: Optional[Dict[str, str]] = None,
+    include_squeue_in_path: bool = True,
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Execute prolog_gpu_acl.sh or epilog_gpu_acl.sh in an isolated temp harness."""
+    bash_script_path = _to_bash_path(script_path)
+    scontrol_cases = []
+    for jid, info in (scontrol_by_jid or {}).items():
+        scontrol_cases.append(
+            f'  {shlex.quote(jid)}) printf "%s\\n" {shlex.quote(info)} ;;'
+        )
+    scontrol_case_block = "\n".join(scontrol_cases)
+
+    env_exports = "\n".join(
+        f"export {k}={shlex.quote(v)}" for k, v in env.items()
+    )
+
+    squeue_stub = ""
+    if include_squeue_in_path:
+        squeue_stub = f"""
+cat <<'EOF' > "$TMP/bin/squeue"
+#!/usr/bin/env bash
+printf '%s' {shlex.quote(squeue_stdout)}
+exit {squeue_exit}
+EOF
+chmod +x "$TMP/bin/squeue"
+"""
+
+    harness = f"""
+set -euo pipefail
+WORK_TMP="$(mktemp -d /tmp/labgpu_test.XXXXXX)"
+trap 'rm -rf "$WORK_TMP"' EXIT
+mkdir -p "$WORK_TMP/bin" "$WORK_TMP/dev"
+touch "$WORK_TMP/setfacl.log"
+for i in 0 1 2 3; do
+    touch "$WORK_TMP/dev/nvidia$i"
+done
+
+cat <<'EOF' > "$WORK_TMP/bin/setfacl"
+#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$LABGPU_TEST_LOG"
+EOF
+chmod +x "$WORK_TMP/bin/setfacl"
+
+{squeue_stub.replace("$TMP/", "$WORK_TMP/")}
+
+cat <<'EOF' > "$WORK_TMP/bin/scontrol"
+#!/usr/bin/env bash
+jid="${{@: -1}}"
+case "$jid" in
+{scontrol_case_block}
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$WORK_TMP/bin/scontrol"
+
+export LABGPU_DEV_DIR="$WORK_TMP/dev"
+export LABGPU_TEST_LOG="$WORK_TMP/setfacl.log"
+export PATH="$WORK_TMP/bin:/usr/bin:/bin"
+{env_exports}
+
+set +e
+bash {shlex.quote(bash_script_path)}
+rc=$?
+set -e
+printf '__LOG_START__\\n'
+cat "$WORK_TMP/setfacl.log"
+exit "$rc"
+"""
+    proc = _run_bash(harness)
+    stdout, _, log_part = proc.stdout.partition("__LOG_START__\n")
+    log_lines = [ln.strip() for ln in log_part.splitlines() if ln.strip()]
+    cleaned_proc = subprocess.CompletedProcess(
+        args=proc.args,
+        returncode=proc.returncode,
+        stdout=stdout,
+        stderr=proc.stderr,
+    )
+    return cleaned_proc, log_lines
+
+
+requires_bash = pytest.mark.skipif(
+    not _can_run_bash(),
+    reason="bash (or wsl bash on Windows) is required to execute shell deployment tests",
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. setup_pilot_node.sh --dry-run execution
+# ---------------------------------------------------------------------------
+
+
+@requires_bash
+def test_setup_pilot_node_dry_run_rtx6000d_4gpu() -> None:
+    setup_path = _to_bash_path(SCRIPTS_DIR / "setup_pilot_node.sh")
+    proc = _run_bash(
+        f"bash {shlex.quote(setup_path)} --dry-run --gpu-count 4 --gpu-type rtx6000d"
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout
+
+    # 4th long QOS + dev/normal/priority QOS + cpu_pool Partition QOS plan
+    assert "long (Prio=1000, 7d" in out
+    assert "dev (Prio=2000" in out
+    assert "normal (Prio=1000" in out
+    assert "priority (Prio=5000" in out
+    assert "cpu_pool (Partition QOS on 'cpu'" in out
+
+    # Slurm 23.11 native defaults & asymmetric cpu partition
+    assert "EnforcePartLimits=ALL" in out
+    assert "DefMemPerCPU=" in out
+    assert "DefMemPerNode=" not in out
+    assert "DefCpuPerGPU=" in out
+    assert "DefMemPerGPU=" in out
+    assert "PartitionName=main" in out
+    assert "PartitionName=cpu" in out
+    assert "MaxTime=1-00:00:00" in out
+    assert "QOS=cpu_pool" in out
+    assert "MaxCPUsPerNode=" in out
+    assert "GrpTRES=cpu=" in out
+
+    # Prolog / Epilog hooks
+    assert "Prolog=/etc/slurm/prolog_gpu_acl.sh" in out
+    assert "Epilog=/etc/slurm/epilog_gpu_acl.sh" in out
+
+    # AdminLevel=Operator for labhelper
+    assert "AdminLevel=Operator" in out
+
+    # Proactive GPU 0660 udev, NVIDIA modprobe persistence, CLI symlinks & 4-GPU GRES
+    assert 'MODE="0660"' in out
+    assert 'GROUP="gpu-monitor"' in out
+    assert "/etc/modprobe.d/nvidia-labrack.conf" in out
+    assert "options nvidia NVreg_DeviceFileGID=" in out
+    assert "NVreg_DeviceFileMode=0660" in out
+    assert "/usr/local/bin/labrack" in out
+    assert "/usr/local/bin/lab" in out
+    assert "Gres=gpu:rtx6000d:4" in out
+    assert "File=/dev/nvidia[0-3]" in out
+
+    # systemd user-.slice SSH headroom cap
+    assert "/etc/systemd/system/user-.slice.d/lab-headroom.conf" in out
+    assert "CPUQuota=" in out
+    assert ("MemoryMax=" in out) or ("MemoryLimit=" in out)
+    assert "Dry-run complete." in out
+
+
+@requires_bash
+def test_setup_pilot_node_rejects_invalid_arguments() -> None:
+    setup_path = _to_bash_path(SCRIPTS_DIR / "setup_pilot_node.sh")
+    bad_count = _run_bash(f"bash {shlex.quote(setup_path)} --dry-run --gpu-count 0")
+    assert bad_count.returncode != 0
+
+    bad_flag = _run_bash(f"bash {shlex.quote(setup_path)} --unknown-flag")
+    assert bad_flag.returncode != 0
+
+
+# ---------------------------------------------------------------------------
+# 2. prolog_gpu_acl.sh & epilog_gpu_acl.sh behavioral tests
+# ---------------------------------------------------------------------------
+
+
+@requires_bash
+def test_prolog_gpu_acl_grants_multi_gpu_and_handles_edge_cases() -> None:
+    prolog = SCRIPTS_DIR / "slurm" / "prolog_gpu_acl.sh"
+
+    # Multi-GPU grant via SLURM_JOB_GPUS
+    proc, logs = _run_acl_script(
+        prolog,
+        env={"SLURM_JOB_USER": "alice", "SLURM_JOB_GPUS": "0,2"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert len(logs) == 2
+    assert logs[0].startswith("-m u:alice:rw ") and logs[0].endswith("/dev/nvidia0")
+    assert logs[1].startswith("-m u:alice:rw ") and logs[1].endswith("/dev/nvidia2")
+
+    # Fallback to CUDA_VISIBLE_DEVICES when SLURM_JOB_GPUS is unset
+    proc_cuda, logs_cuda = _run_acl_script(
+        prolog,
+        env={"SLURM_JOB_USER": "bob", "CUDA_VISIBLE_DEVICES": "1,3"},
+    )
+    assert proc_cuda.returncode == 0, proc_cuda.stderr
+    assert len(logs_cuda) == 2
+    assert logs_cuda[0].startswith("-m u:bob:rw ") and logs_cuda[0].endswith("/dev/nvidia1")
+    assert logs_cuda[1].startswith("-m u:bob:rw ") and logs_cuda[1].endswith("/dev/nvidia3")
+
+    # NoDevFiles / Void / empty -> no-op exit 0
+    for sentinel in ("NoDevFiles", "Void", "-1", ""):
+        proc_noop, logs_noop = _run_acl_script(
+            prolog,
+            env={"SLURM_JOB_USER": "alice", "SLURM_JOB_GPUS": sentinel},
+        )
+        assert proc_noop.returncode == 0
+        assert logs_noop == []
+
+    # Invalid/missing user or invalid GPU index -> non-zero rejection, zero setfacl calls
+    for bad_env in (
+        {"SLURM_JOB_GPUS": "0"},
+        {"SLURM_JOB_USER": "alice;rm", "SLURM_JOB_GPUS": "0"},
+        {"SLURM_JOB_USER": "../root", "SLURM_JOB_GPUS": "0"},
+        {"SLURM_JOB_USER": "alice", "SLURM_JOB_GPUS": "0,notanidx"},
+    ):
+        proc_bad, logs_bad = _run_acl_script(prolog, env=bad_env)
+        assert proc_bad.returncode != 0
+        assert logs_bad == []
+
+
+@requires_bash
+def test_epilog_gpu_acl_preserves_other_running_jobs_including_ranges_and_fails_closed() -> None:
+    epilog = SCRIPTS_DIR / "slurm" / "epilog_gpu_acl.sh"
+
+    # Another RUNNING job (102) holds IDX:0-1 -> Epilog for job 101 (GPUs 0,2)
+    # MUST preserve nvidia0 and revoke ONLY nvidia2.
+    proc_preserve, logs_preserve = _run_acl_script(
+        epilog,
+        env={
+            "SLURM_JOB_USER": "alice",
+            "SLURM_JOB_ID": "101",
+            "SLURM_JOB_GPUS": "0,2",
+        },
+        squeue_stdout="101\n102\n",
+        scontrol_by_jid={
+            "102": "JobId=102 UserId=alice(1001) JobState=RUNNING GRES_IDX=gpu:rtx6000d:2(IDX:0-1)",
+        },
+    )
+    assert proc_preserve.returncode == 0, proc_preserve.stderr
+    assert len(logs_preserve) == 1
+    assert logs_preserve[0].startswith("-x u:alice ") and logs_preserve[0].endswith("/dev/nvidia2")
+
+    # Also test comma-separated IDX:1,3 preservation
+    proc_comma, logs_comma = _run_acl_script(
+        epilog,
+        env={
+            "SLURM_JOB_USER": "alice",
+            "SLURM_JOB_ID": "101",
+            "SLURM_JOB_GPUS": "0,1,3",
+        },
+        squeue_stdout="101\n103\n",
+        scontrol_by_jid={
+            "103": "JobId=103 UserId=alice(1001) JobState=RUNNING GRES_IDX=gpu:rtx6000d:2(IDX:1,3)",
+        },
+    )
+    assert proc_comma.returncode == 0, proc_comma.stderr
+    assert len(logs_comma) == 1
+    assert logs_comma[0].startswith("-x u:alice ") and logs_comma[0].endswith("/dev/nvidia0")
+
+    # Fail-closed revoke when no other running job exists (or squeue absent/empty)
+    proc_revoke, logs_revoke = _run_acl_script(
+        epilog,
+        env={
+            "SLURM_JOB_USER": "alice",
+            "SLURM_JOB_ID": "101",
+            "SLURM_JOB_GPUS": "0,1",
+        },
+        squeue_stdout="101\n",
+    )
+    assert proc_revoke.returncode == 0, proc_revoke.stderr
+    assert len(logs_revoke) == 2
+    assert logs_revoke[0].startswith("-x u:alice ") and logs_revoke[0].endswith("/dev/nvidia0")
+    assert logs_revoke[1].startswith("-x u:alice ") and logs_revoke[1].endswith("/dev/nvidia1")
+
+    proc_nosqueue, logs_nosqueue = _run_acl_script(
+        epilog,
+        env={
+            "SLURM_JOB_USER": "alice",
+            "SLURM_JOB_ID": "101",
+            "SLURM_JOB_GPUS": "0",
+        },
+        include_squeue_in_path=False,
+    )
+    assert proc_nosqueue.returncode == 0
+    assert len(logs_nosqueue) == 1
+    assert logs_nosqueue[0].startswith("-x u:alice ") and logs_nosqueue[0].endswith("/dev/nvidia0")
+
+    # NoDevFiles -> no-op; invalid user/GPU -> non-zero
+    proc_noop, logs_noop = _run_acl_script(
+        epilog,
+        env={"SLURM_JOB_USER": "alice", "SLURM_JOB_GPUS": "NoDevFiles"},
+    )
+    assert proc_noop.returncode == 0
+    assert logs_noop == []
+
+    proc_bad, logs_bad = _run_acl_script(
+        epilog,
+        env={"SLURM_JOB_USER": "bad user", "SLURM_JOB_GPUS": "0"},
+    )
+    assert proc_bad.returncode != 0
+    assert logs_bad == []
+
+
+# ---------------------------------------------------------------------------
+# 3. Static/config validation of templates, examples, and documentation
+# ---------------------------------------------------------------------------
+
+
+def test_udev_and_systemd_templates_static_validation() -> None:
+    udev_text = (SCRIPTS_DIR / "udev" / "99-labrack-permissions.rules").read_text(
+        encoding="utf-8"
+    )
+    assert 'KERNEL=="nvidia[0-9]*"' in udev_text
+    assert 'OWNER="root"' in udev_text
+    assert 'GROUP="gpu-monitor"' in udev_text
+    assert 'MODE="0660"' in udev_text
+    # Must not lock down nvidiactl in the rule itself
+    assert 'KERNEL=="nvidiactl"' not in udev_text
+
+    headroom_text = (
+        SCRIPTS_DIR / "systemd" / "user-.slice.d" / "lab-headroom.conf"
+    ).read_text(encoding="utf-8")
+    assert "[Slice]" in headroom_text
+    assert "CPUAccounting=yes" in headroom_text
+    assert "MemoryAccounting=yes" in headroom_text
+    assert "CPUQuota=" in headroom_text
+    assert "MemoryMax=" in headroom_text
+    assert "MemoryLimit=" in headroom_text
+
+    helper_svc = (SCRIPTS_DIR / "systemd" / "labrack-helper.service").read_text(
+        encoding="utf-8"
+    )
+    assert "User=labrack" in helper_svc
+    assert "Group=labrack" in helper_svc
+    assert "NoNewPrivileges=yes" in helper_svc
+    assert "EnvironmentFile=" in helper_svc
+    assert "--config" in helper_svc
+
+    agent_svc = (SCRIPTS_DIR / "systemd" / "labrack-agent.service").read_text(
+        encoding="utf-8"
+    )
+    assert "User=labrack" in agent_svc
+    assert "SupplementaryGroups=gpu-monitor" in agent_svc
+    assert "RuntimeDirectory=labrack" in agent_svc
+    assert "EnvironmentFile=" in agent_svc
+    assert "lab_helper.node_agent" in agent_svc
+    # Path A requires setuid sudo -> NoNewPrivileges=yes and any systemd seccomp/
+    # privilege-restriction directives that implicitly enable NoNewPrivs=1 on
+    # non-root services MUST NOT be active.
+    active_agent_lines = [
+        ln.strip()
+        for ln in agent_svc.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    forbidden_agent_prefixes = (
+        "NoNewPrivileges=yes",
+        "LockPersonality=",
+        "RestrictRealtime=",
+        "SystemCallFilter=",
+        "SystemCallArchitectures=",
+        "RestrictAddressFamilies=",
+        "RestrictNamespaces=",
+        "MemoryDenyWriteExecute=",
+    )
+    for prefix in forbidden_agent_prefixes:
+        assert not any(
+            ln.startswith(prefix) for ln in active_agent_lines
+        ), f"labrack-agent.service must not set {prefix} (breaks setuid sudo via NoNewPrivs=1)"
+
+
+def test_slurm_and_fleet_example_configs_validate() -> None:
+    slurm_conf = (CONFIG_DIR / "slurm" / "slurm.conf.example").read_text(
+        encoding="utf-8"
+    )
+    for required in (
+        "Prolog=/etc/slurm/prolog_gpu_acl.sh",
+        "Epilog=/etc/slurm/epilog_gpu_acl.sh",
+        "ProctrackType=proctrack/cgroup",
+        "TaskPlugin=task/cgroup,task/affinity",
+        "SelectType=select/cons_tres",
+        "PreemptMode=OFF",
+        "AccountingStorageEnforce=limits,qos",
+        "PrivateData=none",
+        "CoreSpecCount=",
+        "MemSpecLimit=",
+        "AdminLevel=Operator",
+        "PriorityWeightQOS=10000",
+        "PriorityWeightAge=5000",
+        "PriorityDecayHalfLife=3-0",
+        "PriorityMaxAge=7-0",
+        "long:",
+    ):
+        assert required in slurm_conf
+
+    setup_sh = (SCRIPTS_DIR / "setup_pilot_node.sh").read_text(encoding="utf-8")
+    assert "sacctmgr -i add qos long" in setup_sh
+    assert "Priority=1000" in setup_sh
+    assert "MaxWall=7-00:00:00" in setup_sh
+    assert "AdminLevel=Operator" in setup_sh
+    assert "PriorityWeightQOS=10000" in setup_sh
+    assert "apt-mark hold" in setup_sh
+
+    fleet_path = CONFIG_DIR / "fleet.example.yaml"
+    raw_yaml = yaml.safe_load(fleet_path.read_text(encoding="utf-8"))
+    assert isinstance(raw_yaml, dict)
+    cfg = load_config(fleet_path)
+    assert cfg.topology == "route2"
+    assert len(cfg.nodes) == 3
+    assert cfg.policy.long_qos_max_walltime_minutes == 10080
+    assert cfg.get_node("node-1") is not None
+    assert cfg.get_node("node-1").slurm_version == "23.11"
+    assert cfg.get_node("node-1").reservation_scope == "partial_or_whole_node"
+    assert cfg.get_node("node-2") is not None
+    assert cfg.get_node("node-2").reservation_scope == "partial_or_whole_node"
+    assert cfg.get_node("node-2").slurm_version == "23.11"
+    assert cfg.get_node("node-3").slurm_version == "23.11"
+    assert cfg.get_node("node-3").reservation_scope == "partial_or_whole_node"
+
+    # Public-safe: no unredacted private LAN IPs active in YAML nodes
+    for node in cfg.nodes:
+        assert node.agent_url is None
+
+
+def test_docs_spec_runbook_and_readme_completeness_and_public_hygiene() -> None:
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert len(readme_text.strip()) > 500
+    assert "10.0.0." not in readme_text or "10.0.0.x" in readme_text
+    assert "uv run --extra dev pytest -v" in readme_text
+    assert "setup_pilot_node.sh --dry-run" in readme_text
+    assert "prolog_gpu_acl.sh" in readme_text
+    assert "epilog_gpu_acl.sh" in readme_text
+
+    smoke_src = (SCRIPTS_DIR / "smoke_test_pilot.sh").read_text(encoding="utf-8")
+    for token in ("T8:", "T9:", "T10:", "660:root:gpu-monitor", "NoNewPrivs:0", "/usr/local/bin/labrack", "--array="):
+        assert token in smoke_src
+
+    # Internal docs are omitted in public exports; validate doc consistency when present.
+    if not (DOCS_DIR / "SPEC.md").exists():
+        return
+
+    spec_text = (DOCS_DIR / "SPEC.md").read_text(encoding="utf-8")
+    runbook_text = (DOCS_DIR / "RUNBOOK.md").read_text(encoding="utf-8")
+
+    for doc_text in (spec_text, runbook_text):
+        assert len(doc_text.strip()) > 500
+        assert "10.0.0." not in doc_text or "10.0.0.x" in doc_text
+
+    for required_topic in (
+        "Route 2",
+        "long",
+        "0660",
+        "user-.slice",
+        "AdminLevel=Operator",
+    ):
+        assert required_topic in spec_text
+        assert required_topic in runbook_text
+
+    assert "uv sync --extra route2" in runbook_text
+    assert "NoNewPrivileges=yes" in runbook_text
+    assert "grep NoNewPrivs /proc/$PID/status" in runbook_text
+    assert "/etc/modprobe.d/nvidia-labrack.conf" in runbook_text
+    assert "/usr/local/bin/labrack" in runbook_text
+    assert "/usr/local/bin/lab" in runbook_text
+
+    l3_plan_text = (DOCS_DIR / "L3_TEST_PLAN.md").read_text(encoding="utf-8")
+    assert "L3-A1" in l3_plan_text
+    assert "L3-D7" in l3_plan_text
+    assert "L3-E4" in l3_plan_text
+    assert "docs/L3_TEST_PLAN.md" in readme_text
+
+
+@requires_bash
+def test_build_slurm_2311_dry_run_and_skip_slurm_apt() -> None:
+    build_sh = _to_bash_path(SCRIPTS_DIR / "build_slurm_2311.sh")
+    setup_sh = _to_bash_path(SCRIPTS_DIR / "setup_pilot_node.sh")
+
+    build_proc = _run_bash(f"bash {shlex.quote(build_sh)} --dry-run --version 23.11.10 --jobs 4")
+    assert build_proc.returncode == 0, build_proc.stderr
+    assert "Slurm 23.11.10 native build plan:" in build_proc.stdout
+    assert "--prefix=/usr" in build_proc.stdout
+    assert "--sysconfdir=/etc/slurm" in build_proc.stdout
+    assert "libmariadb-dev" in build_proc.stdout
+    assert "libmunge-dev" in build_proc.stdout
+
+    setup_proc = _run_bash(
+        f"bash {shlex.quote(setup_sh)} --dry-run --skip-slurm-apt --gpu-count 3 --gpu-type rtx6000ada"
+    )
+    assert setup_proc.returncode == 0, setup_proc.stderr
+    assert "--skip-slurm-apt" in setup_proc.stdout
+    assert "Gres=gpu:rtx6000ada:3" in setup_proc.stdout
+    assert "File=/dev/nvidia[0-2]" in setup_proc.stdout
+    assert "labrack-gpu-perms.service" in setup_proc.stdout
+    assert "nvidia-modprobe" in setup_proc.stdout
+
+    setup_src = (SCRIPTS_DIR / "setup_pilot_node.sh").read_text(encoding="utf-8")
+    assert "dpkg-statoverride" in setup_src
+    assert "/etc/modprobe.d/nvidia-labrack.conf" in setup_src
+    assert "NVreg_DeviceFileGID=" in setup_src
+    assert "NVreg_DeviceFileMode=0660" in setup_src
+    assert "systemctl enable --now labrack-gpu-perms.service" in setup_src
+    assert "ln -sf /opt/labrack/.venv/bin/labrack /usr/local/bin/labrack" in setup_src
+    assert "ln -sf /opt/labrack/.venv/bin/lab /usr/local/bin/lab" in setup_src
+    assert "--sysname-match='nvidia[0-9]*'" in setup_src
+    assert setup_src.index("systemctl enable --now slurmctld") < setup_src.index(
+        "sacctmgr -i modify qos dev set MaxTRESPerJob=gres/gpu=1"
+    )
+
+

@@ -1,0 +1,271 @@
+/**
+ * Self-contained API client and TypeScript contracts for Exclusive Reservations
+ * and the Admin Workspace (#09). Kept decoupled from types/api.ts until M7b wiring.
+ */
+
+import type { PublicJobView, ReservationView } from "../types/api";
+
+const API_BASE = "/api/v1";
+
+export class AdminApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export type AdminRequestKind = "priority" | "walltime" | "reservation";
+export type AdminRequestStatus =
+  | "pending"
+  | "approved"
+  | "declined"
+  | "cancelled";
+
+export interface PriorityRequestPayload {
+  node_id: string;
+  job_id: string;
+  requested_qos: "priority" | "long";
+  requested_walltime_minutes?: number | null;
+  reason: string;
+}
+
+export interface ReservationRequestPayload {
+  node_id: string;
+  gpu_count: number;
+  whole_node: boolean;
+  collaborators: string[];
+  start_time?: string | null;
+  duration_hours: number;
+  reason: string;
+}
+
+export interface AdminRequestView {
+  request_id: string;
+  kind: AdminRequestKind;
+  requester_user_id: string;
+  requester_display_name: string | null;
+  node_id: string;
+  job_id: string | null;
+  requested_qos: string | null;
+  requested_walltime_minutes: number | null;
+  collaborators: string[];
+  gpu_count: number | null;
+  whole_node: boolean;
+  start_time: string | null;
+  end_time: string | null;
+  duration_hours: number | null;
+  reason: string;
+  status: AdminRequestStatus;
+  reviewed_by: string | null;
+  review_note: string | null;
+  created_reservation_name: string | null;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
+export interface AdminDrainPreview {
+  node_id: string;
+  display_name: string;
+  slurm_state: string;
+  drain_reason: string | null;
+  gpu_count: number;
+  running_jobs: PublicJobView[];
+  estimated_drain_finish_at: string | null;
+  estimated_drain_minutes: number;
+  active_reservations: ReservationView[];
+  upcoming_reservations: ReservationView[];
+}
+
+export interface AdminInboxResponse {
+  generated_at: string;
+  requests: AdminRequestView[];
+  pending_count: number;
+  drain_previews: AdminDrainPreview[];
+}
+
+export interface AdminDecisionPayload {
+  note?: string | null;
+  start_time?: string | null;
+}
+
+export interface NodeControlResponse {
+  ok: boolean;
+  node_id: string;
+  slurm_state: string;
+  reason: string | null;
+  audit_id: string;
+}
+
+export interface EmergencyTerminatePayload {
+  confirm: boolean;
+  reason: string;
+}
+
+export interface EmergencyTerminateResponse {
+  terminated: boolean;
+  node_id: string;
+  job_id: string;
+  audit_id: string;
+  notified_user_id: string | null;
+}
+
+export interface ReservationReleaseResponse {
+  released: boolean;
+  node_id: string;
+  reservation_name: string;
+  audit_id: string;
+  acted_notification_ids: string[];
+}
+
+export interface AuditLogEntryView {
+  audit_id: string;
+  actor_user_id: string;
+  action: string;
+  node_id: string | null;
+  target_id: string;
+  reason: string | null;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AuditLogResponse {
+  entries: AuditLogEntryView[];
+  total: number;
+}
+
+async function requestAdminJson<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(init.headers);
+  headers.set("Accept", "application/json");
+  if (init.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const response = await fetch(path, {
+    ...init,
+    credentials: "include",
+    headers,
+  });
+  if (!response.ok) {
+    let detail = response.statusText;
+    try {
+      const body = (await response.json()) as { detail?: string };
+      if (body.detail) detail = body.detail;
+    } catch {
+      // Ignore non-JSON error bodies.
+    }
+    throw new AdminApiError(response.status, detail);
+  }
+  return (await response.json()) as T;
+}
+
+export function submitPriorityRequest(
+  payload: PriorityRequestPayload,
+): Promise<AdminRequestView> {
+  return requestAdminJson<AdminRequestView>(`${API_BASE}/requests/priority`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function submitReservationRequest(
+  payload: ReservationRequestPayload,
+): Promise<AdminRequestView> {
+  return requestAdminJson<AdminRequestView>(
+    `${API_BASE}/requests/reservations`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function releaseReservation(
+  nodeId: string,
+  reservationName: string,
+): Promise<ReservationReleaseResponse> {
+  return requestAdminJson<ReservationReleaseResponse>(
+    `${API_BASE}/reservations/${encodeURIComponent(nodeId)}/${encodeURIComponent(reservationName)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function fetchAdminInbox(
+  signal?: AbortSignal,
+): Promise<AdminInboxResponse> {
+  return requestAdminJson<AdminInboxResponse>(`${API_BASE}/admin/inbox`, {
+    signal,
+  });
+}
+
+export function approveAdminRequest(
+  requestId: string,
+  payload?: AdminDecisionPayload,
+): Promise<AdminRequestView> {
+  return requestAdminJson<AdminRequestView>(
+    `${API_BASE}/admin/requests/${encodeURIComponent(requestId)}/approve`,
+    {
+      method: "POST",
+      body: payload ? JSON.stringify(payload) : undefined,
+    },
+  );
+}
+
+export function declineAdminRequest(
+  requestId: string,
+  payload?: AdminDecisionPayload,
+): Promise<AdminRequestView> {
+  return requestAdminJson<AdminRequestView>(
+    `${API_BASE}/admin/requests/${encodeURIComponent(requestId)}/decline`,
+    {
+      method: "POST",
+      body: payload ? JSON.stringify(payload) : undefined,
+    },
+  );
+}
+
+export function drainNode(
+  nodeId: string,
+  reason: string,
+): Promise<NodeControlResponse> {
+  return requestAdminJson<NodeControlResponse>(
+    `${API_BASE}/admin/nodes/${encodeURIComponent(nodeId)}/drain`,
+    {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    },
+  );
+}
+
+export function resumeNode(nodeId: string): Promise<NodeControlResponse> {
+  return requestAdminJson<NodeControlResponse>(
+    `${API_BASE}/admin/nodes/${encodeURIComponent(nodeId)}/resume`,
+    { method: "POST" },
+  );
+}
+
+export function emergencyTerminateJob(
+  nodeId: string,
+  jobId: string,
+  payload: EmergencyTerminatePayload,
+): Promise<EmergencyTerminateResponse> {
+  return requestAdminJson<EmergencyTerminateResponse>(
+    `${API_BASE}/admin/jobs/${encodeURIComponent(nodeId)}/${encodeURIComponent(jobId)}/terminate`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function fetchAuditLog(
+  limit = 100,
+  signal?: AbortSignal,
+): Promise<AuditLogResponse> {
+  return requestAdminJson<AuditLogResponse>(
+    `${API_BASE}/admin/audit?limit=${encodeURIComponent(String(limit))}`,
+    { signal },
+  );
+}

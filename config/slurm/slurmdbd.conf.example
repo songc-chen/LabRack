@@ -1,0 +1,15 @@
+# Sanitized Slurm slurmdbd.conf Example (Localhost-only Route 2)
+# Must be chmod 600 and owned by slurm:slurm.
+AuthType=auth/munge
+DbdHost=<HOSTNAME>
+DbdAddr=127.0.0.1
+DbdPort=6819
+SlurmUser=slurm
+LogFile=/var/log/slurm/slurmdbd.log
+PidFile=/var/spool/slurm/slurmdbd.pid
+StorageType=accounting_storage/mysql
+StorageHost=127.0.0.1
+StoragePort=3306
+StorageUser=slurm
+StoragePass=<GENERATED_RANDOM_PASSWORD>
+StorageLoc=slurm_acct_db

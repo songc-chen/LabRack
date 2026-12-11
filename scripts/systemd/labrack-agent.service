@@ -1,0 +1,52 @@
+# systemd unit for the per-workstation LabRack Route-2 Node Agent (Path A non-root).
+#
+# Runs on EVERY managed workstation as the non-root `labrack` service user:
+# - Exposes local Unix socket `/run/labrack/peercred.sock` (SO_PEERCRED auth)
+# - Collects pynvml + /proc/<pid>/cgroup telemetry (requires `gpu-monitor` group)
+# - Executes Slurm read/control queries (`AdminLevel=Operator` for signed Nice & reservations)
+# - Submits user jobs / checks user paths via restricted `sudo -u <mapped_user>`
+#
+# IMPORTANT: Do NOT set `NoNewPrivileges=yes` here; Path A restricted `sudoers`
+# requires setuid `sudo` to drop privileges into mapped local user accounts (uid >= 1000).
+#
+# Install to: /etc/systemd/system/labrack-agent.service
+# Enable:     sudo systemctl daemon-reload && sudo systemctl enable --now labrack-agent
+#
+# Prerequisites:
+#   1. Service user `labrack` in supplementary group `gpu-monitor`
+#   2. Restricted `/etc/sudoers.d/labrack-agent` (see docs/RUNBOOK.md)
+#   3. Secret env file `/etc/labrack/node-agent.env` (`chmod 0640`, owned by `root:labrack`)
+#      defining LABRACK_CONFIG, LABRACK_NODE_ID, LABRACK_HMAC_SECRET,
+#      <node's agent_token_env> (e.g. LABRACK_AGENT_TOKEN_NODE1),
+#      LABRACK_AGENT_HOST, LABRACK_AGENT_PORT, and LABRACK_PEERCRED_SOCKET.
+
+[Unit]
+Description=LabRack Route-2 Per-Node Agent (SO_PEERCRED, pynvml & Slurm Wrapper)
+After=network-online.target slurmctld.service slurmd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=labrack
+Group=labrack
+SupplementaryGroups=gpu-monitor
+RuntimeDirectory=labrack
+RuntimeDirectoryMode=0755
+WorkingDirectory=/opt/labrack
+EnvironmentFile=/etc/labrack/node-agent.env
+# Alternative if invoking via uv directly:
+# ExecStart=/usr/local/bin/uv run --no-sync python -m lab_helper.node_agent
+ExecStart=/opt/labrack/.venv/bin/python -m lab_helper.node_agent
+Restart=on-failure
+RestartSec=5
+
+# Hardening compatible with setuid sudo-u into user home directories.
+# Do NOT add seccomp-enabling directives (e.g. LockPersonality=yes,
+# RestrictRealtime=yes, SystemCallFilter=...): systemd implicitly sets
+# NoNewPrivs=1 on non-root services with seccomp filters, which breaks
+# setuid /usr/bin/sudo.
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

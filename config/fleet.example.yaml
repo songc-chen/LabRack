@@ -1,0 +1,123 @@
+# Sanitized example configuration for the Thin Helper Layer (Route 2: per-node Slurm).
+# Copy to config/helper.local.yaml (gitignored) or /etc/labrack/fleet.yaml and customize
+# for your intranet fleet. Never commit real hostnames, private IPs, secrets, or real user inventories.
+
+topology: route2
+
+# Environment variable name holding the shared HMAC secret used to verify
+# SO_PEERCRED OS identity assertions (required in --config production mode).
+# helper_hmac_secret_env: LABRACK_HMAC_SECRET
+
+# Operational persistence (SQLite WAL; zero Slurm scheduling ledger duplication).
+# storage:
+#   sqlite_path: /var/lib/labrack/state.db
+
+# Optional strictly 1-to-1 private notification channels (never public @all webhooks).
+# notifications:
+#   public_base_url: "http://labrack.example.local:8000"
+#   wecom_corp_id: "ww0000000000000000"
+#   wecom_agent_id: "1000001"
+#   wecom_secret_env: LABRACK_WECOM_SECRET
+#   wxpusher_app_token_env: LABRACK_WXPUSHER_TOKEN
+#   smtp_host: "smtp.example.local"
+#   smtp_port: 587
+#   smtp_from: "labrack@example.local"
+
+policy:
+  telemetry_staleness_seconds: 90
+  dashboard_refresh_seconds: 5
+  dev_qos_max_walltime_minutes: 120
+  normal_qos_max_walltime_minutes: 4320
+  long_qos_max_walltime_minutes: 10080
+  priority_qos_max_walltime_minutes: 10080
+  max_exclusive_reservation_days: 7
+  max_submit_jobs_per_user: 5
+  fairshare_half_life_hours: 72
+  idle_squatting_window_minutes: 30
+  unused_reservation_nudge_hours: 6
+  # allow_web_submit: true
+  # cookie_secure: false
+
+nodes:
+  - node_id: node-1
+    display_name: "Workstation 1 (2x RTX 4090)"
+    gpu_model: "RTX 4090"
+    gpu_count: 2
+    gpu_vram_gb: 24
+    gpu_tdp_watts: 450
+    allocatable_cpus: 44
+    allocatable_mem_gb: 400
+    total_cpus: 48
+    total_mem_gb: 451
+    slurm_version: "23.11"
+    reservation_scope: "partial_or_whole_node"
+    partition: "main"
+    # Route-2 per-node agent wiring (set in private config only):
+    # agent_url: "http://10.0.0.11:8420"
+    # agent_token_env: LABRACK_AGENT_TOKEN_NODE1
+    # peercred_socket_path: "/run/labrack/peercred.sock"
+
+  - node_id: node-2
+    display_name: "Workstation 2 (3x RTX 6000 Ada)"
+    gpu_model: "RTX 6000 Ada"
+    gpu_count: 3
+    gpu_vram_gb: 48
+    gpu_tdp_watts: 300
+    allocatable_cpus: 30
+    allocatable_mem_gb: 480
+    total_cpus: 32
+    total_mem_gb: 515
+    slurm_version: "23.11"
+    reservation_scope: "partial_or_whole_node"
+    partition: "main"
+    # agent_url: "http://10.0.0.12:8420"
+    # agent_token_env: LABRACK_AGENT_TOKEN_NODE2
+    # peercred_socket_path: "/run/labrack/peercred.sock"
+
+  - node_id: node-3
+    display_name: "Workstation 3 (4x RTX 6000D)"
+    gpu_model: "RTX 6000D"
+    gpu_count: 4
+    gpu_vram_gb: 86
+    gpu_tdp_watts: 600
+    allocatable_cpus: 120
+    allocatable_mem_gb: 232
+    total_cpus: 128
+    total_mem_gb: 257
+    slurm_version: "23.11"
+    reservation_scope: "partial_or_whole_node"
+    partition: "main"
+    # agent_url: "http://10.0.0.13:8420"
+    # agent_token_env: LABRACK_AGENT_TOKEN_NODE3
+    # peercred_socket_path: "/run/labrack/peercred.sock"
+
+# Canonical human Job Owner mapping across independent Route-2 workstations.
+# Pairing (lab auth web) and token minting enforce strict allowlist membership:
+# only local Linux users mapped here can authenticate and submit jobs.
+users:
+  - user_id: alice
+    display_name: "Alice"
+    aliases:
+      node-1: alice_w1
+      node-2: alicex
+      node-3: alice
+    is_admin: true
+    # wecom_user_id: "alice.chan"
+    # wxpusher_uid: "UID_example_alice"
+    # email: "alice@example.local"
+
+  - user_id: bob
+    display_name: "Bob"
+    aliases:
+      node-1: bob
+      node-2: bob_lab
+      node-3: bob
+    is_admin: false
+
+  - user_id: carol
+    display_name: "Carol"
+    aliases:
+      node-1: carol
+      node-2: carol
+      node-3: carol_c
+    is_admin: false
