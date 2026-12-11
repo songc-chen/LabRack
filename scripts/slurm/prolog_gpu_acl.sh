@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Slurm Prolog: Grant per-job GPU device ACLs strictly to allocated /dev/nvidia<idx>.
 #
-# Paired with scripts/udev/99-labgpu-permissions.rules (0660 root:gpu-monitor) and
+# Paired with scripts/udev/99-labrack-permissions.rules (0660 root:gpu-monitor) and
 # scripts/slurm/epilog_gpu_acl.sh so raw SSH sessions cannot access GPUs while
 # active Slurm jobs (lab dev / lab run / srun / sbatch) retain normal CUDA access.
 #

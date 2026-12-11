@@ -17,29 +17,29 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import pytest
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     FakeIdentityVerifierAdapter,
     FakeSlurmAdapter,
     FakeTelemetryAdapter,
     InMemoryPrivateNotifier,
 )
-from lab_helper.api import create_app
-from lab_helper.config import load_config
-from lab_helper.models import (
+from labrack.api import create_app
+from labrack.config import load_config
+from labrack.models import (
     RawGpuTelemetry,
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
 )
-from lab_helper.services.notifications import NotificationService
-from lab_helper.services.patrol import PatrolService
-from lab_helper.store import OperationalStore
-from labgpu.cli import (
+from labrack.services.notifications import NotificationService
+from labrack.services.patrol import PatrolService
+from labrack.store import OperationalStore
+from labrack.cli import (
     build_dev_subshell_launcher,
     detect_local_node,
     main as lab_cli_main,
 )
-from labgpu.client import LabApiClient
+from labrack.client import LabApiClient
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"
@@ -179,19 +179,19 @@ def test_detect_local_node_matches_hostname_slurm_node_and_single_node_fallback(
     ]
 
     # Match via hostname short name
-    monkeypatch.setattr("labgpu.cli.socket.gethostname", lambda: "ubuntu")
+    monkeypatch.setattr("labrack.cli.socket.gethostname", lambda: "ubuntu")
     assert detect_local_node(multi_nodes) == "node-2"
 
     # Match via FQDN hostname
-    monkeypatch.setattr("labgpu.cli.socket.gethostname", lambda: "ws-4090")
+    monkeypatch.setattr("labrack.cli.socket.gethostname", lambda: "ws-4090")
     assert detect_local_node(multi_nodes) == "node-1"
 
     # Match via slurm_node when hostname is unset
-    monkeypatch.setattr("labgpu.cli.socket.gethostname", lambda: "rtx6000d-host.local")
+    monkeypatch.setattr("labrack.cli.socket.gethostname", lambda: "rtx6000d-host.local")
     assert detect_local_node(multi_nodes) == "node-3"
 
     # Unmatched multi-node fleet -> None (forces explicit --node)
-    monkeypatch.setattr("labgpu.cli.socket.gethostname", lambda: "random-laptop")
+    monkeypatch.setattr("labrack.cli.socket.gethostname", lambda: "random-laptop")
     assert detect_local_node(multi_nodes) is None
 
     # Unmatched single-node fleet -> automatic fallback to sole node

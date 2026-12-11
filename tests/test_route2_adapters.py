@@ -21,7 +21,7 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     AdapterError,
     IdentityVerificationError,
     NodeUnreachableError,
@@ -32,27 +32,27 @@ from lab_helper.adapters import (
     Route2SlurmAdapter,
     Route2TelemetryAdapter,
 )
-from lab_helper.adapters.auth_peercred import compute_peercred_hmac
-from lab_helper.config import HelperConfig, NotificationChannelsConfig, load_config
-from lab_helper.main import build_app_from_config, run_background_tick
-from lab_helper.models import (
+from labrack.adapters.auth_peercred import compute_peercred_hmac
+from labrack.config import HelperConfig, NotificationChannelsConfig, load_config
+from labrack.main import build_app_from_config, run_background_tick
+from labrack.models import (
     NotificationMessage,
     OSIdentityAssertion,
     RawJobSubmission,
     RawNodeTelemetry,
     RawSlurmReservation,
 )
-from lab_helper import node_agent
-from lab_helper.node_agent import (
+from labrack import node_agent
+from labrack.node_agent import (
     build_peercred_assertion,
     create_node_agent_app,
     handle_peercred_connection,
     resolve_node_agent_secrets,
     validate_dependency,
 )
-from lab_helper.services.notifications import NotificationService
-from lab_helper.store import NotificationPrefsRecord, OperationalStore
-from labgpu import __main__ as labgpu_main
+from labrack.services.notifications import NotificationService
+from labrack.store import NotificationPrefsRecord, OperationalStore
+from labrack import __main__ as labgpu_main
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"
@@ -1326,7 +1326,7 @@ def test_route2_private_notifier_channels_broadcast_rejection_and_silent_degrada
 
 
 # ---------------------------------------------------------------------------
-# 5. main.py (--config fail-closed, background loop) & labgpu.__main__ CLI
+# 5. main.py (--config fail-closed, background loop) & labrack.__main__ CLI
 # ---------------------------------------------------------------------------
 
 
@@ -1428,7 +1428,7 @@ def test_labgpu_main_cli_demo_and_config_flags(
         labgpu_main.main(["--demo", "--config", str(EXAMPLE_CONFIG_PATH)])
     assert exc_both.value.code == 2
 
-    # --demo invokes uvicorn on lab_helper.main:app
+    # --demo invokes uvicorn on labrack.main:app
     uvicorn_calls: List[Tuple[Any, str, int]] = []
     monkeypatch.setattr(
         labgpu_main.uvicorn,
@@ -1436,7 +1436,7 @@ def test_labgpu_main_cli_demo_and_config_flags(
         lambda target, host, port: uvicorn_calls.append((target, host, port)),
     )
     labgpu_main.main(["--demo", "--port", "9001"])
-    assert uvicorn_calls == [("lab_helper.main:app", "127.0.0.1", 9001)]
+    assert uvicorn_calls == [("labrack.main:app", "127.0.0.1", 9001)]
 
     # --config builds production app and sets LAB_HELPER_CONFIG
     raw = yaml.safe_load(EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8"))

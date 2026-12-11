@@ -10,27 +10,27 @@ from typing import Dict, List, Optional
 import pytest
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     AdapterError,
     FakeIdentityVerifierAdapter,
     FakeSlurmAdapter,
     FakeTelemetryAdapter,
     InMemoryPrivateNotifier,
 )
-from lab_helper.api import create_app
-from lab_helper.api.routers import fairshare as fairshare_router_mod
-from lab_helper.config import HelperConfig, load_config
-from lab_helper.models import (
+from labrack.api import create_app
+from labrack.api.routers import fairshare as fairshare_router_mod
+from labrack.config import HelperConfig, load_config
+from labrack.models import (
     RawGpuTelemetry,
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
     RawSlurmReservation,
 )
-from lab_helper.services.auth import SESSION_COOKIE_NAME
-from lab_helper.services.fairshare import FairshareService
-from lab_helper.services.nice_reconciler import NiceReconciler
-from lab_helper.store import OperationalStore
+from labrack.services.auth import SESSION_COOKIE_NAME
+from labrack.services.fairshare import FairshareService
+from labrack.services.nice_reconciler import NiceReconciler
+from labrack.store import OperationalStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"

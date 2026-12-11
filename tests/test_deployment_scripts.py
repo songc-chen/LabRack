@@ -12,7 +12,7 @@ from typing import Dict, Optional
 import pytest
 import yaml
 
-from lab_helper.config import load_config
+from labrack.config import load_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -399,7 +399,7 @@ def test_udev_and_systemd_templates_static_validation() -> None:
     assert "SupplementaryGroups=gpu-monitor" in agent_svc
     assert "RuntimeDirectory=labrack" in agent_svc
     assert "EnvironmentFile=" in agent_svc
-    assert "lab_helper.node_agent" in agent_svc
+    assert "labrack.node_agent" in agent_svc
     # Path A requires setuid sudo -> NoNewPrivileges=yes and any systemd seccomp/
     # privilege-restriction directives that implicitly enable NoNewPrivs=1 on
     # non-root services MUST NOT be active.

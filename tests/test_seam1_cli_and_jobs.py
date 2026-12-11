@@ -13,25 +13,25 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import pytest
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     FakeIdentityVerifierAdapter,
     FakeSlurmAdapter,
     FakeTelemetryAdapter,
     InMemoryPrivateNotifier,
 )
-from lab_helper.api import create_app
-from lab_helper.api.routers.jobs import router as jobs_router
-from lab_helper.config import UserIdentityConfig, load_config
-from lab_helper.models import (
+from labrack.api import create_app
+from labrack.api.routers.jobs import router as jobs_router
+from labrack.config import UserIdentityConfig, load_config
+from labrack.models import (
     RawGpuTelemetry,
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
     RawSlurmReservation,
 )
-from lab_helper.store import OperationalStore
-from labgpu.cli import main as lab_cli_main
-from labgpu.client import (
+from labrack.store import OperationalStore
+from labrack.cli import main as lab_cli_main
+from labrack.client import (
     LabApiClient,
     LabCliError,
     acquire_os_assertion,
@@ -1582,7 +1582,7 @@ def test_cli_auth_web_token_list_revoke_and_socket_seam(tmp_path, monkeypatch):
                 fetch_peercred_assertion(missing_sock)
 
         monkeypatch.setattr(
-            "labgpu.client.subprocess.run",
+            "labrack.client.subprocess.run",
             lambda *a, **kw: type(
                 "P", (), {"returncode": 1, "stdout": "", "stderr": "no munge"}
             )(),

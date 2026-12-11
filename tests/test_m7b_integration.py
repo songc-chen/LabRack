@@ -9,25 +9,25 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     FakeIdentityVerifierAdapter,
     FakeSlurmAdapter,
     FakeTelemetryAdapter,
     InMemoryPrivateNotifier,
 )
-from lab_helper.api import create_app
-from lab_helper.config import load_config
-from lab_helper.main import build_demo_app
-from lab_helper.models import (
+from labrack.api import create_app
+from labrack.config import load_config
+from labrack.main import build_demo_app
+from labrack.models import (
     RawGpuTelemetry,
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
     RawSlurmReservation,
 )
-from lab_helper.services.admin import AdminService
-from lab_helper.services.swaps import SwapService
-from labgpu.cli import main as lab_cli_main
+from labrack.services.admin import AdminService
+from labrack.services.swaps import SwapService
+from labrack.cli import main as lab_cli_main
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"
@@ -468,7 +468,7 @@ def test_lab_cli_help_registers_yield_and_swap_and_pyproject_has_mcp_extra():
     assert "yield" in help_text
     assert "swap" in help_text
 
-    # Direct subcommand --help succeeds cleanly via labgpu.cli:main
+    # Direct subcommand --help succeeds cleanly via labrack.cli:main
     for subcmd in ("yield", "swap"):
         with io.StringIO() as sub_out, io.StringIO() as sub_err:
             try:
@@ -482,7 +482,7 @@ def test_lab_cli_help_registers_yield_and_swap_and_pyproject_has_mcp_extra():
         dep.startswith("mcp>=")
         for dep in pyproject_data["project"]["optional-dependencies"]["mcp"]
     )
-    assert pyproject_data["project"]["scripts"]["labgpu-mcp"] == "labgpu.mcp_server:serve"
+    assert pyproject_data["project"]["scripts"]["labgpu-mcp"] == "labrack.mcp_server:serve"
 
 
 def test_build_demo_app_frozen_clock_determinism_and_wave3_routes():

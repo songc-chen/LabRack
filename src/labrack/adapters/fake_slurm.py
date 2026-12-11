@@ -1,0 +1,555 @@
+"""Deterministic in-memory Fake Slurm Adapter for Seam 1 testing and local dev."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+from labrack.adapters.ports import AdapterError, NodeUnreachableError
+from labrack.models import (
+    RawJobSubmission,
+    RawSlurmJob,
+    RawSlurmNode,
+    RawSlurmReservation,
+)
+from labrack.node_agent import validate_dependency
+from labrack.translator import normalize_slurm_state
+
+ClockFn = Callable[[], datetime]
+
+_QOS_TIER_PRIORITY: Dict[str, int] = {
+    "normal": 1000,
+    "long": 1000,
+    "dev": 2000,
+    "priority": 5000,
+}
+_TERMINAL_STATES = {"COMPLETED", "CANCELLED", "TIMEOUT", "FAILED"}
+_ALLOCATED_STATES = {"RUNNING", "CF", "CONFIGURING", "CG", "COMPLETING", "SUSPENDED"}
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class FakeSlurmAdapter:
+    """In-memory simulation of independent per-node (Route 2) or single-cluster Slurm."""
+
+    def __init__(
+        self,
+        nodes: Iterable[RawSlurmNode] = (),
+        jobs: Iterable[RawSlurmJob] = (),
+        reservations: Iterable[RawSlurmReservation] = (),
+        unreachable_nodes: Iterable[str] = (),
+        *,
+        completed_jobs: Iterable[RawSlurmJob] = (),
+        max_submit_jobs_per_user: int = 5,
+        allow_all_paths: bool = False,
+        clock: ClockFn = _utc_now,
+    ) -> None:
+        self._nodes: Dict[str, RawSlurmNode] = {
+            node.node_id: node.model_copy(deep=True) for node in nodes
+        }
+        self._jobs: Dict[str, List[RawSlurmJob]] = {}
+        for job in jobs:
+            self._jobs.setdefault(job.node_id, []).append(job.model_copy(deep=True))
+        self._completed_jobs: Dict[str, List[RawSlurmJob]] = {}
+        for job in completed_jobs:
+            self._completed_jobs.setdefault(job.node_id, []).append(
+                job.model_copy(deep=True)
+            )
+        self._reservations: Dict[str, List[RawSlurmReservation]] = {}
+        for reservation in reservations:
+            self._reservations.setdefault(reservation.node_id, []).append(
+                reservation.model_copy(deep=True)
+            )
+        self._unreachable_nodes: Set[str] = set(unreachable_nodes)
+        self._base_priorities: Dict[Tuple[str, str], int] = {}
+        self._existing_paths: Set[Tuple[str, str, str]] = set()
+        self._allow_all_paths = allow_all_paths
+        self._max_submit_jobs_per_user = max_submit_jobs_per_user
+        self._qos_max_walltime: Dict[str, int] = {
+            "dev": 120,
+            "normal": 4320,
+            "long": 10080,
+            "priority": 10080,
+        }
+        self._clock = clock
+        self._next_job_seq = 5000
+
+    # ---- Test & simulation helpers ----
+
+    def set_node_unreachable(self, node_id: str, unreachable: bool = True) -> None:
+        if unreachable:
+            self._unreachable_nodes.add(node_id)
+        else:
+            self._unreachable_nodes.discard(node_id)
+
+    def upsert_node(self, node: RawSlurmNode) -> None:
+        self._nodes[node.node_id] = node.model_copy(deep=True)
+
+    def add_job(self, job: RawSlurmJob) -> None:
+        self._jobs.setdefault(job.node_id, []).append(job.model_copy(deep=True))
+
+    def add_completed_job(self, job: RawSlurmJob) -> None:
+        self._completed_jobs.setdefault(job.node_id, []).append(
+            job.model_copy(deep=True)
+        )
+
+    def register_path(self, node_id: str, local_username: str, path: str) -> None:
+        self._existing_paths.add((node_id, local_username, path))
+
+    def set_allow_all_paths(self, allow: bool) -> None:
+        self._allow_all_paths = allow
+
+    def set_max_submit_jobs_per_user(self, limit: int) -> None:
+        self._max_submit_jobs_per_user = limit
+
+    def start_job(
+        self,
+        node_id: str,
+        job_id: str,
+        *,
+        allocated_gpu_indices: Optional[List[int]] = None,
+    ) -> RawSlurmJob:
+        self._ensure_reachable(node_id)
+        target_job: Optional[RawSlurmJob] = None
+        for job in self._jobs.get(node_id, []):
+            if job.job_id == job_id:
+                target_job = job
+                break
+        if target_job is None:
+            raise AdapterError(f"Job {job_id} not found on {node_id}")
+
+        target_job.raw_state = "RUNNING"
+        target_job.raw_reason = "None"
+        if target_job.started_at is None:
+            target_job.started_at = self._clock()
+        if allocated_gpu_indices is not None:
+            target_job.allocated_gpu_indices = list(allocated_gpu_indices)
+
+        dep_tag = f"after:{job_id}"
+        for j in self._jobs.get(node_id, []):
+            if (
+                j.job_id != job_id
+                and normalize_slurm_state(j.raw_state) == "pending"
+                and j.dependency == dep_tag
+            ):
+                j.dependency = None
+                if j.raw_reason != "JobHeldUser":
+                    j.raw_reason = "Resources"
+
+        return target_job.model_copy(deep=True)
+
+    # ---- Internal helpers ----
+
+    def _ensure_reachable(self, node_id: str) -> None:
+        if node_id in self._unreachable_nodes:
+            raise NodeUnreachableError(f"Slurm controller unreachable for {node_id}")
+
+    def _get_base_priority(self, job: RawSlurmJob) -> int:
+        key = (job.node_id, job.job_id)
+        if key not in self._base_priorities:
+            self._base_priorities[key] = job.priority + job.nice
+        return self._base_priorities[key]
+
+    def _alloc_job_id(self) -> str:
+        existing = {
+            job.job_id
+            for jobs in list(self._jobs.values()) + list(self._completed_jobs.values())
+            for job in jobs
+        }
+        while str(self._next_job_seq) in existing:
+            self._next_job_seq += 1
+        jid = str(self._next_job_seq)
+        self._next_job_seq += 1
+        return jid
+
+    # ---- SlurmAdapter protocol ----
+
+    def get_node(self, node_id: str) -> RawSlurmNode:
+        self._ensure_reachable(node_id)
+        node = self._nodes.get(node_id)
+        if node is None:
+            raise NodeUnreachableError(f"Unknown Slurm node: {node_id}")
+        return node.model_copy(deep=True)
+
+    def list_jobs(self, node_id: str) -> List[RawSlurmJob]:
+        self._ensure_reachable(node_id)
+        return [job.model_copy(deep=True) for job in self._jobs.get(node_id, [])]
+
+    def list_completed_jobs(
+        self,
+        node_id: str,
+        *,
+        local_username: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[RawSlurmJob]:
+        self._ensure_reachable(node_id)
+        seen: Set[str] = set()
+        results: List[RawSlurmJob] = []
+        candidates = list(self._completed_jobs.get(node_id, [])) + [
+            j
+            for j in self._jobs.get(node_id, [])
+            if j.raw_state.strip().upper().split("+")[0] in _TERMINAL_STATES
+        ]
+        for job in sorted(candidates, key=lambda j: j.submitted_at, reverse=True):
+            if job.job_id in seen:
+                continue
+            if local_username is not None and job.local_username != local_username:
+                continue
+            seen.add(job.job_id)
+            results.append(job.model_copy(deep=True))
+            if len(results) >= limit:
+                break
+        return results
+
+    def get_job(self, node_id: str, job_id: str) -> Optional[RawSlurmJob]:
+        self._ensure_reachable(node_id)
+        for job in self._jobs.get(node_id, []):
+            if job.job_id == job_id:
+                return job.model_copy(deep=True)
+        return None
+
+    def submit_job(self, submission: RawJobSubmission) -> RawSlurmJob:
+        self._ensure_reachable(submission.node_id)
+        node = self._nodes.get(submission.node_id)
+        if node is None:
+            raise NodeUnreachableError(f"Unknown Slurm node: {submission.node_id}")
+
+        if submission.qos not in _QOS_TIER_PRIORITY:
+            raise AdapterError(f"Unsupported QOS: {submission.qos}")
+        if submission.qos == "dev" and submission.gpu_count > 1:
+            raise AdapterError("dev QOS allows at most 1 GPU per job")
+        max_wall = self._qos_max_walltime[submission.qos]
+        if submission.walltime_limit_minutes > max_wall:
+            raise AdapterError(
+                f"Walltime {submission.walltime_limit_minutes}m exceeds {submission.qos} QOS limit ({max_wall}m)"
+            )
+        if submission.gpu_count > node.gpus_total:
+            raise AdapterError(
+                f"Requested {submission.gpu_count} GPUs exceeds node capacity ({node.gpus_total})"
+            )
+        if submission.cpus > node.cpus_total:
+            raise AdapterError(
+                f"Requested {submission.cpus} CPUs exceeds node capacity ({node.cpus_total})"
+            )
+        if submission.mem_gb > node.mem_total_gb:
+            raise AdapterError(
+                f"Requested {submission.mem_gb} GB RAM exceeds node capacity ({node.mem_total_gb} GB)"
+            )
+
+        active_in_qos = sum(
+            1
+            for j in self._jobs.get(submission.node_id, [])
+            if j.local_username == submission.local_username
+            and j.qos == submission.qos
+            and j.raw_state.strip().upper().split("+")[0] not in _TERMINAL_STATES
+        )
+        if active_in_qos >= self._max_submit_jobs_per_user:
+            raise AdapterError(
+                f"QOSMaxJobsPerUserLimit reached ({self._max_submit_jobs_per_user})"
+            )
+
+        if submission.reservation_name is not None:
+            matched_res = next(
+                (
+                    r
+                    for r in self._reservations.get(submission.node_id, [])
+                    if r.reservation_name == submission.reservation_name
+                ),
+                None,
+            )
+            if matched_res is None:
+                raise AdapterError(
+                    f"Reservation {submission.reservation_name} not found on {submission.node_id}"
+                )
+            if submission.local_username not in matched_res.local_usernames:
+                raise AdapterError(
+                    f"User {submission.local_username} is not authorized for reservation {submission.reservation_name}"
+                )
+
+        new_dependency: Optional[str] = None
+        new_raw_reason = "Resources"
+        if submission.dependency is not None:
+            try:
+                cleaned_dep = validate_dependency(submission.dependency)
+            except ValueError as exc:
+                raise AdapterError(str(exc)) from exc
+            dep_job_id = cleaned_dep.split(":", 1)[1]
+            dep_job = next(
+                (
+                    j
+                    for j in self._jobs.get(submission.node_id, [])
+                    if j.job_id == dep_job_id
+                ),
+                None,
+            )
+            if dep_job is None:
+                raise AdapterError(
+                    f"Batch job submission failed: Invalid job id specified / invalid dependency ({cleaned_dep})"
+                )
+            dep_state = normalize_slurm_state(dep_job.raw_state)
+            if (
+                dep_state == "completed"
+                or dep_job.started_at is not None
+                or dep_state in {"running", "starting", "completing", "suspended"}
+            ):
+                new_dependency = None
+                new_raw_reason = "Resources"
+            elif dep_state == "pending":
+                new_dependency = cleaned_dep
+                new_raw_reason = "Dependency"
+            else:
+                new_dependency = cleaned_dep
+                new_raw_reason = "DependencyNeverSatisfied"
+
+        if submission.hold:
+            new_raw_reason = "JobHeldUser"
+
+        job_id = self._alloc_job_id()
+        base_priority = _QOS_TIER_PRIORITY[submission.qos]
+        job = RawSlurmJob(
+            job_id=job_id,
+            node_id=submission.node_id,
+            local_username=submission.local_username,
+            partition=submission.partition,
+            qos=submission.qos,
+            raw_state="PENDING",
+            raw_reason=new_raw_reason,
+            gpu_count=submission.gpu_count,
+            allocated_gpu_indices=[],
+            cpus=submission.cpus,
+            mem_gb=submission.mem_gb,
+            walltime_limit_minutes=submission.walltime_limit_minutes,
+            elapsed_minutes=0,
+            submitted_at=self._clock(),
+            nice=0,
+            priority=base_priority,
+            reservation_name=submission.reservation_name,
+            dependency=new_dependency,
+            command=submission.command,
+            script_path=submission.script_path,
+            work_dir=submission.work_dir,
+        )
+        self._jobs.setdefault(submission.node_id, []).append(job)
+        self._base_priorities[(submission.node_id, job_id)] = base_priority
+        return job.model_copy(deep=True)
+
+    def list_reservations(self, node_id: str) -> List[RawSlurmReservation]:
+        self._ensure_reachable(node_id)
+        return [
+            res.model_copy(deep=True) for res in self._reservations.get(node_id, [])
+        ]
+
+    def update_job_nice(self, node_id: str, job_id: str, nice: int) -> None:
+        self._ensure_reachable(node_id)
+        for job in self._jobs.get(node_id, []):
+            if job.job_id == job_id:
+                base = self._get_base_priority(job)
+                job.nice = nice
+                job.priority = max(1, base - nice)
+                return
+        raise AdapterError(f"Job {job_id} not found on {node_id}")
+
+    def update_job_qos(self, node_id: str, job_id: str, qos: str) -> None:
+        self._ensure_reachable(node_id)
+        if qos not in _QOS_TIER_PRIORITY:
+            raise AdapterError(f"Unsupported QOS: {qos}")
+        for job in self._jobs.get(node_id, []):
+            if job.job_id == job_id:
+                old_tier = _QOS_TIER_PRIORITY.get(job.qos, 1000)
+                new_tier = _QOS_TIER_PRIORITY[qos]
+                base = self._get_base_priority(job) + (new_tier - old_tier)
+                self._base_priorities[(node_id, job_id)] = base
+                job.qos = qos  # type: ignore[assignment]
+                job.priority = max(1, base - job.nice)
+                return
+        raise AdapterError(f"Job {job_id} not found on {node_id}")
+
+    def update_job_walltime(
+        self, node_id: str, job_id: str, walltime_minutes: int
+    ) -> None:
+        self._ensure_reachable(node_id)
+        if walltime_minutes < 1:
+            raise AdapterError("Walltime must be >= 1 minute")
+        for job in self._jobs.get(node_id, []):
+            if job.job_id == job_id:
+                job.walltime_limit_minutes = walltime_minutes
+                return
+        raise AdapterError(f"Job {job_id} not found on {node_id}")
+
+    def clear_job_dependency(self, node_id: str, job_id: str) -> None:
+        self._ensure_reachable(node_id)
+        for job in self._jobs.get(node_id, []):
+            if job.job_id == job_id:
+                job.dependency = None
+                if job.raw_reason in {"Dependency", "DependencyNeverSatisfied"}:
+                    job.raw_reason = "Resources"
+                return
+        raise AdapterError(f"Job {job_id} not found on {node_id}")
+
+    def release_job(self, node_id: str, job_id: str) -> None:
+        self._ensure_reachable(node_id)
+        for job in self._jobs.get(node_id, []):
+            if job.job_id == job_id:
+                if job.raw_reason == "JobHeldUser":
+                    if job.dependency:
+                        dep_job_id = job.dependency.split(":", 1)[1]
+                        dep_job = next(
+                            (
+                                j
+                                for j in self._jobs.get(node_id, [])
+                                if j.job_id == dep_job_id
+                            ),
+                            None,
+                        )
+                        if dep_job is None:
+                            completed_match = any(
+                                j.job_id == dep_job_id
+                                for j in self._completed_jobs.get(node_id, [])
+                            )
+                            if completed_match:
+                                job.dependency = None
+                                job.raw_reason = "Resources"
+                            else:
+                                job.raw_reason = "DependencyNeverSatisfied"
+                        else:
+                            dep_state = normalize_slurm_state(dep_job.raw_state)
+                            if (
+                                dep_state == "completed"
+                                or dep_job.started_at is not None
+                                or dep_state
+                                in {"running", "starting", "completing", "suspended"}
+                            ):
+                                job.dependency = None
+                                job.raw_reason = "Resources"
+                            elif dep_state == "pending":
+                                job.raw_reason = "Dependency"
+                            else:
+                                job.raw_reason = "DependencyNeverSatisfied"
+                    else:
+                        job.raw_reason = "Resources"
+                return
+        raise AdapterError(f"Job {job_id} not found on {node_id}")
+
+    def cancel_job(self, node_id: str, job_id: str) -> None:
+        self._ensure_reachable(node_id)
+        for job in self._jobs.get(node_id, []):
+            if job.job_id == job_id:
+                was_unstarted_pending = (
+                    job.started_at is None
+                    and normalize_slurm_state(job.raw_state) == "pending"
+                )
+                job.raw_state = "CANCELLED"
+                job.raw_reason = "None"
+                if was_unstarted_pending:
+                    dep_tag = f"after:{job_id}"
+                    for j in self._jobs.get(node_id, []):
+                        if (
+                            normalize_slurm_state(j.raw_state) == "pending"
+                            and j.dependency == dep_tag
+                        ):
+                            if j.raw_reason != "JobHeldUser":
+                                j.raw_reason = "DependencyNeverSatisfied"
+                return
+        raise AdapterError(f"Job {job_id} not found on {node_id}")
+
+    def create_reservation(
+        self, reservation: RawSlurmReservation
+    ) -> RawSlurmReservation:
+        self._ensure_reachable(reservation.node_id)
+        node = self._nodes.get(reservation.node_id)
+        if node is None:
+            raise NodeUnreachableError(f"Unknown Slurm node: {reservation.node_id}")
+
+        created = reservation.model_copy(deep=True)
+        if "IGNORE_JOBS" not in created.flags:
+            created.flags.append("IGNORE_JOBS")
+
+        existing = self._reservations.get(created.node_id, [])
+        overlapping = [
+            r
+            for r in existing
+            if r.start_time < created.end_time and created.start_time < r.end_time
+        ]
+
+        if created.whole_node:
+            if overlapping:
+                raise AdapterError(
+                    f"Whole-node reservation conflicts with existing reservation on {created.node_id}"
+                )
+            if created.gpu_count > node.gpus_total:
+                raise AdapterError(
+                    f"Requested {created.gpu_count} GPUs exceeds node capacity ({node.gpus_total})"
+                )
+        else:
+            if any(r.whole_node for r in overlapping):
+                raise AdapterError(
+                    f"Cannot create partial reservation overlapping a whole-node reservation on {created.node_id}"
+                )
+            reserved_indices: Set[int] = {
+                idx for r in overlapping for idx in r.gpu_indices
+            }
+            if created.gpu_indices:
+                if len(set(created.gpu_indices)) != len(created.gpu_indices):
+                    raise AdapterError("Duplicate GPU indices in reservation")
+                if any(not (0 <= idx < node.gpus_total) for idx in created.gpu_indices):
+                    raise AdapterError("Reservation GPU index out of bounds")
+                if any(idx in reserved_indices for idx in created.gpu_indices):
+                    raise AdapterError(
+                        "Requested GPU indices overlap an existing reservation"
+                    )
+            else:
+                available = [
+                    i for i in range(node.gpus_total) if i not in reserved_indices
+                ]
+                if len(available) < created.gpu_count:
+                    raise AdapterError(
+                        f"Insufficient unreserved GPUs on {created.node_id} ({len(available)} available, {created.gpu_count} requested)"
+                    )
+                busy_indices = {
+                    idx
+                    for j in self._jobs.get(created.node_id, [])
+                    if j.raw_state.strip().upper().split("+")[0] in _ALLOCATED_STATES
+                    for idx in j.allocated_gpu_indices
+                }
+                idle_first = [i for i in available if i not in busy_indices] + [
+                    i for i in available if i in busy_indices
+                ]
+                created.gpu_indices = sorted(idle_first[: created.gpu_count])
+
+        self._reservations.setdefault(created.node_id, []).append(created)
+        return created.model_copy(deep=True)
+
+    def delete_reservation(self, node_id: str, reservation_name: str) -> None:
+        self._ensure_reachable(node_id)
+        existing = self._reservations.get(node_id, [])
+        remaining = [r for r in existing if r.reservation_name != reservation_name]
+        if len(remaining) == len(existing):
+            raise AdapterError(
+                f"Reservation {reservation_name} not found on {node_id}"
+            )
+        self._reservations[node_id] = remaining
+
+    def drain_node(self, node_id: str, reason: str) -> None:
+        self._ensure_reachable(node_id)
+        node = self._nodes.get(node_id)
+        if node is None:
+            raise NodeUnreachableError(f"Unknown Slurm node: {node_id}")
+        node.slurm_state = "draining" if node.gpus_allocated > 0 else "drained"
+        node.reason = reason
+
+    def resume_node(self, node_id: str) -> None:
+        self._ensure_reachable(node_id)
+        node = self._nodes.get(node_id)
+        if node is None:
+            raise NodeUnreachableError(f"Unknown Slurm node: {node_id}")
+        node.slurm_state = "mixed" if node.gpus_allocated > 0 else "idle"
+        node.reason = None
+
+    def validate_path(self, node_id: str, local_username: str, path: str) -> bool:
+        self._ensure_reachable(node_id)
+        if self._allow_all_paths:
+            return bool(path)
+        return (node_id, local_username, path) in self._existing_paths
+

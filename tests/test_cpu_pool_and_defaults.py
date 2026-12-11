@@ -13,15 +13,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters.fake_identity import FakeIdentityVerifierAdapter
-from lab_helper.adapters.fake_notifier import InMemoryPrivateNotifier
-from lab_helper.adapters.fake_slurm import FakeSlurmAdapter
-from lab_helper.adapters.fake_telemetry import FakeTelemetryAdapter
-from lab_helper.adapters.slurm_route2 import Route2SlurmAdapter, _parse_cpu_id_spec
-from lab_helper.api import create_app
-from lab_helper.config import HelperConfig, NodeConfig, PolicyConfig, UserIdentityConfig
-from lab_helper.main import build_demo_app
-from lab_helper.models import (
+from labrack.adapters.fake_identity import FakeIdentityVerifierAdapter
+from labrack.adapters.fake_notifier import InMemoryPrivateNotifier
+from labrack.adapters.fake_slurm import FakeSlurmAdapter
+from labrack.adapters.fake_telemetry import FakeTelemetryAdapter
+from labrack.adapters.slurm_route2 import Route2SlurmAdapter, _parse_cpu_id_spec
+from labrack.api import create_app
+from labrack.config import HelperConfig, NodeConfig, PolicyConfig, UserIdentityConfig
+from labrack.main import build_demo_app
+from labrack.models import (
     OSIdentityAssertion,
     RawGpuTelemetry,
     RawJobSubmission,
@@ -29,9 +29,9 @@ from lab_helper.models import (
     RawSlurmJob,
     RawSlurmNode,
 )
-from lab_helper.node_agent import collect_job_cgroup_memory_gb
-from lab_helper.store import OperationalStore
-from labgpu.cli import main as lab_cli_main
+from labrack.node_agent import collect_job_cgroup_memory_gb
+from labrack.store import OperationalStore
+from labrack.cli import main as lab_cli_main
 
 INITIAL_NOW = datetime(2026, 12, 11, 10, 0, 0, tzinfo=timezone.utc)
 
@@ -560,7 +560,7 @@ def test_route2_gpus_flag_cpu_ids_node_spec_and_cgroup_memory_parsing(tmp_path: 
 
 def test_cli_cpu_only_run_and_dev_dry_run_use_cpu_partition_and_gpus_flag() -> None:
     app = build_demo_app()
-    from labgpu.client import LabApiClient
+    from labrack.client import LabApiClient
 
     def _make_client(_url: str, _token: Optional[str] = None) -> LabApiClient:
         return LabApiClient(base_url="http://testserver", app=app)
@@ -835,7 +835,7 @@ def test_golden_scontrol_edge_cases_cgroup_inactive_file_and_custom_runner_isola
     import subprocess
     import pytest
     from pydantic import ValidationError
-    from lab_helper.node_agent import JobMemoryQueryRequest
+    from labrack.node_agent import JobMemoryQueryRequest
 
     # 1. JobMemoryQueryRequest caps job_ids at 512
     with pytest.raises(ValidationError):
@@ -871,7 +871,7 @@ def test_golden_scontrol_edge_cases_cgroup_inactive_file_and_custom_runner_isola
         local_cgroup_calls.append(list(job_ids))
         return {}
 
-    monkeypatch.setattr("lab_helper.node_agent.collect_job_cgroup_memory_gb", _spy_cgroup)
+    monkeypatch.setattr("labrack.node_agent.collect_job_cgroup_memory_gb", _spy_cgroup)
 
     def _golden_runner(
         argv: List[str], *, input_text: Optional[str] = None, timeout: float = 10.0
@@ -973,7 +973,7 @@ def test_cpu_only_walltime_limit_enforced_in_api_and_cli(tmp_path: Path) -> None
         assert "1440m" in r.json()["detail"]
 
         # CLI also rejects --gpus 0 --time 2d before submission
-        from labgpu.client import LabApiClient
+        from labrack.client import LabApiClient
 
         def _make_client(_url: str, _token: Optional[str] = None) -> LabApiClient:
             return LabApiClient(base_url="http://testserver", app=app)

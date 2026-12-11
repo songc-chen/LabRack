@@ -7,28 +7,28 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     FakeIdentityVerifierAdapter,
     FakeSlurmAdapter,
     FakeTelemetryAdapter,
     InMemoryPrivateNotifier,
 )
-from lab_helper.api import create_app
-from lab_helper.config import load_config
-from lab_helper.main import build_demo_app
-from lab_helper.models import (
+from labrack.api import create_app
+from labrack.config import load_config
+from labrack.main import build_demo_app
+from labrack.models import (
     RawGpuTelemetry,
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
 )
-from lab_helper.services.fairshare import FairshareService
-from lab_helper.services.fleet import FleetService
-from lab_helper.services.jobs import JobsService
-from lab_helper.services.nice_reconciler import NiceReconciler
-from lab_helper.services.notifications import NotificationService
-from lab_helper.services.patrol import PatrolService
-from lab_helper.store import OperationalStore, PatrolStateRecord
+from labrack.services.fairshare import FairshareService
+from labrack.services.fleet import FleetService
+from labrack.services.jobs import JobsService
+from labrack.services.nice_reconciler import NiceReconciler
+from labrack.services.notifications import NotificationService
+from labrack.services.patrol import PatrolService
+from labrack.store import OperationalStore, PatrolStateRecord
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"

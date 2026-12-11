@@ -23,8 +23,8 @@ WorkingDirectory=/opt/labrack
 StateDirectory=labrack
 EnvironmentFile=/etc/labrack/helper.env
 # Alternative if invoking via uv directly:
-# ExecStart=/usr/local/bin/uv run --no-sync python -m labgpu --config /etc/labrack/fleet.yaml --host 0.0.0.0 --port 8000
-ExecStart=/opt/labrack/.venv/bin/python -m labgpu --config /etc/labrack/fleet.yaml --host 0.0.0.0 --port 8000
+# ExecStart=/usr/local/bin/uv run --no-sync python -m labrack --config /etc/labrack/fleet.yaml --host 0.0.0.0 --port 8000
+ExecStart=/opt/labrack/.venv/bin/python -m labrack --config /etc/labrack/fleet.yaml --host 0.0.0.0 --port 8000
 Restart=on-failure
 RestartSec=5
 

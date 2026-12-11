@@ -8,16 +8,16 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     AdapterError,
     FakeSlurmAdapter,
     FakeTelemetryAdapter,
     InMemoryPrivateNotifier,
     NotificationDeliveryError,
 )
-from lab_helper.api import create_app
-from lab_helper.config import HelperConfig, load_config
-from lab_helper.models import (
+from labrack.api import create_app
+from labrack.config import HelperConfig, load_config
+from labrack.models import (
     EnforceableResourceLimit,
     NotificationMessage,
     RawGpuTelemetry,
@@ -563,7 +563,7 @@ def test_in_memory_private_notifier_enforces_1_to_1_delivery():
 
 
 def test_demo_app_serves_valid_fleet_payload():
-    from lab_helper.main import build_demo_app
+    from labrack.main import build_demo_app
 
     client = TestClient(build_demo_app())
     resp = client.get("/api/fleet")
@@ -756,7 +756,7 @@ def test_api_v1_routes_match_unversioned_aliases():
 
 
 def test_demo_app_includes_unscheduled_pending_job_for_timeline_overflow():
-    from lab_helper.main import build_demo_app
+    from labrack.main import build_demo_app
 
     client = TestClient(build_demo_app())
     node3 = client.get("/api/v1/nodes/node-3").json()

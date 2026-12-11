@@ -35,8 +35,8 @@ RuntimeDirectoryMode=0755
 WorkingDirectory=/opt/labrack
 EnvironmentFile=/etc/labrack/node-agent.env
 # Alternative if invoking via uv directly:
-# ExecStart=/usr/local/bin/uv run --no-sync python -m lab_helper.node_agent
-ExecStart=/opt/labrack/.venv/bin/python -m lab_helper.node_agent
+# ExecStart=/usr/local/bin/uv run --no-sync python -m labrack.node_agent
+ExecStart=/opt/labrack/.venv/bin/python -m labrack.node_agent
 Restart=on-failure
 RestartSec=5
 

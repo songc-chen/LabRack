@@ -14,7 +14,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     AdapterError,
     FakeIdentityVerifierAdapter,
     FakeSlurmAdapter,
@@ -22,21 +22,21 @@ from lab_helper.adapters import (
     InMemoryPrivateNotifier,
     NodeUnreachableError,
 )
-from lab_helper.api import create_app
-from lab_helper.config import UserIdentityConfig, load_config
-from lab_helper.models import (
+from labrack.api import create_app
+from labrack.config import UserIdentityConfig, load_config
+from labrack.models import (
     RawGpuTelemetry,
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
     RawSlurmReservation,
 )
-from lab_helper.services.fairshare import FairshareService
-from lab_helper.services.nice_reconciler import NiceReconciler
-from lab_helper.store import JobTemplateRecord, OperationalStore
-from lab_helper.translator import translate_job_state
-from labgpu.cli import main as lab_cli_main
-from labgpu.client import LabApiClient
+from labrack.services.fairshare import FairshareService
+from labrack.services.nice_reconciler import NiceReconciler
+from labrack.store import JobTemplateRecord, OperationalStore
+from labrack.translator import translate_job_state
+from labrack.cli import main as lab_cli_main
+from labrack.client import LabApiClient
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"
@@ -850,7 +850,7 @@ def test_cli_unified_swap_and_phase2_handover_end_to_end(tmp_path):
 
 
 def test_demo_app_node3_bob_3001_two_phase_handover_ready():
-    from lab_helper.main import build_demo_app
+    from labrack.main import build_demo_app
 
     app = build_demo_app()
     clock = MutableClock(app.state.clock())
@@ -1265,7 +1265,7 @@ def test_sqlite_legacy_check_constraint_migration_atomic_and_dirty_status_recove
         assert dirty.stage == "pending_peers"
 
         # Insert a running_handover record (proves CHECK constraint was upgraded)
-        from lab_helper.store import SwapRequestRecord
+        from labrack.store import SwapRequestRecord
 
         rh = SwapRequestRecord(
             swap_id="swp_rh_migrated",
@@ -1326,7 +1326,7 @@ def test_phase2_cancel_failure_rolls_back_step1_queue_order_and_aborts(tmp_path)
         )
 
         # Inject cancel_job failure
-        from lab_helper.adapters.ports import AdapterError
+        from labrack.adapters.ports import AdapterError
 
         def _boom_cancel(node_id: str, job_id: str) -> None:
             raise AdapterError("simulated scancel failure")
@@ -1387,7 +1387,7 @@ def test_phase2_submit_failure_preserves_manual_template_marks_aborted_and_notif
             n for n in store.list_notifications("alice") if n.action_type == "swap_handover"
         )
 
-        from lab_helper.adapters.ports import AdapterError
+        from labrack.adapters.ports import AdapterError
 
         def _boom_submit(submission):
             raise AdapterError("simulated sbatch rejection")

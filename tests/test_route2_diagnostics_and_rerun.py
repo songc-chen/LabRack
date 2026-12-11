@@ -14,7 +14,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     AdapterError,
     FakeIdentityVerifierAdapter,
     FakeSlurmAdapter,
@@ -23,18 +23,18 @@ from lab_helper.adapters import (
     NodePrivilegeError,
     Route2SlurmAdapter,
 )
-from lab_helper.adapters.slurm_route2 import NODE_AGENT_PRIVILEGE_ERROR_MSG
-from lab_helper.api import create_app
-from lab_helper.config import load_config
-from lab_helper.models import (
+from labrack.adapters.slurm_route2 import NODE_AGENT_PRIVILEGE_ERROR_MSG
+from labrack.api import create_app
+from labrack.config import load_config
+from labrack.models import (
     RawGpuTelemetry,
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
 )
-from lab_helper.node_agent import create_node_agent_app
-from lab_helper.store import OperationalStore
-from lab_helper.translator import translate_job_state
+from labrack.node_agent import create_node_agent_app
+from labrack.store import OperationalStore
+from labrack.translator import translate_job_state
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"

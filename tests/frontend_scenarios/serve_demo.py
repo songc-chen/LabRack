@@ -11,9 +11,9 @@ import uvicorn
 
 
 def handover_app(base):
-    from lab_helper.api.app import create_app
-    from lab_helper.config import UserIdentityConfig
-    from lab_helper.models import RawSlurmJob
+    from labrack.api.app import create_app
+    from labrack.config import UserIdentityConfig
+    from labrack.models import RawSlurmJob
 
     state = base.state
     config = state.config.model_copy(deep=True)
@@ -49,8 +49,8 @@ def main() -> None:
     if not (Path(__file__).resolve().parents[2] / "frontend/dist/index.html").is_file():
         raise SystemExit("Build frontend/dist with npm run build in frontend/ first.")
 
-    from lab_helper.main import app
-    from lab_helper.services.auth import hash_secret
+    from labrack.main import app
+    from labrack.services.auth import hash_secret
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--handover", action="store_true", help="Seed the four-person C7 queue")

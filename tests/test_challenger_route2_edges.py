@@ -16,17 +16,17 @@ from typing import Any, Dict, List, Optional, Sequence
 import pytest
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters.ports import AdapterError
-from lab_helper.adapters.slurm_route2 import Route2SlurmAdapter
-from lab_helper.adapters.telemetry_pynvml import (
+from labrack.adapters.ports import AdapterError
+from labrack.adapters.slurm_route2 import Route2SlurmAdapter
+from labrack.adapters.telemetry_pynvml import (
     PynvmlTelemetryAdapter,
     is_slurm_managed_cgroup,
 )
-from lab_helper.config import HelperConfig, load_config
-from lab_helper.models import RawJobSubmission, RawSlurmReservation
-from lab_helper.node_agent import create_node_agent_app
-from lab_helper.store import OperationalStore
-from lab_helper.translator import translate_job_state
+from labrack.config import HelperConfig, load_config
+from labrack.models import RawJobSubmission, RawSlurmReservation
+from labrack.node_agent import create_node_agent_app
+from labrack.store import OperationalStore
+from labrack.translator import translate_job_state
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"

@@ -44,9 +44,9 @@ cd frontend && npm ci && npm run build
 Start the local demo API server (seeded with a 3-workstation, 9-GPU fake fleet; serves `frontend/dist/` automatically when built, with interactive OpenAPI docs at `/docs`):
 
 ```bash
-uv run python -m labgpu --demo --port 8000
+uv run python -m labrack --demo --port 8000
 # or directly with uvicorn reload:
-uv run uvicorn lab_helper.main:app --reload --port 8000
+uv run uvicorn labrack.main:app --reload --port 8000
 ```
 
 ### 3. Production Mode (`--config`) & Optional Extras
@@ -66,7 +66,7 @@ Production Route-2 deployments use optional extras cleanly separated from core t
 Launch the central Thin Helper Layer in production `--config` mode (requires `helper_hmac_secret_env` and per-node `agent_token_env` secrets; fails closed if missing):
 
 ```bash
-uv run --extra route2 python -m labgpu --config /etc/labrack/fleet.yaml --host 0.0.0.0 --port 8000
+uv run --extra route2 python -m labrack --config /etc/labrack/fleet.yaml --host 0.0.0.0 --port 8000
 ```
 
 ### 4. Key API & CLI Surfaces
@@ -102,7 +102,7 @@ Under `scripts/`, the repository includes ready-to-deploy templates integrated b
 ├── config/        # Sanitized Slurm (4-tier QOS, Prolog/Epilog) and Thin Helper fleet YAML examples
 ├── frontend/      # React 19 + TypeScript + Vite + Tailwind/shadcn dashboard (builds static frontend/dist/)
 ├── scripts/       # Pilot setup, udev/Prolog/Epilog/systemd templates, Slurm build & smoke scripts
-├── src/           # Thin Helper Layer backend (lab_helper) and CLI/MCP package (labgpu)
+├── src/           # Unified labrack package (Thin Helper Layer backend, Node Agent, CLI & MCP)
 ├── tests/         # Seam 1 automated HTTP integration tests and Route-2 unit tests
 ├── README.md      # Project overview, extras, templates, and test commands
 └── pyproject.toml # Python packaging, entrypoints, and optional extras ([dev], [route2], [mcp])

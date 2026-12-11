@@ -14,28 +14,28 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     AdapterError,
     FakeIdentityVerifierAdapter,
     FakeSlurmAdapter,
     FakeTelemetryAdapter,
     InMemoryPrivateNotifier,
 )
-from lab_helper.api import create_app
-from lab_helper.api.routers.agent import router as agent_router
-from lab_helper.config import UserIdentityConfig, load_config
-from lab_helper.models import (
+from labrack.api import create_app
+from labrack.api.routers.agent import router as agent_router
+from labrack.config import UserIdentityConfig, load_config
+from labrack.models import (
     RawGpuTelemetry,
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
     RawSlurmReservation,
 )
-from lab_helper.services.fairshare import FairshareService
-from lab_helper.services.nice_reconciler import NiceReconciler
-from lab_helper.store import NotificationRecord, OperationalStore
-from labgpu.cli import main as lab_cli_main
-from labgpu.client import LabApiClient, LabApiError
+from labrack.services.fairshare import FairshareService
+from labrack.services.nice_reconciler import NiceReconciler
+from labrack.store import NotificationRecord, OperationalStore
+from labrack.cli import main as lab_cli_main
+from labrack.client import LabApiClient, LabApiError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"
@@ -1157,7 +1157,7 @@ def test_agent_dual_route_parity() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. Thin MCP wrapper (src/labgpu/mcp_server.py)
+# 6. Thin MCP wrapper (src/labrack/mcp_server.py)
 # ---------------------------------------------------------------------------
 
 
@@ -1176,10 +1176,10 @@ def test_mcp_server_imports_without_mcp_package_and_delegates_over_asgi_transpor
         if key == "mcp" or key.startswith("mcp."):
             monkeypatch.delitem(sys.modules, key, raising=False)
 
-    monkeypatch.delitem(sys.modules, "labgpu.mcp_server", raising=False)
+    monkeypatch.delitem(sys.modules, "labrack.mcp_server", raising=False)
     monkeypatch.setattr(builtins, "__import__", _blocking_import)
 
-    import labgpu.mcp_server as mcp_server
+    import labrack.mcp_server as mcp_server
 
     assert "mcp" not in sys.modules
     monkeypatch.setattr(builtins, "__import__", real_import)
@@ -1261,7 +1261,7 @@ def test_mcp_server_imports_without_mcp_package_and_delegates_over_asgi_transpor
 def test_mcp_serve_registers_four_tools_via_fake_fastmcp_and_invokes_them(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import labgpu.mcp_server as mcp_server
+    import labrack.mcp_server as mcp_server
 
     registered_tools: Dict[str, Any] = {}
     run_calls: List[Optional[str]] = []

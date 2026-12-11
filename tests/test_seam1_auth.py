@@ -12,18 +12,18 @@ import pytest
 from fastapi import APIRouter, Depends
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     AdapterError,
     FakeIdentityVerifierAdapter,
     FakeSlurmAdapter,
     FakeTelemetryAdapter,
     InMemoryPrivateNotifier,
 )
-from lab_helper.api import create_app
-from lab_helper.api.deps import require_admin, require_non_agent_user, require_user
-from lab_helper.config import load_config
-from lab_helper.identity import IdentityResolver
-from lab_helper.models import (
+from labrack.api import create_app
+from labrack.api.deps import require_admin, require_non_agent_user, require_user
+from labrack.config import load_config
+from labrack.identity import IdentityResolver
+from labrack.models import (
     OSIdentityAssertion,
     RawGpuTelemetry,
     RawNodeTelemetry,
@@ -31,8 +31,8 @@ from lab_helper.models import (
     RawSlurmNode,
     RawSlurmReservation,
 )
-from lab_helper.services.auth import AuthContext, SESSION_COOKIE_NAME
-from lab_helper.store import OperationalStore
+from labrack.services.auth import AuthContext, SESSION_COOKIE_NAME
+from labrack.store import OperationalStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"

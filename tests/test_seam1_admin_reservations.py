@@ -9,24 +9,24 @@ from typing import Dict, List, Optional
 import pytest
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     FakeIdentityVerifierAdapter,
     FakeSlurmAdapter,
     FakeTelemetryAdapter,
     InMemoryPrivateNotifier,
 )
-from lab_helper.api import create_app
-from lab_helper.api.routers.admin import router as admin_router
-from lab_helper.config import HelperConfig, UserIdentityConfig, load_config
-from lab_helper.models import (
+from labrack.api import create_app
+from labrack.api.routers.admin import router as admin_router
+from labrack.config import HelperConfig, UserIdentityConfig, load_config
+from labrack.models import (
     RawGpuTelemetry,
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
     RawSlurmReservation,
 )
-from lab_helper.services.patrol import PatrolService
-from lab_helper.store import OperationalStore
+from labrack.services.patrol import PatrolService
+from labrack.store import OperationalStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"

@@ -11,27 +11,27 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import pytest
 from fastapi.testclient import TestClient
 
-from lab_helper.adapters import (
+from labrack.adapters import (
     FakeIdentityVerifierAdapter,
     FakeSlurmAdapter,
     FakeTelemetryAdapter,
     InMemoryPrivateNotifier,
 )
-from lab_helper.api import create_app
-from lab_helper.api.routers.swaps import router as swaps_router
-from lab_helper.config import UserIdentityConfig, load_config
-from lab_helper.models import (
+from labrack.api import create_app
+from labrack.api.routers.swaps import router as swaps_router
+from labrack.config import UserIdentityConfig, load_config
+from labrack.models import (
     RawGpuTelemetry,
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
     RawSlurmReservation,
 )
-from lab_helper.services.fairshare import FairshareService
-from lab_helper.services.nice_reconciler import NiceReconciler
-from lab_helper.store import OperationalStore
-from labgpu.cli import main as lab_cli_main
-from labgpu.client import LabApiClient
+from labrack.services.fairshare import FairshareService
+from labrack.services.nice_reconciler import NiceReconciler
+from labrack.store import OperationalStore
+from labrack.cli import main as lab_cli_main
+from labrack.client import LabApiClient
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"
