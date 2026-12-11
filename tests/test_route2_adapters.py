@@ -1947,3 +1947,37 @@ def test_route2_submit_dependency_hold_promotion_rollback_and_clear_release(
             )
         )
     assert any(Path(a[0]).name == "scancel" and a[1] == "6604" for a in rel_calls)
+
+
+def test_route2_sinfo_deduplicates_multi_partition_single_node() -> None:
+    """Nodes belonging to multiple partitions (e.g. main + cpu) emit duplicate sinfo -N rows.
+
+    When Slurm NodeName (e.g. 'ubuntu') differs from config node_id ('node-1'),
+    deduplication by Slurm node name must resolve the single host instead of raising
+    NodeUnreachableError.
+    """
+    cfg = _route2_config()
+
+    def handler(argv: Sequence[str], _stdin: Optional[str]) -> subprocess.CompletedProcess[str]:
+        cmd = Path(argv[0]).name
+        if cmd == "sinfo":
+            return _cp(
+                argv,
+                stdout=(
+                    "ubuntu|idle|0/28/0/28|515292|gpu:rtx6000ada:3|none\n"
+                    "ubuntu|idle|0/28/0/28|515292|gpu:rtx6000ada:3|none\n"
+                ),
+            )
+        if cmd == "squeue":
+            return _cp(argv, stdout="")
+        if cmd == "scontrol":
+            return _cp(argv, stdout="")
+        return _cp(argv, stdout="")
+
+    adapter = Route2SlurmAdapter(cfg, runner=RecordingRunner(handler))
+    node = adapter.get_node("node-1")
+    assert node.node_id == "node-1"
+    assert node.slurm_node == "ubuntu"
+    assert node.slurm_state == "idle"
+    assert node.gpus_total == 3
+    assert node.cpus_total == 28

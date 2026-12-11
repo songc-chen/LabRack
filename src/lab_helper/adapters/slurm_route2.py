@@ -520,13 +520,23 @@ class Route2SlurmAdapter:
             raise NodeUnreachableError(f"sinfo returned no nodes for {node_id}")
 
         parsed_rows = [ln.split("|") for ln in lines]
-        matched_row: Optional[List[str]] = None
+        unique_rows: List[List[str]] = []
+        seen_names: set[str] = set()
         for row in parsed_rows:
+            name = row[0].strip() if row else ""
+            if name and name in seen_names:
+                continue
+            if name:
+                seen_names.add(name)
+            unique_rows.append(row)
+
+        matched_row: Optional[List[str]] = None
+        for row in unique_rows:
             if row and row[0].strip() == node_id:
                 matched_row = row
                 break
-        if matched_row is None and len(parsed_rows) == 1:
-            matched_row = parsed_rows[0]
+        if matched_row is None and len(unique_rows) == 1:
+            matched_row = unique_rows[0]
         if matched_row is None:
             raise NodeUnreachableError(f"Node {node_id} not reported by sinfo")
 
