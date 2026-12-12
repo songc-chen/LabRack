@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import secrets
 from datetime import datetime, timezone
-from typing import Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 from labrack.adapters.ports import (
     AdapterError,
@@ -12,6 +12,9 @@ from labrack.adapters.ports import (
     NodeUnreachableError,
     SlurmAdapter,
 )
+
+if TYPE_CHECKING:
+    from labrack.services.nice_reconciler import NiceReconciler
 from labrack.config import HelperConfig
 from labrack.identity import IdentityResolver
 from labrack.models import (
@@ -75,6 +78,42 @@ def _format_estimated_window(
     return f"in ~{hours}h {mins}m"
 
 
+def _translate_submit_adapter_error(
+    message: str,
+    *,
+    node_id: str,
+    qos: str,
+    max_submit_jobs: int,
+) -> str:
+    """Translate raw Slurm sbatch policy rejections into actionable user guidance."""
+    lowered = message.lower()
+    if any(
+        token in lowered
+        for token in (
+            "qosmaxsubmitjobperuserlimit",
+            "qosmaxjobsperuserlimit",
+            "maxsubmitjobsperuser",
+            "job submit limit",
+        )
+    ):
+        code = (
+            "QOSMaxJobsPerUserLimit"
+            if "qosmaxjobsperuserlimit" in lowered
+            else "QOSMaxSubmitJobPerUserLimit"
+        )
+        limit_phrase = (
+            f"active job limit ({max_submit_jobs} jobs)"
+            if qos == "normal"
+            else "active job limit"
+        )
+        return (
+            f"You have reached the {limit_phrase} for QOS '{qos}' on {node_id}. "
+            "Wait for a running job to finish or cancel a queued job in My Jobs "
+            f"(or run `labrack cancel <job_id>`) before submitting again ({code})."
+        )
+    return message
+
+
 class JobsService:
     """Handles proportional defaults, validation, reservation auto-attach, and private history."""
 
@@ -86,12 +125,14 @@ class JobsService:
         store: OperationalStore,
         identity: Optional[IdentityResolver] = None,
         clock: ClockFn = _utc_now,
+        nice_reconciler: Optional["NiceReconciler"] = None,
     ) -> None:
         self._config = config
         self._slurm = slurm
         self._store = store
         self._identity = identity or IdentityResolver(config.users)
         self._clock = clock
+        self._nice_reconciler = nice_reconciler
 
     def submit_job(
         self,
@@ -340,7 +381,25 @@ class JobsService:
         except (NodeUnreachableError, NodePrivilegeError) as exc:
             raise JobUnavailableError(str(exc)) from exc
         except AdapterError as exc:
-            raise JobValidationError(str(exc)) from exc
+            raise JobValidationError(
+                _translate_submit_adapter_error(
+                    str(exc),
+                    node_id=req.node_id,
+                    qos=req.qos,
+                    max_submit_jobs=policy.max_submit_jobs_per_user,
+                )
+            ) from exc
+
+        # Reconcile pending Nice immediately so newly submitted jobs start with
+        # their settled fairshare Nice rather than waiting for the periodic tick.
+        if self._nice_reconciler is not None:
+            try:
+                if self._nice_reconciler.reconcile_node(req.node_id, now=now) > 0:
+                    refreshed = self._slurm.get_job(req.node_id, raw_job.job_id)
+                    if refreshed is not None:
+                        raw_job = refreshed
+            except AdapterError:
+                pass
 
         template_id = existing_template_id or f"tpl_{secrets.token_hex(8)}"
         created_at = existing_created_at or now

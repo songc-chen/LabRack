@@ -67,6 +67,7 @@ nodes:
     allocatable_mem_gb: 480
     total_cpus: 32
     total_mem_gb: 515
+    threads_per_core: 2
     slurm_version: "23.11"
     reservation_scope: "partial_or_whole_node"
     partition: "main"

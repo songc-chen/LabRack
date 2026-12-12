@@ -792,3 +792,160 @@ def test_rerun_extended_overrides_mutually_exclusive_cross_node_and_validation_c
         assert cpu_rerun.json()["cpus"] == 4
     finally:
         store.close()
+
+
+# =====================================================================
+# Wave 6.2 regressions: C6 submit-limit guidance, D3 unsettled fairshare
+# yield/undo, and ThreadsPerCore default_cpus_per_gpu alignment
+# =====================================================================
+
+
+def test_submit_job_translates_qos_submit_limit_with_recovery_guidance() -> None:
+    """L3-C6: QOS submit-limit errors return plain-language recovery guidance."""
+    from labrack.services.jobs import _translate_submit_adapter_error
+
+    raw_sbatch_err = (
+        "sbatch failed on node-2: sbatch: error: Batch job submission failed: "
+        "Job violates accounting/QOS policy (job submit limit, user's size and/or time limits) "
+        "QOSMaxSubmitJobPerUserLimit"
+    )
+    translated = _translate_submit_adapter_error(
+        raw_sbatch_err, node_id="node-2", qos="normal", max_submit_jobs=5
+    )
+    assert "active job limit (5 jobs)" in translated
+    assert "Wait for a running job to finish or cancel a queued job" in translated
+    assert "QOSMaxSubmitJobPerUserLimit" in translated
+
+    demo_err = "QOSMaxJobsPerUserLimit reached (5)"
+    translated_demo = _translate_submit_adapter_error(
+        demo_err, node_id="node-2", qos="normal", max_submit_jobs=5
+    )
+    assert "Wait for a running job to finish or cancel a queued job" in translated_demo
+    assert "QOSMaxJobsPerUserLimit" in translated_demo
+
+
+def test_voluntary_yield_reconciles_unsettled_fairshare_peer_first() -> None:
+    """L3-D3: Step Back against a freshly submitted peer settles fairshare first."""
+    from labrack.services.fairshare import FairshareService
+    from labrack.services.nice_reconciler import NiceReconciler
+    from labrack.services.notifications import NotificationService
+    from labrack.services.swaps import SwapService
+    from labrack.adapters.fake_notifier import InMemoryPrivateNotifier
+
+    now = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    store = OperationalStore(None, clock=lambda: now)
+    try:
+        node_state = RawSlurmNode(
+            node_id="node-2",
+            raw_state="allocated",
+            cpus_total=28,
+            cpus_allocated=28,
+            mem_total_gb=480.0,
+            mem_allocated_gb=384.0,
+            gpus_total=3,
+            gpus_allocated=3,
+        )
+        # Peer #148 is freshly submitted with unsettled Nice=0, priority=2062;
+        # Priority job #149 has Nice=0, priority=10062.
+        jobs = [
+            RawSlurmJob(
+                job_id="148",
+                node_id="node-2",
+                local_username="bob_lab",
+                qos="normal",
+                raw_state="PENDING",
+                raw_reason="Resources",
+                gpu_count=1,
+                cpus=6,
+                mem_gb=128.0,
+                priority=2062,
+                nice=0,
+                submitted_at=now - timedelta(seconds=10),
+                walltime_limit_minutes=60,
+            ),
+            RawSlurmJob(
+                job_id="149",
+                node_id="node-2",
+                local_username="alicex",
+                qos="priority",
+                raw_state="PENDING",
+                raw_reason="Resources",
+                gpu_count=1,
+                cpus=6,
+                mem_gb=128.0,
+                priority=10062,
+                nice=0,
+                submitted_at=now - timedelta(seconds=5),
+                walltime_limit_minutes=60,
+            ),
+        ]
+        slurm = FakeSlurmAdapter(
+            nodes=[node_state],
+            jobs=jobs,
+            clock=lambda: now,
+        )
+        # Seed bob's decayed GPU usage so FairshareService computes a positive fairshare Nice (> 0).
+        store.upsert_fairshare_accumulator(
+            user_id="bob",
+            decayed_gpu_minutes=600.0,
+            last_updated_at=now,
+        )
+        fs = FairshareService(config=cfg, slurm=slurm, store=store, clock=lambda: now)
+        assert fs.get_fairshare_nice("bob", now=now) > 0
+
+        reconciler = NiceReconciler(
+            config=cfg, slurm=slurm, store=store, fairshare_service=fs, clock=lambda: now
+        )
+        notifier = InMemoryPrivateNotifier()
+        notifications = NotificationService(
+            config=cfg, store=store, notifier=notifier, slurm=slurm, clock=lambda: now
+        )
+        swaps = SwapService(
+            config=cfg,
+            slurm=slurm,
+            store=store,
+            notifications=notifications,
+            nice_reconciler=reconciler,
+            fairshare_service=fs,
+            clock=lambda: now,
+        )
+
+        # First Step Back on #149 must move #149 strictly behind #148 (position 2) on the first try!
+        res = swaps.voluntary_yield("alice", "node-2", "149", undo=False)
+        assert res.new_queue_position == 2
+        j148 = slurm.get_job("node-2", "148")
+        j149 = slurm.get_job("node-2", "149")
+        assert j148 is not None and j149 is not None
+        assert j148.nice > 0
+        assert j149.priority < j148.priority
+
+        # Undo restores #149 to position 1 with Nice=0.
+        undo_res = swaps.voluntary_yield("alice", "node-2", "149", undo=True)
+        assert undo_res.new_queue_position == 1
+        assert undo_res.applied_nice == 0
+    finally:
+        store.close()
+
+
+def test_node_config_default_cpus_per_gpu_aligns_to_threads_per_core() -> None:
+    """NodeConfig.default_cpus_per_gpu mirrors setup_pilot_node.sh ThreadsPerCore alignment."""
+    from labrack.config import NodeConfig
+
+    node2_smt = NodeConfig(
+        node_id="node-2",
+        display_name="Node 2",
+        gpu_model="RTX 6000 Ada",
+        gpu_count=3,
+        gpu_vram_gb=48,
+        gpu_tdp_watts=300,
+        allocatable_cpus=28,
+        allocatable_mem_gb=480,
+        total_cpus=32,
+        total_mem_gb=515,
+        threads_per_core=2,
+    )
+    assert node2_smt.default_cpus_per_gpu == 6
+
+    node2_nosmt = node2_smt.model_copy(update={"threads_per_core": 1})
+    assert node2_nosmt.default_cpus_per_gpu == 7

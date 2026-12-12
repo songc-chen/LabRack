@@ -563,11 +563,18 @@ def test_docs_spec_runbook_and_readme_completeness_and_public_hygiene() -> None:
     assert "/usr/local/bin/labrack" in runbook_text
     assert "/usr/local/bin/lab" in runbook_text
 
-    l3_plan_text = (DOCS_DIR / "L3_TEST_PLAN.md").read_text(encoding="utf-8")
-    assert "L3-A1" in l3_plan_text
-    assert "L3-D7" in l3_plan_text
-    assert "L3-E4" in l3_plan_text
-    assert "docs/L3_TEST_PLAN.md" in readme_text
+    user_guide_text = (DOCS_DIR / "USER_GUIDE.md").read_text(encoding="utf-8")
+    qa_guide_text = (DOCS_DIR / "QA_LIVE_TEST_GUIDE.md").read_text(encoding="utf-8")
+    ops_checklist_text = (DOCS_DIR / "OPS_SMOKE_CHECKLIST.md").read_text(encoding="utf-8")
+    assert "labrack dev" in user_guide_text
+    assert "labrack run" in user_guide_text
+    assert "QA-101" in qa_guide_text
+    assert "QA-201" in qa_guide_text
+    assert "QA-301" in qa_guide_text
+    assert "NoNewPrivs: 0" in ops_checklist_text
+    assert "docs/USER_GUIDE.md" in readme_text
+    assert "docs/QA_LIVE_TEST_GUIDE.md" in readme_text
+    assert "docs/OPS_SMOKE_CHECKLIST.md" in readme_text
 
 
 @requires_bash

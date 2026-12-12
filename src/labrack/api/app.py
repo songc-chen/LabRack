@@ -144,6 +144,7 @@ def create_app(
         store=resolved_store,
         identity=identity,
         clock=clock,
+        nice_reconciler=resolved_reconciler,
     )
     resolved_swaps = swap_service or SwapService(
         config=config,

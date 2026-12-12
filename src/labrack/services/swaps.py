@@ -230,6 +230,17 @@ class SwapService:
                 node_id, job_id, updated_at=now
             )
 
+            # Reconcile fairshare Nice before computing next_peer / yield_offset so freshly
+            # submitted peers have settled priorities and cannot drop below our computed Nice.
+            if self._nice_reconciler.reconcile_node(node_id, now=now) > 0:
+                raw_jobs = self._list_jobs_or_raise(node_id)
+                refreshed_job = next(
+                    (j for j in raw_jobs if j.job_id == job_id), None
+                )
+                if refreshed_job is not None:
+                    job = refreshed_job
+                    self._assert_transferable_pending_batch(job, label="Target")
+
             # Compute yield_offset so job drops behind the next pending peer in the same workload pool
             pending_sorted = self._sort_pending_same_pool(
                 raw_jobs, is_cpu_only=(job.gpu_count == 0)

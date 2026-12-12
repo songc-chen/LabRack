@@ -57,6 +57,7 @@ class NodeConfig(BaseModel):
     allocatable_mem_gb: int = Field(ge=1)
     total_cpus: int = Field(ge=1)
     total_mem_gb: int = Field(ge=1)
+    threads_per_core: int = Field(default=1, ge=1)
     slurm_version: str = Field(default="23.11")
     reservation_scope: Literal["partial_or_whole_node", "whole_node_only"] = (
         "partial_or_whole_node"
@@ -92,8 +93,11 @@ class NodeConfig(BaseModel):
 
     @property
     def default_cpus_per_gpu(self) -> int:
-        """Slurm 23.11 DefCpuPerGPU mirror (~80% of allocatable CPUs / GPU count)."""
-        return max(1, (self.allocatable_cpus * 80 // 100) // self.gpu_count)
+        """Slurm 23.11 DefCpuPerGPU mirror (~80% of allocatable CPUs / GPU count, aligned to ThreadsPerCore)."""
+        raw = (self.allocatable_cpus * 80 // 100) // self.gpu_count
+        if self.threads_per_core > 1 and raw >= self.threads_per_core:
+            raw = (raw // self.threads_per_core) * self.threads_per_core
+        return max(1, raw)
 
     @property
     def default_mem_gb_per_gpu(self) -> float:
