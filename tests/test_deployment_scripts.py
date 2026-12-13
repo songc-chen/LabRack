@@ -177,9 +177,12 @@ def test_setup_pilot_node_dry_run_rtx6000d_4gpu() -> None:
     assert "normal (Prio=1000" in out
     assert "priority (Prio=5000" in out
     assert "cpu_pool (Partition QOS on 'cpu'" in out
+    assert "Flags=DenyOnLimit" in out
 
     # Slurm 23.11 native defaults & asymmetric cpu partition
     assert "EnforcePartLimits=ALL" in out
+    assert "PriorityWeightFairshare=0" in out
+    assert "PriorityWeightFairshare=1000" not in out
     assert "DefMemPerCPU=" in out
     assert "DefMemPerNode=" not in out
     assert "DefCpuPerGPU=" in out
@@ -190,6 +193,13 @@ def test_setup_pilot_node_dry_run_rtx6000d_4gpu() -> None:
     assert "QOS=cpu_pool" in out
     assert "MaxCPUsPerNode=" in out
     assert "GrpTRES=cpu=" in out
+
+    # cgroup job accounting & swap isolation (Tickets 03 & 04)
+    assert "JobAcctGatherType=jobacct_gather/cgroup" in out
+    assert "JobAcctGatherFrequency=task=10" in out
+    assert "ConstrainSwapSpace=yes" in out
+    assert "AllowedSwapSpace=0" in out
+    assert "ConstrainSwapSpace=no" not in out
 
     # Prolog / Epilog hooks
     assert "Prolog=/etc/slurm/prolog_gpu_acl.sh" in out
@@ -433,6 +443,9 @@ def test_udev_and_systemd_templates_static_validation() -> None:
     )
     assert "User=labrack" in helper_svc
     assert "Group=labrack" in helper_svc
+    assert "LogsDirectory=labrack" in helper_svc
+    assert "Environment=LABRACK_LOG_FILE=/var/log/labrack/helper.log" in helper_svc
+    assert "ReadWritePaths=/var/lib/labrack /var/log/labrack" in helper_svc
     assert "NoNewPrivileges=yes" in helper_svc
     assert "EnvironmentFile=" in helper_svc
     assert "--config" in helper_svc
@@ -443,6 +456,8 @@ def test_udev_and_systemd_templates_static_validation() -> None:
     assert "User=labrack" in agent_svc
     assert "SupplementaryGroups=gpu-monitor" in agent_svc
     assert "RuntimeDirectory=labrack" in agent_svc
+    assert "LogsDirectory=labrack" in agent_svc
+    assert "Environment=LABRACK_LOG_FILE=/var/log/labrack/agent.log" in agent_svc
     assert "EnvironmentFile=" in agent_svc
     assert "labrack.node_agent" in agent_svc
     # Path A requires setuid sudo -> NoNewPrivileges=yes and any systemd seccomp/
@@ -486,6 +501,7 @@ def test_slurm_and_fleet_example_configs_validate() -> None:
         "MemSpecLimit=",
         "AdminLevel=Operator",
         "PriorityWeightQOS=10000",
+        "PriorityWeightFairshare=0",
         "PriorityWeightAge=5000",
         "PriorityDecayHalfLife=3-0",
         "PriorityMaxAge=7-0",
@@ -599,8 +615,19 @@ def test_build_slurm_2311_dry_run_and_skip_slurm_apt() -> None:
     assert "File=/dev/nvidia[0-2]" in setup_proc.stdout
     assert "labrack-gpu-perms.service" in setup_proc.stdout
     assert "nvidia-modprobe" in setup_proc.stdout
+    assert "/usr/bin/nvidia-smi -L >/dev/null 2>&1 || true" in setup_proc.stdout
+    assert setup_proc.stdout.index(
+        "/usr/bin/nvidia-smi -L >/dev/null 2>&1 || true"
+    ) < setup_proc.stdout.index("/usr/bin/nvidia-modprobe")
 
     setup_src = (SCRIPTS_DIR / "setup_pilot_node.sh").read_text(encoding="utf-8")
+    assert "(anaconda|miniconda|mambaforge|miniforge|conda)" in setup_src
+    assert "unset LD_LIBRARY_PATH" in setup_src
+    assert "CONDA_PREFIX" in setup_src
+    # Conda PATH sanitization must run before hardware/mysql steps
+    assert setup_src.index("(anaconda|miniconda|mambaforge|miniforge|conda)") < setup_src.index(
+        "mysql -u root"
+    )
     assert "dpkg-statoverride" in setup_src
     assert "/etc/modprobe.d/nvidia-labrack.conf" in setup_src
     assert "NVreg_DeviceFileGID=" in setup_src
@@ -614,6 +641,25 @@ def test_build_slurm_2311_dry_run_and_skip_slurm_apt() -> None:
     assert setup_src.index("systemctl enable --now slurmctld") < setup_src.index(
         "sacctmgr -i modify qos dev set MaxTRESPerJob=gres/gpu=1"
     )
+    assert "gres/gpu=0 Flags=DenyOnLimit" in setup_src
+
+    slurm_example = (CONFIG_DIR / "slurm" / "slurm.conf.example").read_text(encoding="utf-8")
+    assert "Flags=DenyOnLimit" in slurm_example
+    assert "never pass `--qos=cpu_pool`" in slurm_example
+    assert "JobAcctGatherType=jobacct_gather/cgroup" in slurm_example
+    assert "JobAcctGatherFrequency=task=10" in slurm_example
+
+    cgroup_example = (CONFIG_DIR / "slurm" / "cgroup.conf.example").read_text(encoding="utf-8")
+    assert "ConstrainSwapSpace=yes" in cgroup_example
+    assert "AllowedSwapSpace=0" in cgroup_example
+    assert "ConstrainSwapSpace=no" not in cgroup_example
+
+    smoke_src = (SCRIPTS_DIR / "smoke_test_pilot.sh").read_text(encoding="utf-8")
+    assert "T11a:" in smoke_src
+    assert "T11b:" in smoke_src
+    assert "sbatch --parsable -p cpu --gres=gpu:1" in smoke_src
+    assert "T12:" in smoke_src
+    assert "T13:" in smoke_src
 
     smoke_sh = _to_bash_path(SCRIPTS_DIR / "smoke_test_pilot.sh")
     smoke_help = _run_bash(f"bash {shlex.quote(smoke_sh)} --help")

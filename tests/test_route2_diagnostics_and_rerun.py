@@ -137,7 +137,12 @@ def test_route2_job_array_deduplicates_squeue_and_scontrol_without_double_counti
         if cmd == "sinfo":
             return subprocess.CompletedProcess(argv, 0, sinfo_out, "")
         if cmd == "scontrol" and "node" in argv:
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                "NodeName=node-2 State=ALLOCATED CPUTot=64 CPUAlloc=54 AllocTRES=cpu=54,mem=960G,gres/gpu=3,gres/gpu:rtx6000ada=3\n",
+                "",
+            )
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     adapter = Route2SlurmAdapter(cfg, runner=fake_runner, clock=_make_clock())
@@ -625,9 +630,9 @@ def test_rerun_extended_overrides_mutually_exclusive_cross_node_and_validation_c
             RawSlurmNode(
                 node_id="node-1",
                 slurm_state="idle",
-                cpus_total=48,
+                cpus_total=44,
                 cpus_allocated=0,
-                mem_total_gb=451,
+                mem_total_gb=400,
                 mem_allocated_gb=0,
                 gpus_total=2,
                 gpus_allocated=0,
@@ -635,9 +640,9 @@ def test_rerun_extended_overrides_mutually_exclusive_cross_node_and_validation_c
             RawSlurmNode(
                 node_id="node-3",
                 slurm_state="idle",
-                cpus_total=128,
+                cpus_total=120,
                 cpus_allocated=0,
-                mem_total_gb=257,
+                mem_total_gb=232,
                 mem_allocated_gb=0,
                 gpus_total=4,
                 gpus_allocated=0,

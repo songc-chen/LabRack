@@ -31,6 +31,19 @@ class LabApiError(LabCliError):
         self.detail = detail
 
 
+class LabHelperOfflineError(LabApiError):
+    """Raised when the Thin Helper Layer HTTP endpoint is offline or unreachable."""
+
+    def __init__(self, base_url: str, reason: str) -> None:
+        self.base_url = base_url
+        self.reason = reason
+        detail = (
+            f"LabRack Thin Helper Layer is offline or unreachable at {base_url} "
+            f"({reason})."
+        )
+        super().__init__(0, detail)
+
+
 def get_config_dir(override: Optional[Path] = None) -> Path:
     if override is not None:
         return override
@@ -299,10 +312,7 @@ class LabApiClient:
                 headers=headers,
             )
         except httpx.RequestError as exc:
-            raise LabApiError(
-                0,
-                f"Unable to reach Lab GPU helper at {self.base_url}: {exc}",
-            ) from exc
+            raise LabHelperOfflineError(self.base_url, str(exc)) from exc
 
         if response.status_code >= 400:
             detail = response.reason_phrase or f"HTTP {response.status_code}"

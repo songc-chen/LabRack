@@ -34,7 +34,7 @@ TaskPlugin=task/cgroup,task/affinity
 ReturnToService=2
 
 # Proactive GPU Hard Enforcement:
-# Paired with scripts/udev/99-labgpu-permissions.rules (0660 root:gpu-monitor),
+# Paired with scripts/udev/99-labrack-permissions.rules (0660 root:gpu-monitor),
 # Prolog/Epilog dynamically grant/revoke per-job setfacl access on allocated /dev/nvidia<idx>.
 Prolog=/etc/slurm/prolog_gpu_acl.sh
 Epilog=/etc/slurm/epilog_gpu_acl.sh
@@ -58,7 +58,8 @@ PriorityDecayHalfLife=3-0
 PriorityMaxAge=7-0
 PriorityWeightAge=5000
 PriorityWeightQOS=10000
-PriorityWeightFairshare=1000
+# Cross-node Fairshare is applied via capped Nice (0..+2000) in the helper; disable native single-node factor.
+PriorityWeightFairshare=0
 PriorityFavorSmall=NO
 
 # Local accounting & QOS enforcement (single-node Route 2; no cross-node slurmdbd)
@@ -67,6 +68,8 @@ AccountingStorageHost=127.0.0.1
 AccountingStoragePort=6819
 AccountingStorageEnforce=limits,qos
 AccountingStorageTRES=gres/gpu
+JobAcctGatherType=jobacct_gather/cgroup
+JobAcctGatherFrequency=task=10
 JobCompType=jobcomp/none
 
 # Keep native squeue transparent (no PrivateData=jobs)
@@ -80,8 +83,9 @@ PrivateData=none
 # - Partition `main`: DefCpuPerGPU & DefMemPerGPU sized to ~80% of allocatable CPU/RAM divided by GPU count,
 #   leaving ~20% elastic headroom at full GPU occupancy (explicit `--cpus-per-task`/`--mem` can override up to 100%).
 # - Partition `cpu`: asymmetric CPU-only pool with shorter MaxTime=1-00:00:00, MaxCPUsPerNode=<CPU_PART_MAX_CPUS>,
-#   and Partition QOS `cpu_pool` (`sacctmgr add qos cpu_pool GrpTRES=cpu=<CPU_PART_MAX_CPUS>,mem=<CPU_PART_MAX_MEM_MB>M,gres/gpu=0`)
-#   capping aggregate CPU-only usage at ~45% (40%-50% ceiling) so idle GPUs are never starved.
+#   and automatic Partition QOS `cpu_pool` (`sacctmgr modify qos cpu_pool set GrpTRES=cpu=<CPU_PART_MAX_CPUS>,mem=<CPU_PART_MAX_MEM_MB>M,gres/gpu=0 Flags=DenyOnLimit`)
+#   capping aggregate CPU-only usage at ~45% (40%-50% ceiling) so idle GPUs are never starved and rejecting
+#   GPU requests on `-p cpu` immediately at submission time. Users must never pass `--qos=cpu_pool` manually.
 DefMemPerCPU=<DEF_MEM_PER_CPU_MB>
 NodeName=<HOSTNAME> NodeAddr=127.0.0.1 Sockets=<SOCKETS> CoresPerSocket=<CORES_PER_SOCKET> ThreadsPerCore=<THREADS_PER_CORE> CoreSpecCount=<RESERVE_CORES> RealMemory=<REAL_MEM_MB> MemSpecLimit=<RESERVE_MEM_MB> Gres=gpu:<GPU_TYPE>:<GPU_COUNT> State=UNKNOWN
 

@@ -32,7 +32,9 @@ Group=labrack
 SupplementaryGroups=gpu-monitor
 RuntimeDirectory=labrack
 RuntimeDirectoryMode=0755
+LogsDirectory=labrack
 WorkingDirectory=/opt/labrack
+Environment=LABRACK_LOG_FILE=/var/log/labrack/agent.log
 EnvironmentFile=/etc/labrack/node-agent.env
 # Alternative if invoking via uv directly:
 # ExecStart=/usr/local/bin/uv run --no-sync python -m labrack.node_agent

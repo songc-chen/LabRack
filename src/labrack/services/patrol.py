@@ -101,7 +101,9 @@ class PatrolService:
         try:
             slurm_node = self._slurm.get_node(node_cfg.node_id)
             raw_jobs = self._slurm.list_jobs(node_cfg.node_id)
-            raw_reservations = self._slurm.list_reservations(node_cfg.node_id)
+            raw_reservations = self._slurm.list_reservations(
+                node_cfg.node_id, jobs=raw_jobs
+            )
             telemetry = self._telemetry.get_node_telemetry(node_cfg.node_id)
         except AdapterError:
             return None

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 from labrack.adapters.ports import (
     AdapterError,
@@ -15,7 +16,7 @@ from labrack.adapters.ports import (
 
 if TYPE_CHECKING:
     from labrack.services.nice_reconciler import NiceReconciler
-from labrack.config import HelperConfig
+from labrack.config import HelperConfig, NodeConfig
 from labrack.identity import IdentityResolver
 from labrack.models import (
     JobOwnerRef,
@@ -23,6 +24,7 @@ from labrack.models import (
     RawJobSubmission,
     RawSlurmJob,
 )
+from labrack.ranking import pending_pool_ranks
 from labrack.schemas.jobs import (
     CompletedJobView,
     JobCancelResponse,
@@ -33,13 +35,55 @@ from labrack.schemas.jobs import (
     MyHistoryResponse,
     MyJobsResponse,
 )
+from labrack.services.partition_defaults import (
+    fetch_node_partition_defaults,
+    resolve_partition_preview_defaults,
+)
 from labrack.store import JobTemplateRecord, OperationalStore
 from labrack.translator import normalize_slurm_state, translate_job_state
 
 ClockFn = Callable[[], datetime]
+logger = logging.getLogger(__name__)
 
 _ACTIVE_RUNNING_STATES = {"running", "starting", "suspended", "completing"}
 _TERMINAL_STATES = {"completed", "cancelled", "timeout", "failed"}
+_SCHEDULABLE_NODE_STATES = {
+    "idle",
+    "mixed",
+    "mix",
+    "allocated",
+    "alloc",
+    "completing",
+    "comp",
+}
+_SUBMIT_INFRA_ERROR_MARKERS = (
+    "unable to contact slurm controller",
+    "slurm_receive_msg",
+    "socket timed out",
+    "timed out",
+    "timeout expired",
+    "connection refused",
+    "transport endpoint",
+    "munge",
+    "node agent privilege",
+    "node agent unreachable",
+)
+_SUBMIT_PERMISSION_ERROR_MARKERS = (
+    "access/permission denied",
+    "not authorized for reservation",
+    "invalid account or account/partition",
+    "permission denied",
+)
+_EXPLICIT_CONFIG_CONSTRAINT_CUES = (
+    "invalid gres",
+    "requested tres",
+    "exceeds",
+    "invalid feature",
+    "invalid partition",
+    "memory specification",
+    "requested cpu",
+    "requested memory",
+)
 
 
 def _utc_now() -> datetime:
@@ -78,12 +122,34 @@ def _format_estimated_window(
     return f"in ~{hours}h {mins}m"
 
 
+def _strip_sbatch_prefix(message: str, node_id: str) -> str:
+    prefix = f"sbatch failed on {node_id}:"
+    cleaned = message.strip()
+    if cleaned.lower().startswith(prefix.lower()):
+        return cleaned[len(prefix) :].strip()
+    return cleaned
+
+
+def _is_submit_infra_error(message: str) -> bool:
+    lowered = message.lower()
+    return any(marker in lowered for marker in _SUBMIT_INFRA_ERROR_MARKERS)
+
+
+def _is_submit_permission_error(message: str) -> bool:
+    lowered = message.lower()
+    return any(marker in lowered for marker in _SUBMIT_PERMISSION_ERROR_MARKERS)
+
+
 def _translate_submit_adapter_error(
     message: str,
     *,
     node_id: str,
     qos: str,
     max_submit_jobs: int,
+    partition: str = "main",
+    gpu_count: int = 1,
+    walltime_minutes: Optional[int] = None,
+    corroborated_config_mismatch: bool = False,
 ) -> str:
     """Translate raw Slurm sbatch policy rejections into actionable user guidance."""
     lowered = message.lower()
@@ -110,6 +176,37 @@ def _translate_submit_adapter_error(
             f"You have reached the {limit_phrase} for QOS '{qos}' on {node_id}. "
             "Wait for a running job to finish or cancel a queued job in My Jobs "
             f"(or run `labrack cancel <job_id>`) before submitting again ({code})."
+        )
+    if any(
+        token in lowered
+        for token in (
+            "qosmaxwalldurationperjoblimit",
+            "maxwalldurationperjoblimit",
+        )
+    ):
+        wall_label = f" ({walltime_minutes}m)" if walltime_minutes is not None else ""
+        return (
+            f"Requested walltime{wall_label} exceeds the walltime limit for QOS '{qos}' "
+            f"on {node_id}. Reduce --time or request an extended walltime exception "
+            "(QOSMaxWallDurationPerJobLimit)."
+        )
+    if any(
+        token in lowered
+        for token in (
+            "qosmaxtresperjob",
+            "maxtresperjob",
+        )
+    ):
+        return (
+            f"Requested resources ({gpu_count} GPU(s)) exceed the per-job TRES limit "
+            f"for QOS '{qos}' on {node_id}. Reduce requested GPUs/CPUs/memory or switch QOS "
+            "(QOSMaxTRESPerJob)."
+        )
+    if "requested node configuration is not available" in lowered and corroborated_config_mismatch:
+        return (
+            f"The requested resources or partition '{partition}' are not available on {node_id}. "
+            "Verify GPU count, CPU/RAM overrides, and target partition before retrying "
+            "(Requested node configuration is not available)."
         )
     return message
 
@@ -163,28 +260,26 @@ class JobsService:
 
         proportional_defaults_applied = req.cpus is None or req.mem_gb is None
         is_cpu_only = req.gpu_count == 0
-        if is_cpu_only:
-            default_cpu_cores = min(4, node.resolved_cpu_partition_max_cpus)
-            cpus = req.cpus if req.cpus is not None else max(1, default_cpu_cores)
-            mem_gb = (
-                float(req.mem_gb)
-                if req.mem_gb is not None
-                else min(
-                    node.resolved_cpu_partition_max_mem_gb,
-                    round(cpus * node.default_mem_gb_per_cpu, 1),
-                )
-            )
-        else:
-            cpus = (
-                req.cpus
-                if req.cpus is not None
-                else node.default_cpus_per_gpu * req.gpu_count
-            )
-            mem_gb = (
-                float(req.mem_gb)
-                if req.mem_gb is not None
-                else float(node.default_mem_gb_per_gpu * req.gpu_count)
-            )
+        partition = (
+            req.partition.strip()
+            if req.partition and req.partition.strip()
+            else (node.cpu_partition if is_cpu_only else node.partition)
+        )
+        def_cpus_per_gpu, def_mem_gb_per_gpu, def_mem_gb_per_cpu = (
+            self._resolve_partition_defaults(node, partition, is_cpu_only=is_cpu_only)
+        )
+        est_cpus, est_mem_gb = node.estimate_job_resources(
+            gpu_count=req.gpu_count,
+            cpus=req.cpus,
+            mem_gb=req.mem_gb,
+            def_cpus_per_gpu=def_cpus_per_gpu,
+            def_mem_gb_per_gpu=def_mem_gb_per_gpu,
+            def_mem_gb_per_cpu=def_mem_gb_per_cpu,
+        )
+        submit_cpus: Optional[int] = est_cpus if is_cpu_only else req.cpus
+        submit_mem_gb: Optional[float] = (
+            float(req.mem_gb) if req.mem_gb is not None else None
+        )
 
         # Immediate over-capacity checks against physical / allocatable node bounds.
         if req.gpu_count > node.gpu_count:
@@ -197,23 +292,18 @@ class JobsService:
                 f"Requested minimum VRAM ({req.min_vram_gb:g} GB) exceeds {node.node_id} "
                 f"per-GPU VRAM ({node.gpu_vram_gb} GB {node.gpu_model}). Choose a workstation with larger VRAM."
             )
-        if cpus > node.allocatable_cpus:
+        if est_cpus > node.allocatable_cpus:
             raise JobValidationError(
-                f"Requested {cpus} CPUs exceeds {node.node_id} allocatable CPU capacity "
+                f"Requested {est_cpus} CPUs exceeds {node.node_id} allocatable CPU capacity "
                 f"({node.allocatable_cpus} cores; {node.total_cpus - node.allocatable_cpus} reserved for OS/SSH). "
                 f"Reduce --cpus to <= {node.allocatable_cpus}."
             )
-        if mem_gb > node.allocatable_mem_gb:
+        if est_mem_gb > node.allocatable_mem_gb:
             raise JobValidationError(
-                f"Requested {mem_gb:g} GB RAM exceeds {node.node_id} allocatable memory "
+                f"Requested {est_mem_gb:g} GB RAM exceeds {node.node_id} allocatable memory "
                 f"({node.allocatable_mem_gb} GB). Reduce --mem to <= {node.allocatable_mem_gb} GB."
             )
 
-        partition = (
-            req.partition.strip()
-            if req.partition and req.partition.strip()
-            else (node.cpu_partition if is_cpu_only else node.partition)
-        )
         if not is_cpu_only and partition == node.cpu_partition:
             raise JobValidationError(
                 f"GPU jobs (--gpus {req.gpu_count}) cannot target the CPU-only '{node.cpu_partition}' "
@@ -225,14 +315,14 @@ class JobsService:
                 f"{node.node_id} (cannot target '{partition}')."
             )
         if is_cpu_only:
-            if cpus > node.resolved_cpu_partition_max_cpus:
+            if est_cpus > node.resolved_cpu_partition_max_cpus:
                 raise JobValidationError(
-                    f"Requested {cpus} CPUs exceeds {node.node_id} '{node.cpu_partition}' partition ceiling "
+                    f"Requested {est_cpus} CPUs exceeds {node.node_id} '{node.cpu_partition}' partition ceiling "
                     f"({node.resolved_cpu_partition_max_cpus} cores). Reduce --cpus to <= {node.resolved_cpu_partition_max_cpus}."
                 )
-            if mem_gb > node.resolved_cpu_partition_max_mem_gb:
+            if est_mem_gb > node.resolved_cpu_partition_max_mem_gb:
                 raise JobValidationError(
-                    f"Requested {mem_gb:g} GB RAM exceeds {node.node_id} '{node.cpu_partition}' partition ceiling "
+                    f"Requested {est_mem_gb:g} GB RAM exceeds {node.node_id} '{node.cpu_partition}' partition ceiling "
                     f"({node.resolved_cpu_partition_max_mem_gb:g} GB). Reduce --mem to <= {node.resolved_cpu_partition_max_mem_gb:g} GB."
                 )
 
@@ -366,8 +456,8 @@ class JobsService:
             partition=partition,
             qos=req.qos,
             gpu_count=req.gpu_count,
-            cpus=cpus,
-            mem_gb=mem_gb,
+            cpus=submit_cpus,
+            mem_gb=submit_mem_gb,
             min_vram_gb=req.min_vram_gb,
             walltime_limit_minutes=walltime_minutes,
             work_dir=work_dir,
@@ -379,14 +469,65 @@ class JobsService:
         try:
             raw_job = self._slurm.submit_job(submission)
         except (NodeUnreachableError, NodePrivilegeError) as exc:
+            logger.warning(
+                "Job submit unavailable: node_id=%s user_id=%s qos=%s partition=%s gpus=%d error=%s",
+                req.node_id,
+                owner_user_id,
+                req.qos,
+                partition,
+                req.gpu_count,
+                exc,
+            )
             raise JobUnavailableError(str(exc)) from exc
         except AdapterError as exc:
+            logger.warning(
+                "Job submit rejected: node_id=%s user_id=%s qos=%s partition=%s gpus=%d error=%s",
+                req.node_id,
+                owner_user_id,
+                req.qos,
+                partition,
+                req.gpu_count,
+                exc,
+            )
+            err_msg = str(exc)
+            raw_err = _strip_sbatch_prefix(err_msg, req.node_id)
+            if _is_submit_infra_error(raw_err):
+                raise JobUnavailableError(err_msg) from exc
+            if _is_submit_permission_error(raw_err):
+                raise JobForbiddenError(err_msg) from exc
+            lowered_raw = raw_err.lower()
+            corroborated = False
+            if "requested node configuration is not available" in lowered_raw:
+                has_explicit_cue = any(
+                    cue in lowered_raw for cue in _EXPLICIT_CONFIG_CONSTRAINT_CUES
+                )
+                node_is_schedulable = False
+                try:
+                    live_node = self._slurm.get_node(req.node_id)
+                    live_state = live_node.slurm_state.strip().lower()
+                    node_is_schedulable = (
+                        not live_state.endswith("*")
+                        and live_state in _SCHEDULABLE_NODE_STATES
+                    )
+                except AdapterError:
+                    node_is_schedulable = False
+                corroborated = node_is_schedulable or has_explicit_cue
+                if not corroborated:
+                    raise JobUnavailableError(
+                        f"Workstation {req.node_id} is currently unavailable or draining "
+                        "and cannot accept jobs right now "
+                        "(Requested node configuration is not available)."
+                    ) from exc
             raise JobValidationError(
                 _translate_submit_adapter_error(
-                    str(exc),
+                    err_msg,
                     node_id=req.node_id,
                     qos=req.qos,
                     max_submit_jobs=policy.max_submit_jobs_per_user,
+                    partition=partition,
+                    gpu_count=req.gpu_count,
+                    walltime_minutes=walltime_minutes,
+                    corroborated_config_mismatch=corroborated,
                 )
             ) from exc
 
@@ -394,12 +535,17 @@ class JobsService:
         # their settled fairshare Nice rather than waiting for the periodic tick.
         if self._nice_reconciler is not None:
             try:
-                if self._nice_reconciler.reconcile_node(req.node_id, now=now) > 0:
-                    refreshed = self._slurm.get_job(req.node_id, raw_job.job_id)
-                    if refreshed is not None:
-                        raw_job = refreshed
-            except AdapterError:
-                pass
+                self._nice_reconciler.reconcile_node(req.node_id, now=now)
+            except Exception as exc:
+                logger.warning(
+                    "Post-submit Nice reconcile failed for job %s on %s: %s",
+                    raw_job.job_id,
+                    req.node_id,
+                    exc,
+                )
+
+        resolved_cpus = raw_job.cpus
+        resolved_mem_gb = raw_job.mem_gb
 
         template_id = existing_template_id or f"tpl_{secrets.token_hex(8)}"
         created_at = existing_created_at or now
@@ -412,8 +558,8 @@ class JobsService:
                 last_job_id=raw_job.job_id,
                 qos=req.qos,
                 gpu_count=req.gpu_count,
-                cpus=cpus,
-                mem_gb=mem_gb,
+                cpus=resolved_cpus,
+                mem_gb=resolved_mem_gb,
                 walltime_minutes=walltime_minutes,
                 work_dir=work_dir,
                 script_path=script_path,
@@ -421,18 +567,45 @@ class JobsService:
                 reservation_name=reservation_name,
                 partition=partition,
                 min_vram_gb=req.min_vram_gb,
+                requested_cpus=req.cpus,
+                requested_mem_gb=float(req.mem_gb) if req.mem_gb is not None else None,
+                cpus_explicit=(req.cpus is not None),
+                mem_explicit=(req.mem_gb is not None),
                 created_at=created_at,
                 updated_at=now,
             )
         )
 
-        public_job = self._to_public_job(raw_job, now)
+        queue_position: Optional[int] = None
+        if normalize_slurm_state(raw_job.raw_state) == "pending":
+            try:
+                node_jobs = self._slurm.list_jobs(req.node_id)
+                queue_position = pending_pool_ranks(node_jobs).get(raw_job.job_id)
+            except Exception as exc:
+                logger.warning(
+                    "Post-submit queue rank lookup failed for job %s on %s: %s",
+                    raw_job.job_id,
+                    req.node_id,
+                    exc,
+                )
+                queue_position = None
+
+        public_job = self._to_public_job(raw_job, now, queue_position=queue_position)
+        logger.info(
+            "Job submitted: job_id=%s node_id=%s user_id=%s qos=%s partition=%s gpus=%d",
+            raw_job.job_id,
+            req.node_id,
+            owner_user_id,
+            req.qos,
+            partition,
+            req.gpu_count,
+        )
         return JobSubmitResponse(
             job=public_job,
             template_id=template_id,
             local_username=local_username,
-            cpus=cpus,
-            mem_gb=mem_gb,
+            cpus=resolved_cpus,
+            mem_gb=resolved_mem_gb,
             proportional_defaults_applied=proportional_defaults_applied,
             reservation_name=reservation_name,
         )
@@ -487,6 +660,14 @@ class JobsService:
             },
             created_at=self._clock(),
         )
+        logger.info(
+            "Job cancelled: job_id=%s node_id=%s user_id=%s qos=%s prior_state=%s",
+            job_id,
+            node_id,
+            actor_user_id,
+            raw_job.qos,
+            raw_job.raw_state,
+        )
         return JobCancelResponse(
             cancelled=True,
             node_id=node_id,
@@ -508,17 +689,7 @@ class JobsService:
                 unavailable.append(node.node_id)
                 continue
 
-            pending_sorted = sorted(
-                [
-                    j
-                    for j in raw_jobs
-                    if normalize_slurm_state(j.raw_state) == "pending"
-                ],
-                key=lambda j: (-j.priority, j.nice, j.submitted_at, j.job_id),
-            )
-            queue_rank_by_id = {
-                j.job_id: idx for idx, j in enumerate(pending_sorted, start=1)
-            }
+            queue_rank_by_id = pending_pool_ranks(raw_jobs)
 
             for raw_job in raw_jobs:
                 job_owner = self._identity.resolve(
@@ -718,20 +889,36 @@ class JobsService:
         else:
             final_partition = tpl.partition
 
+        if overrides and overrides.cpus is not None:
+            rerun_cpus: Optional[int] = overrides.cpus
+        elif recompute_defaults:
+            rerun_cpus = None
+        elif tpl.cpus_explicit:
+            rerun_cpus = (
+                tpl.requested_cpus if tpl.requested_cpus is not None else tpl.cpus
+            )
+        else:
+            rerun_cpus = None
+
+        if overrides and overrides.mem_gb is not None:
+            rerun_mem_gb: Optional[float] = overrides.mem_gb
+        elif recompute_defaults:
+            rerun_mem_gb = None
+        elif tpl.mem_explicit:
+            rerun_mem_gb = (
+                tpl.requested_mem_gb
+                if tpl.requested_mem_gb is not None
+                else tpl.mem_gb
+            )
+        else:
+            rerun_mem_gb = None
+
         req = JobSubmitRequest(
             node_id=new_node_id,
             qos=(overrides.qos if overrides and overrides.qos else tpl.qos),  # type: ignore[arg-type]
             gpu_count=new_gpu_count,
-            cpus=(
-                overrides.cpus
-                if overrides and overrides.cpus is not None
-                else (None if recompute_defaults else tpl.cpus)
-            ),
-            mem_gb=(
-                overrides.mem_gb
-                if overrides and overrides.mem_gb is not None
-                else (None if recompute_defaults else tpl.mem_gb)
-            ),
+            cpus=rerun_cpus,
+            mem_gb=rerun_mem_gb,
             min_vram_gb=(
                 overrides.min_vram_gb
                 if overrides and overrides.min_vram_gb is not None
@@ -764,6 +951,20 @@ class JobsService:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _resolve_partition_defaults(
+        self, node: NodeConfig, partition: str, *, is_cpu_only: bool = False
+    ) -> Tuple[int, float, float]:
+        """Prefer cached live Slurm partition defaults, falling back to NodeConfig estimates."""
+        part_map = fetch_node_partition_defaults(
+            self._slurm, node, extra_partitions=(partition,)
+        )
+        return resolve_partition_preview_defaults(
+            node,
+            part_map,
+            gpu_partition=(node.partition if is_cpu_only else partition),
+            cpu_partition=(partition if is_cpu_only else node.cpu_partition),
+        )
 
     def _resolve_owner_ref(self, user_id: str) -> JobOwnerRef:
         resolved = self._identity.resolve_user_ref(user_id)

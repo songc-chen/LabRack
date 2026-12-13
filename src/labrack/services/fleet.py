@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -9,6 +10,10 @@ from labrack.adapters.ports import AdapterError, SlurmAdapter, TelemetryAdapter
 from labrack.config import HelperConfig, NodeConfig
 from labrack.identity import IdentityResolver
 from labrack.services.fairshare import FairshareService
+from labrack.services.partition_defaults import (
+    fetch_node_partition_defaults,
+    resolve_partition_preview_defaults,
+)
 from labrack.store import OperationalStore
 from labrack.models import (
     DebugCommandPreset,
@@ -33,9 +38,11 @@ from labrack.models import (
     RawSlurmReservation,
     ReservationView,
 )
+from labrack.ranking import pending_pool_ranks, sort_pending_same_pool
 from labrack.translator import normalize_slurm_state, translate_job_state
 
 ClockFn = Callable[[], datetime]
+logger = logging.getLogger(__name__)
 
 _ALLOCATED_STATES = {"running", "starting", "suspended", "completing"}
 _SCHEDULABLE_STATES = {
@@ -101,10 +108,49 @@ class FleetService:
         self._clock = clock
         self._fairshare_service = fairshare_service
         self._store = store
+        self._last_node_health: Dict[str, str] = {}
+
+    def _record_health_transition(
+        self, node_id: str, health: str, health_note: Optional[str]
+    ) -> None:
+        prev = self._last_node_health.get(node_id)
+        if prev == health:
+            return
+        self._last_node_health[node_id] = health
+        if prev is None:
+            if health != "online":
+                logger.warning(
+                    "Node health observed as %s: node_id=%s note=%s",
+                    health,
+                    node_id,
+                    health_note or "none",
+                )
+            return
+        if health == "online":
+            logger.info(
+                "Node health transitioned: node_id=%s %s->%s",
+                node_id,
+                prev,
+                health,
+            )
+        else:
+            logger.warning(
+                "Node health transitioned: node_id=%s %s->%s note=%s",
+                node_id,
+                prev,
+                health,
+                health_note or "none",
+            )
 
     def get_fleet_status(self) -> FleetStatusResponse:
         now = self._clock()
         node_views = [self._build_node_view(node, now) for node in self._config.nodes]
+        final_now = max(now, self._clock())
+        node_views = [
+            self._revalidate_node_freshness(view, final_now) for view in node_views
+        ]
+        for view in node_views:
+            self._record_health_transition(view.node_id, view.health, view.health_note)
 
         summary = FleetSummary(
             total_nodes=len(node_views),
@@ -123,9 +169,10 @@ class FleetService:
         )
 
         return FleetStatusResponse(
-            generated_at=now,
+            generated_at=final_now,
             refresh_interval_seconds=self._config.policy.dashboard_refresh_seconds,
             staleness_threshold_seconds=self._config.policy.telemetry_staleness_seconds,
+            dev_qos_max_walltime_minutes=self._config.policy.dev_qos_max_walltime_minutes,
             summary=summary,
             nodes=node_views,
         )
@@ -134,7 +181,9 @@ class FleetService:
         node_cfg = self._config.get_node(node_id)
         if node_cfg is None:
             return None
-        return self._build_node_view(node_cfg, self._clock())
+        view = self._build_node_view(node_cfg, self._clock())
+        self._record_health_transition(view.node_id, view.health, view.health_note)
+        return view
 
     def get_queue(
         self,
@@ -197,7 +246,9 @@ class FleetService:
         if normalize_slurm_state(raw_job.raw_state) == "pending":
             try:
                 all_jobs = self._slurm.list_jobs(node_id)
-                pending_sorted = self._sort_pending_jobs(all_jobs)
+                pending_sorted = sort_pending_same_pool(
+                    all_jobs, is_cpu_only=(raw_job.gpu_count == 0)
+                )
                 for idx, candidate in enumerate(pending_sorted, start=1):
                     if candidate.job_id == job_id:
                         queue_pos = idx
@@ -278,10 +329,14 @@ class FleetService:
         slurm_node: Optional[RawSlurmNode] = None
         raw_jobs: List[RawSlurmJob] = []
         raw_reservations: List[RawSlurmReservation] = []
+        jobs_loaded = False
         try:
             slurm_node = self._slurm.get_node(node_cfg.node_id)
             raw_jobs = self._slurm.list_jobs(node_cfg.node_id)
-            raw_reservations = self._slurm.list_reservations(node_cfg.node_id)
+            jobs_loaded = True
+            raw_reservations = self._slurm.list_reservations(
+                node_cfg.node_id, jobs=raw_jobs
+            )
         except AdapterError:
             slurm_node = None
 
@@ -290,9 +345,22 @@ class FleetService:
         except AdapterError:
             telemetry = None
 
+        # Fetch cached partition defaults BEFORE final staleness / health evaluation
+        # so slow partition queries cannot leave expired telemetry reported as online/free.
+        part_map = (
+            fetch_node_partition_defaults(self._slurm, node_cfg)
+            if slurm_node is not None
+            else {}
+        )
+        (
+            default_cpus_per_gpu,
+            default_mem_gb_per_gpu,
+            default_mem_gb_per_cpu,
+        ) = resolve_partition_preview_defaults(node_cfg, part_map)
+
+        check_now = max(now, self._clock())
         telemetry_age = None
         if telemetry is not None:
-            check_now = max(now, self._clock())
             if (
                 telemetry.node_id != node_cfg.node_id
                 or telemetry.sampled_at.utcoffset() is None
@@ -331,6 +399,13 @@ class FleetService:
             j for j in raw_jobs if normalize_slurm_state(j.raw_state) in _ALLOCATED_STATES
         ]
 
+        # When scontrol show node AllocTRES is missing or malformed (without an
+        # unresolved conflict), promote job-snapshot totals only when every
+        # allocated job has verified allocation evidence covering sinfo CPUs.
+        slurm_node = self._reconcile_node_allocation_from_jobs(
+            slurm_node, running_raw, jobs_loaded=jobs_loaded
+        )
+
         # Build GPU slot cards
         gpus = self._build_gpu_slots(
             node_cfg=node_cfg,
@@ -349,7 +424,7 @@ class FleetService:
         unavail_gpus = sum(1 for g in gpus if g.state in {"offline", "unknown"})
 
         # Remaining allocatable capacity for accurate `Resources` wait-reason explanations (online nodes only)
-        if health == "online" and slurm_node is not None:
+        if health == "online" and slurm_node is not None and slurm_node.allocation_data_known:
             ctx_free_gpus: Optional[int] = free_gpus
             ctx_free_cpus: Optional[int] = max(
                 0, node_cfg.allocatable_cpus - slurm_node.cpus_allocated
@@ -375,8 +450,16 @@ class FleetService:
             sampled_at=telemetry.sampled_at if telemetry else None,
             observed_cpu_pct=telemetry.cpu_observed_pct if telemetry else None,
             observed_mem_used_gb=telemetry.mem_observed_used_gb if telemetry else None,
-            reserved_cpus=slurm_node.cpus_allocated if slurm_node else None,
-            reserved_mem_gb=slurm_node.mem_allocated_gb if slurm_node else None,
+            reserved_cpus=(
+                slurm_node.cpus_allocated
+                if slurm_node is not None and not slurm_node.allocation_conflict
+                else None
+            ),
+            reserved_mem_gb=(
+                slurm_node.mem_allocated_gb
+                if slurm_node is not None and slurm_node.allocation_data_known
+                else None
+            ),
             allocatable_cpus=node_cfg.allocatable_cpus,
             allocatable_mem_gb=float(node_cfg.allocatable_mem_gb),
             total_cpus=node_cfg.total_cpus,
@@ -449,13 +532,14 @@ class FleetService:
                 if telemetry is not None and not is_stale
                 else None
             ),
-            default_cpus_per_gpu=node_cfg.default_cpus_per_gpu,
-            default_mem_gb_per_gpu=float(node_cfg.default_mem_gb_per_gpu),
-            default_mem_gb_per_cpu=float(node_cfg.default_mem_gb_per_cpu),
+            default_cpus_per_gpu=default_cpus_per_gpu,
+            default_mem_gb_per_gpu=default_mem_gb_per_gpu,
+            default_mem_gb_per_cpu=default_mem_gb_per_cpu,
             cpu_partition=node_cfg.cpu_partition,
             cpu_partition_max_cpus=cpu_part_max_cpus,
             cpu_partition_max_mem_gb=float(cpu_part_max_mem_gb),
             cpu_partition_max_walltime_minutes=node_cfg.cpu_partition_max_walltime_minutes,
+            dev_qos_max_walltime_minutes=self._config.policy.dev_qos_max_walltime_minutes,
             host_resources=host_resources,
             gpus=gpus,
             active_reservations=active_reservations,
@@ -485,6 +569,7 @@ class FleetService:
         reservations: Dict[int, Optional[ReservationView]] = {}
         uncertain = (
             slurm_node is None
+            or not slurm_node.allocation_data_known
             or slurm_node.slurm_state.strip().lower() not in _SCHEDULABLE_STATES
             or slurm_node.gpus_total != count
             or slurm_node.gpus_allocated != sum(job.gpu_count for job in running_jobs)
@@ -613,6 +698,113 @@ class FleetService:
         upcoming.sort(key=lambda item: (item.start_time, item.reservation_name))
         return upcoming
 
+    @staticmethod
+    def _reconcile_node_allocation_from_jobs(
+        slurm_node: Optional[RawSlurmNode],
+        running_raw: List[RawSlurmJob],
+        *,
+        jobs_loaded: bool,
+    ) -> Optional[RawSlurmNode]:
+        """Promote unknown node allocation only when the job snapshot credibly explains sinfo CPUs.
+
+        Never overrides an unresolved adapter conflict (e.g. unparseable ``sinfo``
+        CPU count or positive ``scontrol`` allocation disagreeing with ``sinfo``).
+        Allocated jobs must carry verified ``enforced_limit`` allocation evidence
+        (and verified GPU indices when GPUs are allocated) rather than request or
+        placeholder values.
+        """
+        if (
+            slurm_node is None
+            or slurm_node.allocation_data_known
+            or slurm_node.allocation_conflict
+            or not jobs_loaded
+        ):
+            return slurm_node
+        if slurm_node.cpus_allocated == 0:
+            if running_raw:
+                return slurm_node
+            return slurm_node.model_copy(
+                update={
+                    "gpus_allocated": 0,
+                    "mem_allocated_gb": 0.0,
+                    "allocation_data_known": True,
+                }
+            )
+        if not running_raw:
+            return slurm_node
+
+        snapshot_cpus = 0
+        snapshot_gpus = 0
+        snapshot_mem_gb = 0.0
+        for job in running_raw:
+            limit = job.enforced_limit
+            if (
+                limit is None
+                or limit.cpus is None
+                or limit.cpus <= 0
+                or limit.mem_gb is None
+                or limit.mem_gb <= 0.0
+            ):
+                return slurm_node
+            if limit.gpu_count > 0:
+                indices = set(job.allocated_gpu_indices)
+                if (
+                    len(indices) != limit.gpu_count
+                    or len(indices) != len(job.allocated_gpu_indices)
+                ):
+                    return slurm_node
+            snapshot_cpus += int(limit.cpus)
+            snapshot_gpus += int(limit.gpu_count)
+            snapshot_mem_gb += float(limit.mem_gb)
+
+        if snapshot_cpus < slurm_node.cpus_allocated:
+            return slurm_node
+        return slurm_node.model_copy(
+            update={
+                "gpus_allocated": snapshot_gpus,
+                "mem_allocated_gb": round(snapshot_mem_gb, 2),
+                "allocation_data_known": True,
+            }
+        )
+
+    @staticmethod
+    def _revalidate_node_freshness(
+        view: NodeStatusView, check_now: datetime
+    ) -> NodeStatusView:
+        """Re-check telemetry age after fleet-wide queries so expired samples never report free."""
+        if view.health != "online" or view.telemetry_sampled_at is None:
+            return view
+        age = max(0.0, (check_now - view.telemetry_sampled_at).total_seconds())
+        if age <= view.staleness_threshold_seconds:
+            return view
+        stale_gpus = [
+            GpuSlotView(
+                index=g.index,
+                model=g.model,
+                vram_total_gb=g.vram_total_gb,
+                state="unknown",
+                observed_usage=g.observed_usage,
+                sampled_at=g.sampled_at,
+            )
+            for g in view.gpus
+        ]
+        return view.model_copy(
+            update={
+                "health": "stale",
+                "health_note": "Telemetry has exceeded its freshness limit.",
+                "telemetry_age_seconds": int(age),
+                "is_stale": True,
+                "free_gpu_count": 0,
+                "busy_gpu_count": 0,
+                "reserved_gpu_count": 0,
+                "externally_occupied_gpu_count": 0,
+                "unavailable_gpu_count": len(stale_gpus),
+                "mem_observed_used_gb": None,
+                "gpus": stale_gpus,
+                "debug_command_presets": [],
+            }
+        )
+
     def _estimate_node_free_capacity(
         self, node_cfg: NodeConfig, raw_jobs: List[RawSlurmJob]
     ) -> Tuple[Optional[int], Optional[int], Optional[float]]:
@@ -627,13 +819,19 @@ class FleetService:
         running_raw = [
             j for j in raw_jobs if normalize_slurm_state(j.raw_state) in _ALLOCATED_STATES
         ]
+        slurm_node = self._reconcile_node_allocation_from_jobs(
+            slurm_node, running_raw, jobs_loaded=True
+        )
+        if slurm_node is None or not slurm_node.allocation_data_known:
+            return None, None, None
         allocated_gpus = max(
             slurm_node.gpus_allocated, sum(j.gpu_count for j in running_raw)
         )
+        mem_allocated = float(slurm_node.mem_allocated_gb)
         free_gpus = max(0, node_cfg.gpu_count - allocated_gpus)
         free_cpus = max(0, node_cfg.allocatable_cpus - slurm_node.cpus_allocated)
         free_mem_gb = round(
-            max(0.0, float(node_cfg.allocatable_mem_gb) - float(slurm_node.mem_allocated_gb)),
+            max(0.0, float(node_cfg.allocatable_mem_gb) - mem_allocated),
             1,
         )
         return free_gpus, free_cpus, free_mem_gb
@@ -651,18 +849,19 @@ class FleetService:
             j for j in raw_jobs if normalize_slurm_state(j.raw_state) in _ALLOCATED_STATES
         ]
         pending_raw = self._sort_pending_jobs(raw_jobs)
+        rank_by_id = pending_pool_ranks(raw_jobs)
 
         running_views = [self._to_public_job(j, now) for j in running_raw]
         queue_views = [
             self._to_public_job(
                 j,
                 now,
-                queue_position=idx,
+                queue_position=rank_by_id.get(j.job_id),
                 free_gpus=free_gpus,
                 free_cpus=free_cpus,
                 free_mem_gb=free_mem_gb,
             )
-            for idx, j in enumerate(pending_raw, start=1)
+            for j in pending_raw
         ]
 
         return running_raw, running_views, queue_views
@@ -817,9 +1016,7 @@ class FleetService:
                     lab_command=f"lab dev --node {node_cfg.node_id} --gpus 1 --time {label}",
                     slurm_command=(
                         f"srun --partition={node_cfg.partition} --qos=dev "
-                        f"--gpus=1 --cpus-per-task={node_cfg.default_cpus_per_gpu} "
-                        f"--mem={int(node_cfg.default_mem_gb_per_gpu)}G "
-                        f"--time={slurm_time} --pty bash"
+                        f"--gpus=1 --time={slurm_time} --pty bash"
                     ),
                 )
             )

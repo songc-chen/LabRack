@@ -19,6 +19,7 @@ from labrack.client import (
     LabApiClient,
     LabApiError,
     LabCliError,
+    LabHelperOfflineError,
     acquire_os_assertion,
     load_cli_config,
     save_cli_config,
@@ -281,6 +282,7 @@ def _validate_node_bounds(
     mem_gb: float,
     walltime_minutes: int,
     min_vram_gb: Optional[float] = None,
+    dev_qos_max_walltime_minutes: Optional[int] = None,
 ) -> Optional[str]:
     node_id = node_view["node_id"]
     max_gpus = int(node_view["gpu_count"])
@@ -334,10 +336,15 @@ def _validate_node_bounds(
     if qos == "dev":
         if gpu_count not in (0, 1):
             return "Interactive dev QOS allows at most 1 GPU per job (0 for CPU-only, 1 for GPU)."
-        if walltime_minutes > 120:
+        dev_max = int(
+            node_view.get("dev_qos_max_walltime_minutes")
+            or dev_qos_max_walltime_minutes
+            or 120
+        )
+        if walltime_minutes > dev_max:
             return (
-                f"Walltime {walltime_minutes}m exceeds dev QOS limit (120m). "
-                "Use `lab run` for longer jobs."
+                f"Walltime {walltime_minutes}m exceeds dev QOS limit ({dev_max}m). "
+                "Use `labrack run` for longer jobs."
             )
     return None
 
@@ -500,6 +507,7 @@ def _handle_dev(
         mem_gb=mem_gb,
         walltime_minutes=walltime_minutes,
         min_vram_gb=args.min_vram,
+        dev_qos_max_walltime_minutes=fleet.get("dev_qos_max_walltime_minutes"),
     )
     if bounds_err:
         err.write(f"Error: {bounds_err}\n")
@@ -528,13 +536,13 @@ def _handle_dev(
     ]
     if args.gpus > 0:
         srun_argv.append(f"--gpus={args.gpus}")
-    srun_argv.extend(
-        [
-            f"--cpus-per-task={cpus}",
-            f"--mem={_fmt_mem(mem_gb)}",
-            f"--time={format_slurm_time(walltime_minutes)}",
-        ]
-    )
+        if args.cpus is not None:
+            srun_argv.append(f"--cpus-per-task={args.cpus}")
+    else:
+        srun_argv.append(f"--cpus-per-task={cpus}")
+    if args.mem is not None:
+        srun_argv.append(f"--mem={_fmt_mem(args.mem)}")
+    srun_argv.append(f"--time={format_slurm_time(walltime_minutes)}")
     if reservation_name:
         srun_argv.append(f"--reservation={reservation_name}")
 
@@ -630,6 +638,7 @@ def _handle_run(
         mem_gb=mem_gb,
         walltime_minutes=walltime_minutes,
         min_vram_gb=args.min_vram,
+        dev_qos_max_walltime_minutes=fleet.get("dev_qos_max_walltime_minutes"),
     )
     if bounds_err:
         err.write(f"Error: {bounds_err}\n")
@@ -661,10 +670,14 @@ def _handle_run(
         ]
         if args.gpus > 0:
             sbatch_argv.append(f"--gpus={args.gpus}")
+            if args.cpus is not None:
+                sbatch_argv.append(f"--cpus-per-task={args.cpus}")
+        else:
+            sbatch_argv.append(f"--cpus-per-task={cpus}")
+        if args.mem is not None:
+            sbatch_argv.append(f"--mem={_fmt_mem(args.mem)}")
         sbatch_argv.extend(
             [
-                f"--cpus-per-task={cpus}",
-                f"--mem={_fmt_mem(mem_gb)}",
                 f"--time={format_slurm_time(walltime_minutes)}",
                 f"--chdir={work_dir}",
             ]
@@ -1059,8 +1072,16 @@ def build_parser(
     dev_p.add_argument(
         "--time", default="1h", help="Walltime limit (e.g. 30m, 1h, 2h; default 1h)"
     )
-    dev_p.add_argument("--cpus", type=int, help="Override proportional CPU cores")
-    dev_p.add_argument("--mem", type=float, help="Override proportional host RAM (GB)")
+    dev_p.add_argument(
+        "--cpus",
+        type=int,
+        help="Override default per-GPU CPUs (set lower on light jobs; CR_Core_Memory allocates whole physical cores, e.g. 2 logical CPUs/core under SMT)",
+    )
+    dev_p.add_argument(
+        "--mem",
+        type=float,
+        help="Override default per-GPU host RAM in GB (set lower on light jobs for faster backfill)",
+    )
     dev_p.add_argument("--min-vram", type=float, help="Minimum required VRAM (GB)")
     dev_p.add_argument("--reservation", help="Explicit Slurm reservation name")
     dev_p.add_argument(
@@ -1078,10 +1099,22 @@ def build_parser(
     run_p.add_argument(
         "--time", default="12h", help="Walltime limit (e.g. 4h, 12h, 2d; default 12h)"
     )
-    run_p.add_argument("--cpus", type=int, help="Override proportional CPU cores")
-    run_p.add_argument("--mem", type=float, help="Override proportional host RAM (GB)")
+    run_p.add_argument(
+        "--cpus",
+        type=int,
+        help="Override default per-GPU CPUs (set lower on light jobs; CR_Core_Memory allocates whole physical cores, e.g. 2 logical CPUs/core under SMT)",
+    )
+    run_p.add_argument(
+        "--mem",
+        type=float,
+        help="Override default per-GPU host RAM in GB (set lower on light jobs for faster backfill)",
+    )
     run_p.add_argument("--min-vram", type=float, help="Minimum required VRAM (GB)")
-    run_p.add_argument("--qos", default="normal", help="Target QOS (default normal)")
+    run_p.add_argument(
+        "--qos",
+        default="normal",
+        help="Target QOS (default normal; do not pass cpu_pool — it is applied automatically on -p cpu)",
+    )
     run_p.add_argument("--cwd", help="Working directory on target workstation (default cwd)")
     run_p.add_argument("--script", help="Path to existing script on target workstation")
     run_p.add_argument("--reservation", help="Explicit Slurm reservation name")
@@ -1298,6 +1331,18 @@ def main(
                 return _handle_auth(args, client, provider, out, err)
             if args.command_name == "request":
                 return _handle_request(args, client, out, err)
+    except LabHelperOfflineError as exc:
+        err.write(
+            f"Thin Helper Layer is offline or unreachable at {exc.base_url} ({exc.reason}).\n"
+            "  Check services:  systemctl status labrack-helper labrack-agent\n"
+            "  Change endpoint: lab auth set-url http://<helper-host>:8000  (or --url / LABRACK_URL)\n"
+            "  Native Slurm fallback (works while helper is offline):\n"
+            "    sinfo && squeue -a\n"
+            "    sbatch --gres=gpu:1 --time=04:00:00 <script>\n"
+            "    srun --qos=dev --gres=gpu:1 --time=00:30:00 --pty bash\n"
+            "    scancel <job_id>\n"
+        )
+        return 1
     except LabApiError as exc:
         err.write(f"API error ({exc.status_code}): {exc.detail}\n")
         return 1

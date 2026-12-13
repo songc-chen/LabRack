@@ -92,13 +92,11 @@ def _make_harness(
     extra_users: Sequence[UserIdentityConfig] = (),
     allow_web_submit: bool = True,
     allow_all_paths: bool = True,
-    voluntary_yield_nice_step: int = 200,
     slurm_cls=FakeSlurmAdapter,
 ):
     clock = MutableClock()
     config = load_config(EXAMPLE_CONFIG_PATH)
     config.policy.allow_web_submit = allow_web_submit
-    config.policy.voluntary_yield_nice_step = voluntary_yield_nice_step
     if extra_users:
         config.users = list(config.users) + list(extra_users)
 

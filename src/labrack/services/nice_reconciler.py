@@ -212,6 +212,7 @@ class NiceReconciler:
                 if o.job_id != j.job_id
                 and normalize_slurm_state(o.raw_state) == "pending"
                 and not o.reservation_name
+                and (o.gpu_count == 0) == (j.gpu_count == 0)
             ]
             current_j = j
             for _ in range(3):

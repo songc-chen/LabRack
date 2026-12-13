@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Callable, List, Optional, Set
@@ -34,6 +35,7 @@ from labrack.store import AdminRequestRecord, OperationalStore
 from labrack.translator import normalize_slurm_state, translate_job_state
 
 ClockFn = Callable[[], datetime]
+logger = logging.getLogger(__name__)
 
 _ALLOCATED_STATES = {"running", "starting", "suspended", "completing"}
 _TERMINAL_STATES = {"completed", "cancelled", "timeout", "failed"}
@@ -321,6 +323,15 @@ class AdminService:
                 },
             )
 
+        logger.info(
+            "Reservation requested: request_id=%s node_id=%s user_id=%s gpus=%d whole_node=%s duration_hours=%s",
+            request_id,
+            node.node_id,
+            actor_user_id,
+            gpu_count,
+            req.whole_node,
+            req.duration_hours,
+        )
         return self._to_request_view(record)
 
     # ------------------------------------------------------------------
@@ -350,7 +361,7 @@ class AdminService:
         try:
             slurm_node = self._slurm.get_node(node.node_id)
             raw_jobs = self._slurm.list_jobs(node.node_id)
-            raw_reservations = self._slurm.list_reservations(node.node_id)
+            raw_reservations = self._slurm.list_reservations(node.node_id, jobs=raw_jobs)
         except AdapterError:
             slurm_node = None
 
@@ -528,6 +539,16 @@ class AdminService:
                 "job_id": record.job_id,
             },
         )
+        logger.info(
+            "Admin approved %s request: request_id=%s job_id=%s node_id=%s admin_user_id=%s user_id=%s qos=%s",
+            record.kind,
+            record.request_id,
+            record.job_id,
+            record.node_id,
+            admin_user_id,
+            record.requester_user_id,
+            target_qos or raw_job.qos,
+        )
         return self._to_request_view(updated)
 
     def _approve_reservation(
@@ -557,8 +578,8 @@ class AdminService:
             local_usernames.append(local_name)
 
         try:
-            existing_res = self._slurm.list_reservations(node.node_id)
             existing_jobs = self._slurm.list_jobs(node.node_id)
+            existing_res = self._slurm.list_reservations(node.node_id, jobs=existing_jobs)
         except NodeUnreachableError as exc:
             raise AdminUnavailableError(str(exc)) from exc
         except AdapterError as exc:
@@ -680,6 +701,11 @@ class AdminService:
             if cid not in recipients:
                 recipients.append(cid)
 
+        scope_desc = (
+            "for the whole workstation"
+            if created.whole_node
+            else f"for {created.gpu_count} GPU(s)"
+        )
         for recipient_user_id in recipients:
             self._notifications.send_private_notification(
                 recipient_user_id=recipient_user_id,
@@ -689,7 +715,7 @@ class AdminService:
                 ),
                 body=(
                     f"Non-preemptive reservation '{created.reservation_name}' on {node.display_name} "
-                    f"is active/scheduled for GPUs {created.gpu_indices} "
+                    f"is active/scheduled {scope_desc} "
                     f"({duration_hours}h window). Existing running jobs finish naturally."
                     + (f" Note: {note}" if note else "")
                 ),
@@ -702,6 +728,16 @@ class AdminService:
                 },
             )
 
+        logger.info(
+            "Reservation approved: reservation=%s request_id=%s node_id=%s admin_user_id=%s user_id=%s gpus=%d whole_node=%s",
+            created.reservation_name,
+            record.request_id,
+            node.node_id,
+            admin_user_id,
+            record.requester_user_id,
+            created.gpu_count,
+            created.whole_node,
+        )
         return self._to_request_view(updated)
 
     def decline_request(
@@ -758,6 +794,14 @@ class AdminService:
                 "decision": "declined",
                 "node_id": record.node_id,
             },
+        )
+        logger.info(
+            "Admin declined %s request: request_id=%s node_id=%s admin_user_id=%s user_id=%s",
+            record.kind,
+            record.request_id,
+            record.node_id,
+            admin_user_id,
+            record.requester_user_id,
         )
         return self._to_request_view(updated)
 
@@ -871,6 +915,12 @@ class AdminService:
                 },
             )
 
+        logger.info(
+            "Reservation released early: reservation=%s node_id=%s user_id=%s",
+            reservation_name,
+            node_id,
+            actor_user_id,
+        )
         return ReservationReleaseResponse(
             released=True,
             node_id=node_id,
@@ -1022,6 +1072,14 @@ class AdminService:
             },
         )
 
+        logger.warning(
+            "Emergency termination: job_id=%s node_id=%s admin_user_id=%s user_id=%s qos=%s",
+            job_id,
+            node.node_id,
+            admin_user_id,
+            owner.user_id,
+            raw_job.qos,
+        )
         return EmergencyTerminateResponse(
             terminated=True,
             node_id=node.node_id,

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,6 +34,7 @@ from labrack.adapters import (
 )
 from labrack.api import create_app
 from labrack.config import HelperConfig, load_config
+from labrack.logging_setup import ensure_logging_configured
 from labrack.models import (
     EnforceableResourceLimit,
     RawGpuTelemetry,
@@ -87,7 +89,9 @@ def _validate_route2_secrets(config: HelperConfig) -> None:
 
 def run_background_tick(app: FastAPI) -> Dict[str, bool]:
     """Execute one exception-isolated background maintenance tick."""
+    tick_start = time.monotonic()
     outcomes: Dict[str, bool] = {}
+    failed_steps: list[str] = []
 
     for step_name, fn in (
         ("fairshare", lambda: app.state.fairshare_service.record_slice()),
@@ -95,12 +99,34 @@ def run_background_tick(app: FastAPI) -> Dict[str, bool]:
         ("patrol", lambda: app.state.patrol_service.run_tick()),
         ("swaps_expiry", lambda: app.state.swap_service.expire_stale_swaps()),
     ):
+        step_start = time.monotonic()
         try:
             fn()
             outcomes[step_name] = True
         except Exception as exc:  # noqa: BLE001 - isolated per step
-            logger.warning("Background tick step '%s' failed: %s", step_name, exc)
+            elapsed_ms = (time.monotonic() - step_start) * 1000.0
+            logger.warning(
+                "Background tick step '%s' failed after %.1fms: %s",
+                step_name,
+                elapsed_ms,
+                exc,
+            )
             outcomes[step_name] = False
+            failed_steps.append(step_name)
+
+    total_ms = (time.monotonic() - tick_start) * 1000.0
+    if failed_steps:
+        logger.warning(
+            "Background tick completed with failures in %.1fms (failed=%s)",
+            total_ms,
+            ",".join(failed_steps),
+        )
+    else:
+        logger.info(
+            "Background tick completed in %.1fms (steps=%d)",
+            total_ms,
+            len(outcomes),
+        )
 
     return outcomes
 
@@ -120,8 +146,15 @@ def build_app_from_config(
     cors_origins: Sequence[str] = (),
 ) -> FastAPI:
     """Build a production FastAPI app from a HelperConfig YAML file."""
+    ensure_logging_configured()
     config = load_config(config_path)
     _validate_route2_secrets(config)
+    logger.info(
+        "LabRack helper starting (topology=%s, nodes=%d: %s)",
+        config.topology,
+        len(config.nodes),
+        ", ".join(n.node_id for n in config.nodes),
+    )
 
     resolved_clock = clock or _utc_now
     owns_store = store is None
@@ -194,7 +227,13 @@ def build_app_from_config(
 
 def build_demo_app():
     """Build a FastAPI app seeded with realistic 3-node / 9-GPU fake state."""
+    ensure_logging_configured()
     config = load_config(_EXAMPLE_CONFIG)
+    logger.info(
+        "LabRack demo helper starting (nodes=%d: %s)",
+        len(config.nodes),
+        ", ".join(n.node_id for n in config.nodes),
+    )
     now = datetime.now(timezone.utc)
 
     slurm = FakeSlurmAdapter(

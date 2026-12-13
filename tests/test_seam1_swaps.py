@@ -86,12 +86,10 @@ def _make_harness(
     reservations: Sequence[RawSlurmReservation] = (),
     extra_users: Sequence[UserIdentityConfig] = (),
     swap_expiry_minutes: int = 30,
-    voluntary_yield_nice_step: int = 200,
 ):
     clock = MutableClock()
     config = load_config(EXAMPLE_CONFIG_PATH)
     config.policy.swap_expiry_minutes = swap_expiry_minutes
-    config.policy.voluntary_yield_nice_step = voluntary_yield_nice_step
     if extra_users:
         config.users = list(config.users) + list(extra_users)
 

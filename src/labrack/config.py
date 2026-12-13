@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Tuple
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -34,7 +34,6 @@ class PolicyConfig(BaseModel):
     idle_vram_min_gb: float = Field(default=2.0, ge=0.0)
     idle_snooze_minutes: int = Field(default=120, ge=5)
     swap_expiry_minutes: int = Field(default=30, ge=1)
-    voluntary_yield_nice_step: int = Field(default=200, ge=1)
     fairshare_uncontested_multiplier: float = Field(default=0.5, ge=0.0, le=1.0)
     fairshare_contested_multiplier: float = Field(default=1.0, ge=0.0, le=2.0)
     fairshare_max_nice_offset: int = Field(default=2000, ge=100, le=10000)
@@ -122,6 +121,53 @@ class NodeConfig(BaseModel):
         if self.cpu_partition_max_mem_gb is not None:
             return min(float(self.allocatable_mem_gb), float(self.cpu_partition_max_mem_gb))
         return round(max(1.0, float(self.allocatable_mem_gb) * 0.45), 1)
+
+    def estimate_job_resources(
+        self,
+        *,
+        gpu_count: int,
+        cpus: Optional[int] = None,
+        mem_gb: Optional[float] = None,
+        def_cpus_per_gpu: Optional[int] = None,
+        def_mem_gb_per_gpu: Optional[float] = None,
+        def_mem_gb_per_cpu: Optional[float] = None,
+    ) -> Tuple[int, float]:
+        """Compute validated default ``(cpus, mem_gb)`` consistently across callers.
+
+        Explicit caller values are preserved verbatim without clamping, and positive
+        memory estimates remain strictly positive (never rounded down to ``0.0``).
+        """
+        if gpu_count == 0:
+            est_cpus = (
+                cpus
+                if cpus is not None
+                else max(1, min(4, self.resolved_cpu_partition_max_cpus))
+            )
+            if mem_gb is not None:
+                return est_cpus, float(mem_gb)
+            mpc = (
+                float(def_mem_gb_per_cpu)
+                if def_mem_gb_per_cpu is not None and def_mem_gb_per_cpu > 0
+                else float(self.default_mem_gb_per_cpu)
+            )
+            raw_mem = min(float(self.resolved_cpu_partition_max_mem_gb), est_cpus * mpc)
+        else:
+            cpg = (
+                int(def_cpus_per_gpu)
+                if def_cpus_per_gpu is not None and def_cpus_per_gpu > 0
+                else self.default_cpus_per_gpu
+            )
+            est_cpus = cpus if cpus is not None else max(1, cpg * gpu_count)
+            if mem_gb is not None:
+                return est_cpus, float(mem_gb)
+            mpg = (
+                float(def_mem_gb_per_gpu)
+                if def_mem_gb_per_gpu is not None and def_mem_gb_per_gpu > 0
+                else float(self.default_mem_gb_per_gpu)
+            )
+            raw_mem = mpg * gpu_count
+        est_mem_gb = round(raw_mem, 6) if raw_mem >= 1e-6 else float(raw_mem)
+        return est_cpus, est_mem_gb
 
 
 class UserIdentityConfig(BaseModel):

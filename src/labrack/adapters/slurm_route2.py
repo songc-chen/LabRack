@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -27,6 +28,7 @@ from labrack.models import (
     EnforceableResourceLimit,
     QosName,
     RawJobSubmission,
+    RawPartitionDefaults,
     RawSlurmJob,
     RawSlurmNode,
     RawSlurmReservation,
@@ -215,16 +217,15 @@ def _parse_slurm_mem_gb(raw: str) -> float:
     if not match:
         return 0.0
     num = float(match.group(1))
+    if num <= 0.0:
+        return 0.0
     unit = (match.group(2) or "M").upper()
-    if unit == "T":
-        return round(num * 1024.0, 3)
-    if unit == "G":
-        return round(num, 3)
-    if unit == "M":
-        return round(num / 1024.0, 3)
-    if unit == "K":
-        return round(num / (1024.0 * 1024.0), 4)
-    return round(num / 1024.0, 3)
+    divisor = {"T": 1.0 / 1024.0, "G": 1.0, "M": 1024.0, "K": 1024.0 * 1024.0}.get(
+        unit, 1024.0
+    )
+    val = num / divisor
+    decimals = 4 if unit == "K" else 3
+    return round(val, decimals) if val >= 10 ** (-decimals) else val
 
 
 def _parse_slurm_duration_minutes(raw: str, *, minimum: int = 0) -> int:
@@ -277,25 +278,209 @@ def _parse_tres_dict(tres_str: str) -> Dict[str, str]:
         if "=" not in item:
             continue
         k, v = item.split("=", 1)
-        result[k.strip()] = v.strip()
+        result[k.strip().lower()] = v.strip()
     return result
+
+
+def _node_identity_aliases(name: str) -> Set[str]:
+    cleaned = (name or "").strip().lower()
+    if not cleaned:
+        return set()
+    aliases = {cleaned}
+    short = cleaned.split(".", 1)[0]
+    if short:
+        aliases.add(short)
+    return aliases
+
+
+def _parse_node_alloc_tres(
+    nd_kv_lower: Dict[str, str],
+    *,
+    sinfo_cpus_allocated: Optional[int] = None,
+) -> Tuple[bool, int, float, bool]:
+    """Parse ``AllocTRES`` from ``scontrol show node -o`` with strict consistency checks.
+
+    Returns ``(allocation_data_known, gpus_allocated, mem_allocated_gb, has_conflict)``.
+    Any missing, malformed, duplicate, or contradictory data yields ``known=False`` so
+    callers never infer free GPU capacity from unreliable state. ``has_conflict`` is
+    set whenever positive allocation evidence or cross-field mismatches contradict
+    an empty/idle interpretation (or ``sinfo`` CPU parsing failed).
+    """
+    alloc_mem_raw = nd_kv_lower.get("allocmem", "").strip()
+    alloc_mem_gb: Optional[float] = None
+    alloc_mem_invalid = False
+    if alloc_mem_raw and alloc_mem_raw.lower() not in {"(null)", "none", "n/a"}:
+        if alloc_mem_raw.isdigit():
+            alloc_mem_gb = round(int(alloc_mem_raw) / 1024.0, 2)
+        else:
+            alloc_mem_invalid = True
+
+    cpu_alloc_raw = nd_kv_lower.get("cpualloc", "").strip()
+    scontrol_cpu_alloc: Optional[int] = None
+    cpu_alloc_invalid = False
+    if cpu_alloc_raw and cpu_alloc_raw.lower() not in {"(null)", "none", "n/a"}:
+        if cpu_alloc_raw.isdigit():
+            scontrol_cpu_alloc = int(cpu_alloc_raw)
+        else:
+            cpu_alloc_invalid = True
+
+    has_alloctres_key = "alloctres" in nd_kv_lower
+    raw_alloc = nd_kv_lower.get("alloctres", "").strip() if has_alloctres_key else ""
+    raw_alloc_empty = not raw_alloc or raw_alloc.lower() in {"(null)", "none"}
+
+    seen_keys: Set[str] = set()
+    agg_gpu: Optional[int] = None
+    typed_gpu_sum = 0
+    has_typed_gpu = False
+    tres_mem_gb: Optional[float] = None
+    tres_cpu: Optional[int] = None
+    tres_malformed = False
+    duplicate_key = False
+    saw_positive_tres = False
+
+    if has_alloctres_key and not raw_alloc_empty:
+        for item in raw_alloc.split(","):
+            token = item.strip()
+            if not token:
+                continue
+            if "=" not in token:
+                tres_malformed = True
+                continue
+            k, v = token.split("=", 1)
+            k_l = k.strip().lower()
+            v_clean = v.strip().split("(")[0].strip()
+            if not k_l:
+                tres_malformed = True
+                continue
+            is_dup = k_l in seen_keys
+            if is_dup:
+                duplicate_key = True
+            seen_keys.add(k_l)
+            if k_l == "gres/gpu":
+                if not v_clean.isdigit():
+                    tres_malformed = True
+                else:
+                    val = int(v_clean)
+                    saw_positive_tres = saw_positive_tres or val > 0
+                    if not is_dup:
+                        agg_gpu = val
+            elif k_l.startswith("gres/gpu:"):
+                if not v_clean.isdigit():
+                    tres_malformed = True
+                else:
+                    val = int(v_clean)
+                    saw_positive_tres = saw_positive_tres or val > 0
+                    if not is_dup:
+                        typed_gpu_sum += val
+                        has_typed_gpu = True
+            elif k_l == "mem":
+                if v_clean.lower() in {"0", "0k", "0m", "0g", "0t"}:
+                    if not is_dup:
+                        tres_mem_gb = 0.0
+                elif not _MEM_RE.match(v_clean):
+                    tres_malformed = True
+                else:
+                    parsed_mem = round(_parse_slurm_mem_gb(v_clean), 2)
+                    saw_positive_tres = saw_positive_tres or parsed_mem > 0.0
+                    if not is_dup:
+                        tres_mem_gb = parsed_mem
+            elif k_l == "cpu":
+                if not v_clean.isdigit():
+                    tres_malformed = True
+                else:
+                    val = int(v_clean)
+                    saw_positive_tres = saw_positive_tres or val > 0
+                    if not is_dup:
+                        tres_cpu = val
+
+    has_positive_evidence = (
+        (scontrol_cpu_alloc is not None and scontrol_cpu_alloc > 0)
+        or (alloc_mem_gb is not None and alloc_mem_gb > 0.0)
+        or saw_positive_tres
+    )
+
+    cpu_mismatch = (
+        (
+            sinfo_cpus_allocated is not None
+            and scontrol_cpu_alloc is not None
+            and scontrol_cpu_alloc != sinfo_cpus_allocated
+        )
+        or (
+            sinfo_cpus_allocated is not None
+            and tres_cpu is not None
+            and tres_cpu != sinfo_cpus_allocated
+        )
+        or (
+            scontrol_cpu_alloc is not None
+            and tres_cpu is not None
+            and tres_cpu != scontrol_cpu_alloc
+        )
+    )
+    gpu_mismatch = (
+        agg_gpu is not None and has_typed_gpu and typed_gpu_sum != agg_gpu
+    )
+    mem_mismatch = False
+    if tres_mem_gb is not None and alloc_mem_gb is not None:
+        if (tres_mem_gb == 0.0) != (alloc_mem_gb == 0.0):
+            mem_mismatch = True
+        else:
+            mem_tol = max(1.0, 0.05 * max(tres_mem_gb, alloc_mem_gb))
+            if abs(tres_mem_gb - alloc_mem_gb) > mem_tol:
+                mem_mismatch = True
+
+    has_conflict = (
+        sinfo_cpus_allocated is None
+        or (sinfo_cpus_allocated == 0 and has_positive_evidence)
+        or cpu_mismatch
+        or gpu_mismatch
+        or mem_mismatch
+        or duplicate_key
+    )
+
+    if not has_alloctres_key or alloc_mem_invalid or cpu_alloc_invalid or has_conflict or tres_malformed:
+        return False, 0, 0.0, has_conflict
+
+    if raw_alloc_empty:
+        if (
+            sinfo_cpus_allocated > 0
+            or (scontrol_cpu_alloc is not None and scontrol_cpu_alloc > 0)
+            or (alloc_mem_gb is not None and alloc_mem_gb > 0.0)
+        ):
+            return False, 0, 0.0, has_conflict
+        return True, 0, 0.0, False
+
+    gpus_allocated = (
+        agg_gpu if agg_gpu is not None else (typed_gpu_sum if has_typed_gpu else 0)
+    )
+    if tres_mem_gb is not None:
+        mem_gb = tres_mem_gb
+    elif alloc_mem_gb is not None:
+        mem_gb = alloc_mem_gb
+    else:
+        mem_gb = 0.0
+    return True, gpus_allocated, mem_gb, False
 
 
 def _extract_gpu_count_from_tres(tres_str: str) -> Optional[int]:
     tres = _parse_tres_dict(tres_str)
+    agg: Optional[int] = None
     if "gres/gpu" in tres:
         val = tres["gres/gpu"].split("(")[0].strip()
         if val.isdigit():
-            return int(val)
+            agg = int(val)
     total = 0
-    found = False
+    found_typed = False
     for key, val in tres.items():
         if key.startswith("gres/gpu:"):
             num_str = val.split("(")[0].strip()
             if num_str.isdigit():
                 total += int(num_str)
-                found = True
-    return total if found else None
+                found_typed = True
+    if agg is not None and found_typed and total != agg:
+        return None
+    if agg is not None:
+        return agg
+    return total if found_typed else None
 
 
 def _extract_gpu_count_from_tres_per(tres_str: str) -> Optional[int]:
@@ -325,11 +510,12 @@ def _extract_gpu_count_from_tres_per(tres_str: str) -> Optional[int]:
     return total if found else None
 
 
-def _extract_gpu_count_from_gres(gres_str: str) -> int:
+def _extract_gpu_count_from_gres_opt(gres_str: str) -> Optional[int]:
     cleaned = gres_str.strip()
     if not cleaned or cleaned.lower() in {"(null)", "none", "n/a"}:
-        return 0
+        return None
     total = 0
+    found = False
     for item in cleaned.split(","):
         token = item.strip().split("(")[0]
         if not token.lower().startswith("gpu"):
@@ -337,7 +523,12 @@ def _extract_gpu_count_from_gres(gres_str: str) -> int:
         parts = token.split(":")
         if len(parts) >= 2 and parts[-1].isdigit():
             total += int(parts[-1])
-    return total
+            found = True
+    return total if found else None
+
+
+def _extract_gpu_count_from_gres(gres_str: str) -> int:
+    return _extract_gpu_count_from_gres_opt(gres_str) or 0
 
 
 def _normalize_qos(raw_qos: str) -> QosName:
@@ -376,10 +567,20 @@ class Route2SlurmAdapter:
         transport: Optional[httpx.BaseTransport] = None,
         clock: ClockFn = _utc_now,
         timeout: float = 15.0,
+        partition_cache_ttl_seconds: float = 300.0,
+        partition_negative_cache_ttl_seconds: float = 30.0,
     ) -> None:
         self._config = config
         self._clock = clock
         self._timeout = timeout
+        self._partition_cache_ttl_seconds = max(0.0, float(partition_cache_ttl_seconds))
+        self._partition_negative_cache_ttl_seconds = max(
+            0.0, float(partition_negative_cache_ttl_seconds)
+        )
+        self._partition_cache: Dict[str, Tuple[datetime, Dict[str, RawPartitionDefaults]]] = {}
+        self._partition_negative_cache: Dict[str, datetime] = {}
+        self._partition_locks_guard = threading.Lock()
+        self._partition_node_locks: Dict[str, threading.Lock] = {}
         self._is_custom_runner = runner is not None
         self._local_runner = (
             _wrap_runner(runner, timeout)
@@ -397,6 +598,172 @@ class Route2SlurmAdapter:
     def close(self) -> None:
         if self._owns_client:
             self._client.close()
+
+    def invalidate_partition_cache(self, node_id: Optional[str] = None) -> None:
+        """Invalidate positive and negative ``scontrol show partition -o`` cache entries.
+
+        In production, configuration reloads either rebuild ``Route2SlurmAdapter``
+        (starting with empty caches) or invoke this method explicitly.
+        """
+        if node_id is None:
+            self._partition_cache.clear()
+            self._partition_negative_cache.clear()
+        else:
+            self._partition_cache.pop(node_id, None)
+            self._partition_negative_cache.pop(node_id, None)
+
+    def _get_partition_lock(self, node_id: str) -> threading.Lock:
+        with self._partition_locks_guard:
+            lock = self._partition_node_locks.get(node_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._partition_node_locks[node_id] = lock
+            return lock
+
+    def _get_fresh_cached_partition_map(
+        self, node_id: str, now: datetime
+    ) -> Optional[Dict[str, RawPartitionDefaults]]:
+        cached = self._partition_cache.get(node_id)
+        if cached is None:
+            return None
+        fetched_at, part_map = cached
+        age = (now - fetched_at).total_seconds()
+        if 0.0 <= age < self._partition_cache_ttl_seconds:
+            return part_map
+        return None
+
+    def _get_fresh_cached_partition_default(
+        self, node_id: str, partition: str, now: datetime
+    ) -> Optional[RawPartitionDefaults]:
+        part_map = self._get_fresh_cached_partition_map(node_id, now)
+        if part_map is None:
+            return None
+        found = part_map.get(partition)
+        return found.model_copy(deep=True) if found is not None else None
+
+    @staticmethod
+    def _parse_partition_line(line: str) -> Optional[RawPartitionDefaults]:
+        kv = _parse_key_value_line(line)
+        kv_lower = {k.lower(): v for k, v in kv.items()}
+        name = kv_lower.get("partitionname", "").strip()
+        if not name:
+            return None
+
+        nested_kv: Dict[str, str] = {}
+        job_defaults_raw = kv_lower.get("jobdefaults", "").strip()
+        if job_defaults_raw and job_defaults_raw.lower() not in {"(null)", "none", "n/a"}:
+            for item in job_defaults_raw.split(","):
+                token = item.strip()
+                if not token or "=" not in token:
+                    continue
+                k, v = token.split("=", 1)
+                k_l = k.strip().lower()
+                v_s = v.strip()
+                if k_l and v_s and v_s.lower() not in {"(null)", "none", "n/a"}:
+                    nested_kv[k_l] = v_s
+
+        def _pos_int(raw: str) -> Optional[int]:
+            cleaned = raw.strip()
+            if cleaned.isdigit():
+                val = int(cleaned)
+                return val if val > 0 else None
+            return None
+
+        def _pos_mem_gb(raw: str) -> Optional[float]:
+            cleaned = raw.strip()
+            if not cleaned or cleaned.upper() in {"UNLIMITED", "INFINITE", "NONE", "N/A", "(NULL)"}:
+                return None
+            gb = _parse_slurm_mem_gb(cleaned)
+            return gb if gb > 0.0 else None
+
+        def _merge_int(key: str) -> Optional[int]:
+            return _pos_int(nested_kv.get(key, "")) or _pos_int(kv_lower.get(key, ""))
+
+        def _merge_mem_gb(key: str) -> Optional[float]:
+            val = _pos_mem_gb(nested_kv.get(key, ""))
+            if val is not None:
+                return val
+            return _pos_mem_gb(kv_lower.get(key, ""))
+
+        max_time_raw = kv_lower.get("maxtime", "").strip()
+        max_time_minutes: Optional[int] = None
+        if max_time_raw and max_time_raw.upper() not in {"UNLIMITED", "INFINITE", "NONE", "N/A", "(NULL)"}:
+            parsed_time = _parse_slurm_duration_minutes(max_time_raw, minimum=0)
+            if parsed_time > 0:
+                max_time_minutes = parsed_time
+
+        return RawPartitionDefaults(
+            partition=name,
+            def_cpu_per_gpu=_merge_int("defcpupergpu"),
+            def_mem_gb_per_gpu=_merge_mem_gb("defmempergpu"),
+            def_mem_gb_per_cpu=_merge_mem_gb("defmempercpu"),
+            max_cpus_per_node=_pos_int(kv_lower.get("maxcpuspernode", "")),
+            max_time_minutes=max_time_minutes,
+        )
+
+    def get_node_partition_defaults(
+        self, node_id: str
+    ) -> Dict[str, RawPartitionDefaults]:
+        """Query and cache ``scontrol show partition -o`` for a node with single-flight locking."""
+        node_cfg = self._require_node(node_id)
+        node_lock = self._get_partition_lock(node_id)
+        with node_lock:
+            now = self._clock()
+            fresh = self._get_fresh_cached_partition_map(node_id, now)
+            if fresh is not None:
+                return {k: v.model_copy(deep=True) for k, v in fresh.items()}
+
+            neg_at = self._partition_negative_cache.get(node_id)
+            if neg_at is not None:
+                neg_age = (now - neg_at).total_seconds()
+                if 0.0 <= neg_age < self._partition_negative_cache_ttl_seconds:
+                    return {}
+
+            parsed_map: Optional[Dict[str, RawPartitionDefaults]] = None
+            try:
+                rc, stdout, _ = self._dispatch_command(
+                    node_cfg,
+                    agent_path="/slurm/scontrol-partitions",
+                    agent_payload={},
+                    local_argv=[
+                        self._bin_cmd(node_cfg, "scontrol"),
+                        "show",
+                        "partition",
+                        "-o",
+                    ],
+                )
+                if rc == 0 and stdout.strip():
+                    candidate: Dict[str, RawPartitionDefaults] = {}
+                    for line in stdout.splitlines():
+                        line = line.strip()
+                        if not line or "PartitionName=" not in line:
+                            continue
+                        parsed = self._parse_partition_line(line)
+                        if parsed is not None:
+                            candidate[parsed.partition] = parsed
+                    if candidate:
+                        parsed_map = candidate
+            except AdapterError:
+                parsed_map = None
+
+            done_at = self._clock()
+            if parsed_map is None:
+                self._partition_cache.pop(node_id, None)
+                if self._partition_negative_cache_ttl_seconds > 0.0:
+                    self._partition_negative_cache[node_id] = done_at
+                return {}
+
+            self._partition_negative_cache.pop(node_id, None)
+            self._partition_cache[node_id] = (done_at, parsed_map)
+            return {k: v.model_copy(deep=True) for k, v in parsed_map.items()}
+
+    def get_partition_defaults(
+        self, node_id: str, partition: str
+    ) -> Optional[RawPartitionDefaults]:
+        """Query and cache ``scontrol show partition -o`` defaults per node with bounded TTL."""
+        part_map = self.get_node_partition_defaults(node_id)
+        found = part_map.get(partition)
+        return found.model_copy(deep=True) if found is not None else None
 
     def _require_node(self, node_id: str) -> NodeConfig:
         node_cfg = self._config.get_node(node_id)
@@ -548,10 +915,13 @@ class Route2SlurmAdapter:
         slurm_state = matched_row[1].strip().lower() or "unknown"
 
         cpu_parts = [p.strip() for p in matched_row[2].strip().split("/")]
-        cpus_allocated = (
+        sinfo_cpus_alloc_parsed: Optional[int] = (
             int(cpu_parts[0])
             if len(cpu_parts) >= 1 and cpu_parts[0].isdigit()
-            else 0
+            else None
+        )
+        cpus_allocated = (
+            sinfo_cpus_alloc_parsed if sinfo_cpus_alloc_parsed is not None else 0
         )
         cpus_total = (
             int(cpu_parts[3])
@@ -570,19 +940,8 @@ class Route2SlurmAdapter:
 
         gpus_allocated = 0
         mem_allocated_gb = 0.0
-        try:
-            jobs = self.list_jobs(node_id)
-            allocated_jobs = [
-                j
-                for j in jobs
-                if normalize_slurm_state(j.raw_state) in _ALLOCATED_STATES
-            ]
-            gpus_allocated = sum(j.gpu_count for j in allocated_jobs)
-            mem_allocated_gb = round(sum(j.mem_gb for j in allocated_jobs), 2)
-        except AdapterError:
-            # Keep sinfo-only node queries functional if squeue is unavailable in minimal mocks.
-            pass
-
+        allocation_data_known = False
+        allocation_conflict = sinfo_cpus_alloc_parsed is None
         os_reserved_cpus: Optional[int] = None
         os_reserved_cpu_cores: List[int] = []
         os_reserved_mem_gb: Optional[float] = None
@@ -594,12 +953,25 @@ class Route2SlurmAdapter:
                 local_argv=[self._bin_cmd(node_cfg, "scontrol"), "show", "node", "-o"],
             )
             if rc_nd == 0 and stdout_nd.strip():
+                node_rows: List[Dict[str, str]] = []
                 for nd_line in stdout_nd.splitlines():
                     nd_line = nd_line.strip()
                     if not nd_line or "NodeName=" not in nd_line:
                         continue
-                    nd_kv = _parse_key_value_line(nd_line)
-                    nd_kv_lower = {k.lower(): v for k, v in nd_kv.items()}
+                    node_rows.append(_parse_key_value_line(nd_line))
+
+                expected_aliases = _node_identity_aliases(
+                    slurm_name
+                ) | _node_identity_aliases(node_id)
+                matched_nd_kv: Optional[Dict[str, str]] = None
+                for row_kv in node_rows:
+                    row_name = row_kv.get("NodeName", "").strip()
+                    if _node_identity_aliases(row_name) & expected_aliases:
+                        matched_nd_kv = row_kv
+                        break
+
+                if matched_nd_kv is not None:
+                    nd_kv_lower = {k.lower(): v for k, v in matched_nd_kv.items()}
                     spec_list = nd_kv_lower.get("cpuspeclist", "").strip()
                     if spec_list and spec_list.upper() != "N/A":
                         os_reserved_cpu_cores = _parse_cpu_id_spec(spec_list)
@@ -613,7 +985,16 @@ class Route2SlurmAdapter:
                     mem_spec_raw = nd_kv_lower.get("memspeclimit", "").strip()
                     if mem_spec_raw.isdigit():
                         os_reserved_mem_gb = round(int(mem_spec_raw) / 1024.0, 2)
-                    break
+                    (
+                        allocation_data_known,
+                        gpus_allocated,
+                        mem_allocated_gb,
+                        node_alloc_conflict,
+                    ) = _parse_node_alloc_tres(
+                        nd_kv_lower, sinfo_cpus_allocated=sinfo_cpus_alloc_parsed
+                    )
+                    if node_alloc_conflict:
+                        allocation_conflict = True
         except AdapterError:
             pass
 
@@ -628,6 +1009,8 @@ class Route2SlurmAdapter:
             mem_allocated_gb=mem_allocated_gb,
             gpus_total=gpus_total,
             gpus_allocated=gpus_allocated,
+            allocation_data_known=allocation_data_known,
+            allocation_conflict=allocation_conflict,
             os_reserved_cpus=os_reserved_cpus,
             os_reserved_cpu_cores=os_reserved_cpu_cores,
             os_reserved_mem_gb=os_reserved_mem_gb,
@@ -678,9 +1061,12 @@ class Route2SlurmAdapter:
                 kv = _parse_key_value_line(line)
                 raw_underlying_id = kv.get("JobId", "").strip()
                 array_display_id = _extract_scontrol_array_display_id(kv)
-                sc_job = self._parse_scontrol_job_line(node_id, line)
-                if sc_job is None:
+                parsed = self._parse_scontrol_job_line_with_presence(
+                    node_id, line, cpu_partition=node_cfg.cpu_partition
+                )
+                if parsed is None:
                     continue
+                sc_job, sc_present = parsed
 
                 # Deduplicate scontrol entries by (underlying JobId, array display ID)
                 # so array tasks (e.g. 44_1/44_2/44_3 with underlying 44/45/46) merge
@@ -714,7 +1100,7 @@ class Route2SlurmAdapter:
 
                 if matched_key is not None:
                     jobs_by_id[matched_key] = self._merge_squeue_and_scontrol(
-                        jobs_by_id[matched_key], sc_job
+                        jobs_by_id[matched_key], sc_job, sc_present=sc_present
                     )
                     if raw_underlying_id:
                         cgroup_lookup_id_by_key[matched_key] = raw_underlying_id
@@ -789,7 +1175,9 @@ class Route2SlurmAdapter:
         except Exception:
             return {}
 
-    def get_job(self, node_id: str, job_id: str) -> Optional[RawSlurmJob]:
+    def _get_job_with_presence(
+        self, node_id: str, job_id: str
+    ) -> Optional[Tuple[RawSlurmJob, Set[str]]]:
         node_cfg = self._require_node(node_id)
         try:
             cleaned_id = validate_job_id(job_id)
@@ -816,11 +1204,55 @@ class Route2SlurmAdapter:
             raise AdapterError(
                 f"scontrol show job failed on {node_id}: {stderr.strip() or f'exit {rc}'}"
             )
+
         for line in stdout.splitlines():
             line = line.strip()
-            if "JobId=" in line:
-                return self._parse_scontrol_job_line(node_id, line)
+            if "JobId=" not in line:
+                continue
+            kv = _parse_key_value_line(line)
+            raw_underlying_id = kv.get("JobId", "").strip()
+            raw_node_list = _clean_nullable(kv.get("NodeList"))
+            if raw_node_list is not None and self._node_list_belongs_to_other_node(
+                node_cfg, raw_node_list
+            ):
+                continue
+            parsed = self._parse_scontrol_job_line_with_presence(
+                node_id, line, cpu_partition=node_cfg.cpu_partition
+            )
+            if parsed is None:
+                continue
+            job, present = parsed
+            if raw_underlying_id != cleaned_id and job.job_id != cleaned_id:
+                continue
+            return job, present
         return None
+
+    def _node_list_belongs_to_other_node(
+        self, node_cfg: NodeConfig, raw_node_list: str
+    ) -> bool:
+        expected = (
+            _node_identity_aliases(node_cfg.node_id)
+            | _node_identity_aliases(node_cfg.hostname or "")
+            | _node_identity_aliases(self._discovered_slurm_nodes.get(node_cfg.node_id, ""))
+        )
+        row_aliases = _node_identity_aliases(raw_node_list)
+        if row_aliases & expected:
+            return False
+        for other in self._config.nodes:
+            if other.node_id == node_cfg.node_id:
+                continue
+            other_aliases = (
+                _node_identity_aliases(other.node_id)
+                | _node_identity_aliases(other.hostname or "")
+                | _node_identity_aliases(self._discovered_slurm_nodes.get(other.node_id, ""))
+            )
+            if row_aliases & other_aliases:
+                return True
+        return False
+
+    def get_job(self, node_id: str, job_id: str) -> Optional[RawSlurmJob]:
+        parsed = self._get_job_with_presence(node_id, job_id)
+        return parsed[0] if parsed is not None else None
 
     def list_completed_jobs(
         self,
@@ -923,7 +1355,12 @@ class Route2SlurmAdapter:
         jobs.sort(key=lambda j: j.submitted_at, reverse=True)
         return jobs[:limit]
 
-    def list_reservations(self, node_id: str) -> List[RawSlurmReservation]:
+    def list_reservations(
+        self,
+        node_id: str,
+        *,
+        jobs: Optional[Sequence[RawSlurmJob]] = None,
+    ) -> List[RawSlurmReservation]:
         node_cfg = self._require_node(node_id)
         rc, stdout, stderr = self._dispatch_command(
             node_cfg,
@@ -955,7 +1392,7 @@ class Route2SlurmAdapter:
                 reservations.append(res)
 
         if any(not r.whole_node and not r.gpu_indices for r in reservations):
-            self._populate_missing_gpu_indices(node_cfg, reservations)
+            self._populate_missing_gpu_indices(node_cfg, reservations, jobs=jobs)
 
         return reservations
 
@@ -1017,7 +1454,6 @@ class Route2SlurmAdapter:
                     else str(exc)
                 ) from exc
 
-        mem_mb = max(1, int(round(submission.mem_gb * 1024)))
         argv: List[str] = [
             self._bin_cmd(node_cfg, "sbatch"),
             "--parsable",
@@ -1026,10 +1462,13 @@ class Route2SlurmAdapter:
         ]
         if submission.gpu_count > 0:
             argv.append(f"--gpus={submission.gpu_count}")
+        if submission.cpus is not None:
+            argv.append(f"--cpus-per-task={submission.cpus}")
+        if submission.mem_gb is not None:
+            mem_mb = max(1, int(round(submission.mem_gb * 1024)))
+            argv.append(f"--mem={mem_mb}M")
         argv.extend(
             [
-                f"--cpus-per-task={submission.cpus}",
-                f"--mem={mem_mb}M",
                 f"--time={sbatch_time_str}",
                 f"--chdir={submission.work_dir}",
             ]
@@ -1062,8 +1501,18 @@ class Route2SlurmAdapter:
             local_argv=argv,
         )
         if rc != 0:
+            err_text = stderr.strip()
+            if err_text and _is_sudo_privilege_error(err_text):
+                logger.error(
+                    "sbatch privilege error on %s for user %s (exit %s): %s",
+                    submission.node_id,
+                    user,
+                    rc,
+                    err_text,
+                )
+                raise NodePrivilegeError(NODE_AGENT_PRIVILEGE_ERROR_MSG)
             raise AdapterError(
-                f"sbatch failed on {submission.node_id}: {stderr.strip() or stdout.strip() or f'exit {rc}'}"
+                f"sbatch failed on {submission.node_id}: {err_text or stdout.strip() or f'exit {rc}'}"
             )
 
         stdout_lines = [ln.strip() for ln in stdout.strip().splitlines() if ln.strip()]
@@ -1096,12 +1545,70 @@ class Route2SlurmAdapter:
                     pass
                 raise
 
+        fallback_cpus, fallback_mem_gb = self._estimate_submission_fallback_resources(
+            node_cfg, submission, partition
+        )
+        default_pending_reason = (
+            "JobHeldUser"
+            if submission.hold
+            else ("Dependency" if cleaned_dep else "Resources")
+        )
+
+        # Explicit "Slurm accepted job" boundary: once sbatch returns a valid job_id,
+        # readback/parse hiccups must never raise or trigger duplicate submission.
         try:
-            fetched = self.get_job(submission.node_id, job_id)
-            if fetched is not None and fetched.job_id == job_id:
-                return fetched
-        except AdapterError:
-            pass
+            parsed = self._get_job_with_presence(submission.node_id, job_id)
+            if parsed is not None:
+                fetched, present = parsed
+                if fetched.node_id == submission.node_id and fetched.job_id == job_id:
+                    updates: Dict[str, Any] = {}
+                    if "local_username" not in present:
+                        updates["local_username"] = user
+                    if "partition" not in present:
+                        updates["partition"] = partition
+                    if "qos" not in present:
+                        updates["qos"] = qos
+                    if "raw_state" not in present:
+                        updates["raw_state"] = "PENDING"
+                    merged_state = updates.get("raw_state", fetched.raw_state)
+                    if "raw_reason" not in present and merged_state == "PENDING":
+                        updates["raw_reason"] = default_pending_reason
+                    if "gpu_count" not in present:
+                        updates["gpu_count"] = submission.gpu_count
+                    if "cpus" not in present:
+                        updates["cpus"] = fallback_cpus
+                    if "mem_gb" not in present:
+                        updates["mem_gb"] = fallback_mem_gb
+                    if "walltime_limit_minutes" not in present:
+                        updates["walltime_limit_minutes"] = (
+                            submission.walltime_limit_minutes
+                        )
+                    if fetched.work_dir is None and submission.work_dir:
+                        updates["work_dir"] = submission.work_dir
+                    if fetched.command is None and submission.command:
+                        updates["command"] = submission.command
+                    if fetched.script_path is None and submission.script_path:
+                        updates["script_path"] = submission.script_path
+                    if fetched.reservation_name is None and res_name:
+                        updates["reservation_name"] = res_name
+                    if fetched.dependency is None and cleaned_dep:
+                        updates["dependency"] = cleaned_dep
+                    return fetched.model_copy(update=updates) if updates else fetched
+        except Exception as exc:
+            logger.warning(
+                "Slurm readback after sbatch failed for job %s on %s (%s); "
+                "retaining job_id and using validated resource estimates.",
+                job_id,
+                submission.node_id,
+                exc,
+            )
+        else:
+            logger.info(
+                "Slurm readback after sbatch returned no matching row for job %s on %s; "
+                "retaining job_id and using validated resource estimates.",
+                job_id,
+                submission.node_id,
+            )
 
         return RawSlurmJob(
             job_id=job_id,
@@ -1110,15 +1617,11 @@ class Route2SlurmAdapter:
             partition=partition,
             qos=qos,  # type: ignore[arg-type]
             raw_state="PENDING",
-            raw_reason=(
-                "JobHeldUser"
-                if submission.hold
-                else ("Dependency" if cleaned_dep else "Resources")
-            ),
+            raw_reason=default_pending_reason,
             gpu_count=submission.gpu_count,
             allocated_gpu_indices=[],
-            cpus=submission.cpus,
-            mem_gb=submission.mem_gb,
+            cpus=fallback_cpus,
+            mem_gb=fallback_mem_gb,
             walltime_limit_minutes=submission.walltime_limit_minutes,
             elapsed_minutes=0,
             submitted_at=self._clock(),
@@ -1127,6 +1630,25 @@ class Route2SlurmAdapter:
             command=submission.command,
             script_path=submission.script_path,
             work_dir=submission.work_dir,
+        )
+
+    def _estimate_submission_fallback_resources(
+        self,
+        node_cfg: NodeConfig,
+        submission: RawJobSubmission,
+        partition: str,
+    ) -> Tuple[int, float]:
+        """Estimate (cpus, mem_gb) from validated submission and fresh-TTL cache only."""
+        cached_part = self._get_fresh_cached_partition_default(
+            submission.node_id, partition, self._clock()
+        )
+        return node_cfg.estimate_job_resources(
+            gpu_count=submission.gpu_count,
+            cpus=submission.cpus,
+            mem_gb=submission.mem_gb,
+            def_cpus_per_gpu=cached_part.def_cpu_per_gpu if cached_part else None,
+            def_mem_gb_per_gpu=cached_part.def_mem_gb_per_gpu if cached_part else None,
+            def_mem_gb_per_cpu=cached_part.def_mem_gb_per_cpu if cached_part else None,
         )
 
     def update_job_nice(self, node_id: str, job_id: str, nice: int) -> None:
@@ -1508,7 +2030,7 @@ class Route2SlurmAdapter:
             gpu_count=gpu_count,
             allocated_gpu_indices=[],
             cpus=max(1, cpus),
-            mem_gb=max(0.1, mem_gb),
+            mem_gb=mem_gb if mem_gb > 0.0 else 1.0,
             walltime_limit_minutes=walltime_minutes,
             elapsed_minutes=elapsed_minutes,
             submitted_at=submitted_at,
@@ -1519,90 +2041,218 @@ class Route2SlurmAdapter:
             reservation_name=reservation_name,
         )
 
-    def _parse_scontrol_job_line(
-        self, node_id: str, line: str
-    ) -> Optional[RawSlurmJob]:
+    def _parse_scontrol_job_line_with_presence(
+        self,
+        node_id: str,
+        line: str,
+        *,
+        cpu_partition: Optional[str] = None,
+    ) -> Optional[Tuple[RawSlurmJob, Set[str]]]:
         kv = _parse_key_value_line(line)
         raw_job_id = kv.get("JobId", "").strip()
         if not raw_job_id:
             return None
         job_id = _extract_scontrol_array_display_id(kv) or raw_job_id
+        present: Set[str] = set()
 
-        user_raw = kv.get("UserId", "unknown")
-        user_match = _USERID_RE.match(user_raw)
-        local_username = user_match.group(1) if user_match else user_raw.split("(")[0]
-        partition = kv.get("Partition", "main").strip() or "main"
-        qos = _normalize_qos(kv.get("QOS", "normal"))
-        raw_state = kv.get("JobState", "PENDING").strip().split()[0]
-        raw_reason = (kv.get("Reason") or "None").strip().strip("()") or "None"
+        if cpu_partition is None:
+            node_cfg = self._config.get_node(node_id)
+            cpu_partition = node_cfg.cpu_partition if node_cfg is not None else "cpu"
+
+        user_clean = _clean_nullable(kv.get("UserId"))
+        if user_clean is not None:
+            user_match = _USERID_RE.match(user_clean)
+            local_username = (
+                user_match.group(1) if user_match else user_clean.split("(")[0]
+            )
+            present.add("local_username")
+        else:
+            local_username = "unknown"
+
+        part_clean = _clean_nullable(kv.get("Partition"))
+        if part_clean is not None:
+            partition = part_clean
+            present.add("partition")
+        else:
+            partition = "main"
+
+        qos_clean = _clean_nullable(kv.get("QOS"))
+        if qos_clean is not None:
+            qos = _normalize_qos(qos_clean)
+            present.add("qos")
+        else:
+            qos = "normal"
+
+        state_tokens = (kv.get("JobState") or "").strip().split()
+        if state_tokens:
+            raw_state = state_tokens[0]
+            present.add("raw_state")
+        else:
+            raw_state = "UNKNOWN"
+
+        reason_clean = (kv.get("Reason") or "").strip().strip("()")
+        if reason_clean:
+            raw_reason = reason_clean
+            present.add("raw_reason")
+        else:
+            raw_reason = "None"
 
         nice_raw = kv.get("Nice", "0").strip()
         nice = int(nice_raw) if nice_raw.lstrip("-").isdigit() else 0
         prio_raw = kv.get("Priority", "1000").strip()
         priority = int(prio_raw) if prio_raw.lstrip("-").isdigit() else 1000
 
-        cpus_raw = kv.get("NumCPUs", "1").strip()
-        cpus = int(cpus_raw) if cpus_raw.isdigit() else 1
+        alloc_tres_str = _clean_nullable(kv.get("AllocTRES")) or ""
+        legacy_tres_str = _clean_nullable(kv.get("TRES")) or ""
+        req_tres_str = _clean_nullable(kv.get("ReqTRES")) or ""
+        alloc_tres_map = _parse_tres_dict(alloc_tres_str)
+        legacy_tres_map = _parse_tres_dict(legacy_tres_str)
+        req_tres_map = _parse_tres_dict(req_tres_str)
 
-        tres_str = (
-            _clean_nullable(kv.get("AllocTRES"))
-            or _clean_nullable(kv.get("TRES"))
-            or _clean_nullable(kv.get("ReqTRES"))
-            or ""
+        # 1. Resolve CPUs independently (NumCPUs -> AllocTRES -> TRES -> ReqTRES).
+        def _pos_int(raw: Optional[str]) -> Optional[int]:
+            s = (raw or "").strip()
+            return int(s) if s.isdigit() and int(s) > 0 else None
+
+        num_cpus_val = _pos_int(kv.get("NumCPUs"))
+        alloc_tres_cpu = _pos_int(alloc_tres_map.get("cpu"))
+        legacy_tres_cpu = _pos_int(legacy_tres_map.get("cpu"))
+        req_tres_cpu = _pos_int(req_tres_map.get("cpu"))
+        cpus = next(
+            (c for c in (num_cpus_val, alloc_tres_cpu, legacy_tres_cpu, req_tres_cpu) if c is not None),
+            None,
         )
-        tres_map = _parse_tres_dict(tres_str)
-        mem_gb = _parse_slurm_mem_gb(tres_map.get("mem", ""))
+        if cpus is not None:
+            present.add("cpus")
+        else:
+            cpus = 1
+
+        # 2. Resolve memory independently (AllocTRES -> TRES -> ReqTRES -> MinMemory*).
+        alloc_mem_gb = _parse_slurm_mem_gb(alloc_tres_map.get("mem", ""))
+        legacy_mem_gb = _parse_slurm_mem_gb(legacy_tres_map.get("mem", ""))
+        req_mem_gb = _parse_slurm_mem_gb(req_tres_map.get("mem", ""))
+        mem_gb = 0.0
+        for cand_mem in (
+            alloc_mem_gb,
+            legacy_mem_gb,
+            req_mem_gb,
+            _parse_slurm_mem_gb(kv.get("MinMemoryNode", "") or kv.get("Mem", "")),
+        ):
+            if cand_mem > 0.0:
+                mem_gb = cand_mem
+                break
         if mem_gb <= 0.0:
-            mem_gb = _parse_slurm_mem_gb(kv.get("MinMemoryNode", "") or kv.get("Mem", ""))
-        if mem_gb <= 0.0:
+            per_cpu_mem = _parse_slurm_mem_gb(kv.get("MinMemoryCPU", ""))
+            if per_cpu_mem > 0.0:
+                raw_per_cpu = per_cpu_mem * max(1, cpus)
+                mem_gb = round(raw_per_cpu, 3) if raw_per_cpu >= 0.001 else raw_per_cpu
+        if mem_gb > 0.0:
+            present.add("mem_gb")
+        else:
             mem_gb = 1.0
 
-        gpu_count = _extract_gpu_count_from_tres(tres_str)
-        if gpu_count is None:
-            gres_count = _extract_gpu_count_from_gres(kv.get("GRES", ""))
-            if gres_count > 0:
-                gpu_count = gres_count
-            else:
-                tres_per_job = _extract_gpu_count_from_tres_per(kv.get("TresPerJob", ""))
-                tres_per_node = _extract_gpu_count_from_tres_per(kv.get("TresPerNode", ""))
-                if tres_per_job is not None:
-                    gpu_count = tres_per_job
-                elif tres_per_node is not None:
-                    gpu_count = tres_per_node
-                else:
-                    gpu_count = 0
-        if gpu_count == 0 and kv.get("GRES_IDX"):
-            gpu_count = len(_parse_idx_spec(kv["GRES_IDX"]))
-
-        allocated_indices: List[int] = []
-        for idx_source in (kv.get("GRES_IDX", ""), kv.get("GRES", ""), tres_str):
-            if "IDX:" in idx_source:
-                allocated_indices = _parse_idx_spec(idx_source)
-                if allocated_indices:
-                    break
-
+        # 3. Resolve GPU indices & counts independently across actual and requested sources.
         norm = normalize_slurm_state(raw_state)
-        if norm not in _ALLOCATED_STATES:
-            allocated_indices = []
-            allocated_cpu_cores: List[int] = []
+        raw_indices: List[int] = []
+        for idx_source in (
+            kv.get("GRES_IDX", ""),
+            kv.get("GRES", ""),
+            alloc_tres_str,
+            legacy_tres_str,
+        ):
+            if "IDX:" in idx_source:
+                raw_indices = _parse_idx_spec(idx_source)
+                if raw_indices:
+                    break
+        allocated_indices = raw_indices if norm in _ALLOCATED_STATES else []
+        allocated_cpu_cores = (
+            _parse_cpu_id_spec(kv.get("CPU_IDs", ""))
+            if norm in _ALLOCATED_STATES
+            else []
+        )
+
+        alloc_tres_gpu = _extract_gpu_count_from_tres(alloc_tres_str)
+        legacy_tres_gpu = _extract_gpu_count_from_tres(legacy_tres_str)
+        req_tres_gpu = _extract_gpu_count_from_tres(req_tres_str)
+        gres_gpu_opt = _extract_gpu_count_from_gres_opt(kv.get("GRES", ""))
+        tres_per_job_gpu = _extract_gpu_count_from_tres_per(kv.get("TresPerJob", ""))
+        tres_per_node_gpu = _extract_gpu_count_from_tres_per(kv.get("TresPerNode", ""))
+
+        gpu_count_opt: Optional[int] = None
+        for cand_gpu in (
+            alloc_tres_gpu,
+            legacy_tres_gpu,
+            len(raw_indices) if raw_indices else None,
+            req_tres_gpu,
+            gres_gpu_opt,
+            tres_per_job_gpu,
+            tres_per_node_gpu,
+        ):
+            if cand_gpu is not None:
+                gpu_count_opt = cand_gpu
+                break
+
+        has_any_tres = bool(alloc_tres_str or legacy_tres_str or req_tres_str)
+        is_explicit_cpu_part = "partition" in present and partition == cpu_partition
+        if gpu_count_opt is not None:
+            gpu_count = gpu_count_opt
+            present.add("gpu_count")
+        elif is_explicit_cpu_part and has_any_tres:
+            gpu_count = 0
+            present.add("gpu_count")
         else:
-            allocated_cpu_cores = _parse_cpu_id_spec(kv.get("CPU_IDs", ""))
+            gpu_count = 0
 
         submitted_at = _parse_slurm_datetime(kv.get("SubmitTime", "")) or self._clock()
         start_dt = _parse_slurm_datetime(kv.get("StartTime", ""))
         started_at = start_dt if norm in _ALLOCATED_STATES else None
         estimated_start_at = start_dt if norm == "pending" else None
 
+        if _clean_nullable(kv.get("TimeLimit")) is not None:
+            present.add("walltime_limit_minutes")
+
+        # 4. Enforceable limits require actual allocation evidence (AllocTRES or legacy TRES),
+        # never requests, partition estimates, or parser placeholders.
         enforced_limit = None
         if norm in _ALLOCATED_STATES:
-            enforced_limit = EnforceableResourceLimit(
-                gpu_count=gpu_count,
-                gpu_exclusive=True,
-                cpus=max(1, cpus),
-                mem_gb=max(0.1, mem_gb),
+            actual_cpus = (
+                alloc_tres_cpu
+                or legacy_tres_cpu
+                or (num_cpus_val if (alloc_tres_str or legacy_tres_str) else None)
             )
+            actual_mem_gb = (
+                alloc_mem_gb
+                if alloc_mem_gb > 0.0
+                else (legacy_mem_gb if legacy_mem_gb > 0.0 else None)
+            )
+            actual_gpu_count: Optional[int] = None
+            for cand_alloc_gpu in (
+                alloc_tres_gpu,
+                legacy_tres_gpu,
+                len(allocated_indices) if allocated_indices else None,
+            ):
+                if cand_alloc_gpu is not None:
+                    actual_gpu_count = cand_alloc_gpu
+                    break
+            if (
+                actual_gpu_count is None
+                and is_explicit_cpu_part
+                and (alloc_tres_str or legacy_tres_str)
+            ):
+                actual_gpu_count = 0
+            if (
+                actual_cpus is not None
+                and actual_mem_gb is not None
+                and actual_gpu_count is not None
+            ):
+                enforced_limit = EnforceableResourceLimit(
+                    gpu_count=actual_gpu_count,
+                    gpu_exclusive=True,
+                    cpus=actual_cpus,
+                    mem_gb=actual_mem_gb,
+                )
 
-        return RawSlurmJob(
+        job = RawSlurmJob(
             job_id=job_id,
             node_id=node_id,
             local_username=local_username,
@@ -1614,7 +2264,7 @@ class Route2SlurmAdapter:
             allocated_gpu_indices=allocated_indices,
             allocated_cpu_cores=allocated_cpu_cores,
             cpus=max(1, cpus),
-            mem_gb=max(0.1, mem_gb),
+            mem_gb=mem_gb if mem_gb > 0.0 else 1.0,
             walltime_limit_minutes=_parse_slurm_duration_minutes(
                 kv.get("TimeLimit", ""), minimum=1
             ),
@@ -1634,24 +2284,22 @@ class Route2SlurmAdapter:
             stdout_path=_clean_nullable(kv.get("StdOut")),
             stderr_path=_clean_nullable(kv.get("StdErr")),
         )
+        return job, present
 
     @staticmethod
     def _merge_squeue_and_scontrol(
-        sq: RawSlurmJob, sc: RawSlurmJob
+        sq: RawSlurmJob,
+        sc: RawSlurmJob,
+        *,
+        sc_present: Optional[Set[str]] = None,
     ) -> RawSlurmJob:
-        gpu_count = sc.gpu_count
         norm = normalize_slurm_state(sc.raw_state or sq.raw_state)
-        enforced = sc.enforced_limit
-        if enforced is None and norm in _ALLOCATED_STATES:
-            enforced = EnforceableResourceLimit(
-                gpu_count=gpu_count,
-                gpu_exclusive=True,
-                cpus=sc.cpus or sq.cpus,
-                mem_gb=sc.mem_gb or sq.mem_gb,
-            )
+        use_sc_gpu = sc_present is None or "gpu_count" in sc_present
+        use_sc_cpus = sc_present is None or "cpus" in sc_present
+        use_sc_mem = sc_present is None or "mem_gb" in sc_present
         return sq.model_copy(
             update={
-                "gpu_count": gpu_count,
+                "gpu_count": sc.gpu_count if use_sc_gpu else sq.gpu_count,
                 "allocated_gpu_indices": sc.allocated_gpu_indices,
                 "allocated_cpu_cores": (
                     sc.allocated_cpu_cores
@@ -1663,10 +2311,10 @@ class Route2SlurmAdapter:
                     if sc.mem_observed_used_gb is not None
                     else sq.mem_observed_used_gb
                 ),
-                "cpus": sc.cpus or sq.cpus,
-                "mem_gb": sc.mem_gb if sc.mem_gb > 0 else sq.mem_gb,
+                "cpus": sc.cpus if use_sc_cpus else sq.cpus,
+                "mem_gb": sc.mem_gb if use_sc_mem else sq.mem_gb,
                 "reservation_name": sc.reservation_name or sq.reservation_name,
-                "enforced_limit": enforced,
+                "enforced_limit": sc.enforced_limit if norm in _ALLOCATED_STATES else None,
                 "dependency": sc.dependency or sq.dependency,
                 "command": sc.command or sq.command,
                 "script_path": sc.script_path or sq.script_path,
@@ -1747,25 +2395,33 @@ class Route2SlurmAdapter:
         )
 
     def _populate_missing_gpu_indices(
-        self, node_cfg: NodeConfig, reservations: List[RawSlurmReservation]
+        self,
+        node_cfg: NodeConfig,
+        reservations: List[RawSlurmReservation],
+        *,
+        jobs: Optional[Sequence[RawSlurmJob]] = None,
     ) -> None:
-        """Deterministically assign gpu_indices when Slurm omits IDX: on TRES=gres/gpu=N."""
-        jobs: List[RawSlurmJob] = []
-        try:
-            jobs = self.list_jobs(node_cfg.node_id)
-        except AdapterError:
-            jobs = []
+        """Deterministically assign synthetic gpu_indices when Slurm omits IDX: on TRES=gres/gpu=N."""
+        resolved_jobs: List[RawSlurmJob]
+        if jobs is not None:
+            resolved_jobs = list(jobs)
+        else:
+            try:
+                resolved_jobs = self.list_jobs(node_cfg.node_id)
+            except AdapterError:
+                resolved_jobs = []
 
         running_by_res: Dict[str, List[int]] = {}
-        for job in jobs:
-            if (
-                job.reservation_name
-                and normalize_slurm_state(job.raw_state) in _ALLOCATED_STATES
-            ):
-                bucket = running_by_res.setdefault(job.reservation_name, [])
+        busy_all: Set[int] = set()
+        for job in resolved_jobs:
+            if normalize_slurm_state(job.raw_state) in _ALLOCATED_STATES:
                 for idx in sorted(job.allocated_gpu_indices):
-                    if 0 <= idx < node_cfg.gpu_count and idx not in bucket:
-                        bucket.append(idx)
+                    if 0 <= idx < node_cfg.gpu_count:
+                        busy_all.add(idx)
+                        if job.reservation_name:
+                            bucket = running_by_res.setdefault(job.reservation_name, [])
+                            if idx not in bucket:
+                                bucket.append(idx)
 
         claimed: Set[int] = set()
         for res in reservations:
@@ -1817,14 +2473,22 @@ class Route2SlurmAdapter:
             res.gpu_indices = sorted(chosen[: res.gpu_count])
             claimed.update(res.gpu_indices)
 
-        # Pass 2: Assign lowest remaining unreserved indices to idle reservations.
+        # Pass 2: Assign lowest remaining idle unreserved indices to idle reservations
+        # first (so synthetic hints do not mask non-reservation busy GPUs as free),
+        # then fall back to remaining unreserved indices when IGNORE_JOBS overlaps busy GPUs.
         for res in idle_reservations:
             chosen = []
             for idx in range(node_cfg.gpu_count):
-                if idx not in claimed and idx not in chosen:
+                if idx not in claimed and idx not in busy_all and idx not in chosen:
                     chosen.append(idx)
                     if len(chosen) >= res.gpu_count:
                         break
+            if len(chosen) < res.gpu_count:
+                for idx in range(node_cfg.gpu_count):
+                    if idx not in claimed and idx not in chosen:
+                        chosen.append(idx)
+                        if len(chosen) >= res.gpu_count:
+                            break
             if len(chosen) < res.gpu_count:
                 for idx in range(node_cfg.gpu_count):
                     if idx not in chosen:

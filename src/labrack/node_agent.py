@@ -1,7 +1,7 @@
-"""Non-root per-workstation Route-2 agent (`labhelper`, Path A).
+"""Non-root per-workstation Route-2 agent (`labrack`, Path A).
 
 Exposes:
-1. Local Unix domain socket (`/run/labgpu/peercred.sock`) using kernel
+1. Local Unix domain socket (`/run/labrack/peercred.sock`) using kernel
    `SO_PEERCRED` (`SOL_SOCKET`) to mint HMAC-SHA256 signed `OSIdentityAssertion`
    JSON payloads for local non-system users (`uid >= 1000`).
 2. Bearer-authenticated FastAPI HTTP endpoints for `pynvml` telemetry and
@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import logging
 import os
 import posixpath
 import secrets
@@ -33,7 +34,10 @@ from labrack.adapters.auth_peercred import compute_peercred_hmac
 from labrack.adapters.ports import AdapterError
 from labrack.adapters.telemetry_pynvml import PynvmlTelemetryAdapter
 from labrack.config import HelperConfig, NodeConfig, load_config
+from labrack.logging_setup import configure_logging, ensure_logging_configured
 from labrack.models import QosName, RawJobSubmission, RawNodeTelemetry
+
+logger = logging.getLogger(__name__)
 
 try:
     import pwd
@@ -548,6 +552,7 @@ def create_node_agent_app(
     command_timeout: float = 15.0,
 ) -> FastAPI:
     """Create the authenticated FastAPI app for a single Route-2 node agent."""
+    ensure_logging_configured()
     node_cfg, _, resolved_token = resolve_node_agent_secrets(
         config,
         node_id,
@@ -586,6 +591,12 @@ def create_node_agent_app(
         try:
             proc = cmd_runner(argv, stdin_text, command_timeout)
         except (OSError, subprocess.SubprocessError) as exc:
+            logger.error(
+                "Agent command execution failed: node_id=%s cmd=%s error=%s",
+                node_id,
+                argv[0] if argv else "",
+                exc,
+            )
             raise HTTPException(
                 status_code=503, detail=f"Failed running Slurm command: {exc}"
             ) from exc
@@ -682,6 +693,14 @@ def create_node_agent_app(
         return run_argv([bin_path("scontrol"), "show", "node", "-o"])
 
     @app.post(
+        "/slurm/scontrol-partitions",
+        response_model=CommandResultResponse,
+        dependencies=[Depends(require_agent_bearer)],
+    )
+    def slurm_scontrol_partitions() -> CommandResultResponse:
+        return run_argv([bin_path("scontrol"), "show", "partition", "-o"])
+
+    @app.post(
         "/slurm/job-memory",
         response_model=JobMemoryResponse,
         dependencies=[Depends(require_agent_bearer)],
@@ -739,6 +758,23 @@ def create_node_agent_app(
                 status_code=400, detail=f"Path must be absolute: {req.path!r}"
             )
         res = run_argv(["sudo", "-n", "-u", user, "test", "-e", req.path])
+        if res.returncode != 0:
+            err_detail = res.stderr.strip()
+            if err_detail:
+                logger.warning(
+                    "Agent validate_path failed: node_id=%s local_user=%s rc=%d stderr=%s",
+                    node_id,
+                    user,
+                    res.returncode,
+                    err_detail,
+                )
+            else:
+                logger.debug(
+                    "Agent validate_path not found: node_id=%s local_user=%s rc=%d",
+                    node_id,
+                    user,
+                    res.returncode,
+                )
         return ValidatePathResponse(
             exists=(res.returncode == 0),
             returncode=res.returncode,
@@ -799,7 +835,6 @@ def create_node_agent_app(
                     else str(exc),
                 ) from exc
 
-        mem_mb = max(1, int(round(sub.mem_gb * 1024)))
         argv: List[str] = [
             "sudo",
             "-n",
@@ -812,10 +847,13 @@ def create_node_agent_app(
         ]
         if sub.gpu_count > 0:
             argv.append(f"--gpus={sub.gpu_count}")
+        if sub.cpus is not None:
+            argv.append(f"--cpus-per-task={sub.cpus}")
+        if sub.mem_gb is not None:
+            mem_mb = max(1, int(round(sub.mem_gb * 1024)))
+            argv.append(f"--mem={mem_mb}M")
         argv.extend(
             [
-                f"--cpus-per-task={sub.cpus}",
-                f"--mem={mem_mb}M",
                 f"--time={time_str}",
                 f"--chdir={sub.work_dir}",
             ]
@@ -831,7 +869,30 @@ def create_node_agent_app(
         else:
             assert cleaned_command is not None
             argv.append(f"--wrap={cleaned_command}")
-        return run_argv(argv)
+        res = run_argv(argv)
+        if res.returncode != 0:
+            logger.warning(
+                "Agent sbatch failed: node_id=%s local_user=%s partition=%s qos=%s gpus=%d rc=%d stderr=%s",
+                node_id,
+                user,
+                partition,
+                qos,
+                sub.gpu_count,
+                res.returncode,
+                res.stderr.strip(),
+            )
+        else:
+            submitted_id = res.stdout.strip().split(";", 1)[0]
+            logger.info(
+                "Agent sbatch succeeded: node_id=%s local_user=%s partition=%s qos=%s gpus=%d job_id=%s",
+                node_id,
+                user,
+                partition,
+                qos,
+                sub.gpu_count,
+                submitted_id,
+            )
+        return res
 
     @app.post(
         "/slurm/scancel",
@@ -1090,6 +1151,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if port < 1 or port > 65535:
         parser.error(f"Invalid HTTP bind port: {port}")
 
+    configure_logging()
     config = load_config(config_path)
     node_cfg, hmac_secret, agent_token = resolve_node_agent_secrets(
         config, node_id
@@ -1118,6 +1180,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             hmac_secret=hmac_secret,
         )
         peercred_server.start()
+        logger.info(
+            "Peercred socket listening: node_id=%s socket=%s", node_id, socket_path
+        )
+
+    logger.info(
+        "LabRack node agent starting: node_id=%s bind=%s:%d", node_id, host, port
+    )
 
     try:
         uvicorn.run(app, host=host, port=port)

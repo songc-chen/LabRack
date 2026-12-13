@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from labrack.adapters.ports import AdapterError, NodeUnreachableError
 from labrack.models import (
     RawJobSubmission,
+    RawPartitionDefaults,
     RawSlurmJob,
     RawSlurmNode,
     RawSlurmReservation,
@@ -42,6 +43,7 @@ class FakeSlurmAdapter:
         unreachable_nodes: Iterable[str] = (),
         *,
         completed_jobs: Iterable[RawSlurmJob] = (),
+        partition_defaults: Optional[Dict[Tuple[str, str], RawPartitionDefaults]] = None,
         max_submit_jobs_per_user: int = 5,
         allow_all_paths: bool = False,
         clock: ClockFn = _utc_now,
@@ -75,6 +77,12 @@ class FakeSlurmAdapter:
         }
         self._clock = clock
         self._next_job_seq = 5000
+        self._partition_defaults: Dict[Tuple[str, str], RawPartitionDefaults] = (
+            {k: v.model_copy(deep=True) for k, v in partition_defaults.items()}
+            if partition_defaults
+            else {}
+        )
+        self.submitted_requests: List[RawJobSubmission] = []
 
     # ---- Test & simulation helpers ----
 
@@ -103,6 +111,28 @@ class FakeSlurmAdapter:
 
     def set_max_submit_jobs_per_user(self, limit: int) -> None:
         self._max_submit_jobs_per_user = limit
+
+    def set_partition_defaults(
+        self, node_id: str, partition: str, defaults: RawPartitionDefaults
+    ) -> None:
+        self._partition_defaults[(node_id, partition)] = defaults.model_copy(deep=True)
+
+    def get_partition_defaults(
+        self, node_id: str, partition: str
+    ) -> Optional[RawPartitionDefaults]:
+        self._ensure_reachable(node_id)
+        found = self._partition_defaults.get((node_id, partition))
+        return found.model_copy(deep=True) if found is not None else None
+
+    def get_node_partition_defaults(
+        self, node_id: str
+    ) -> Dict[str, RawPartitionDefaults]:
+        self._ensure_reachable(node_id)
+        return {
+            part: defs.model_copy(deep=True)
+            for (nid, part), defs in self._partition_defaults.items()
+            if nid == node_id
+        }
 
     def start_job(
         self,
@@ -229,13 +259,46 @@ class FakeSlurmAdapter:
             raise AdapterError(
                 f"Requested {submission.gpu_count} GPUs exceeds node capacity ({node.gpus_total})"
             )
-        if submission.cpus > node.cpus_total:
-            raise AdapterError(
-                f"Requested {submission.cpus} CPUs exceeds node capacity ({node.cpus_total})"
+
+        part_defs = self._partition_defaults.get((submission.node_id, submission.partition))
+        if submission.cpus is not None:
+            resolved_cpus = submission.cpus
+        elif submission.gpu_count == 0:
+            cpu_cap = max(1, (node.cpus_total * 45) // 100)
+            resolved_cpus = max(1, min(4, cpu_cap))
+        else:
+            def_cpg = (
+                part_defs.def_cpu_per_gpu
+                if part_defs and part_defs.def_cpu_per_gpu and part_defs.def_cpu_per_gpu > 0
+                else max(1, (node.cpus_total * 80 // 100) // max(1, node.gpus_total))
             )
-        if submission.mem_gb > node.mem_total_gb:
+            resolved_cpus = max(1, def_cpg * submission.gpu_count)
+
+        if submission.mem_gb is not None:
+            resolved_mem_gb = float(submission.mem_gb)
+        elif submission.gpu_count == 0:
+            def_mpc = (
+                part_defs.def_mem_gb_per_cpu
+                if part_defs and part_defs.def_mem_gb_per_cpu and part_defs.def_mem_gb_per_cpu > 0
+                else round(max(0.5, float(node.mem_total_gb) / max(1, node.cpus_total)), 2)
+            )
+            mem_cap = round(max(1.0, float(node.mem_total_gb) * 0.45), 1)
+            resolved_mem_gb = min(mem_cap, round(resolved_cpus * def_mpc, 1))
+        else:
+            def_mpg = (
+                part_defs.def_mem_gb_per_gpu
+                if part_defs and part_defs.def_mem_gb_per_gpu and part_defs.def_mem_gb_per_gpu > 0
+                else float(max(1, (int(node.mem_total_gb) * 80 // 100) // max(1, node.gpus_total)))
+            )
+            resolved_mem_gb = round(def_mpg * submission.gpu_count, 2)
+
+        if resolved_cpus > node.cpus_total:
             raise AdapterError(
-                f"Requested {submission.mem_gb} GB RAM exceeds node capacity ({node.mem_total_gb} GB)"
+                f"Requested {resolved_cpus} CPUs exceeds node capacity ({node.cpus_total})"
+            )
+        if resolved_mem_gb > node.mem_total_gb:
+            raise AdapterError(
+                f"Requested {resolved_mem_gb} GB RAM exceeds node capacity ({node.mem_total_gb} GB)"
             )
 
         active_in_qos = sum(
@@ -308,6 +371,7 @@ class FakeSlurmAdapter:
 
         job_id = self._alloc_job_id()
         base_priority = _QOS_TIER_PRIORITY[submission.qos]
+        self.submitted_requests.append(submission.model_copy(deep=True))
         job = RawSlurmJob(
             job_id=job_id,
             node_id=submission.node_id,
@@ -318,8 +382,8 @@ class FakeSlurmAdapter:
             raw_reason=new_raw_reason,
             gpu_count=submission.gpu_count,
             allocated_gpu_indices=[],
-            cpus=submission.cpus,
-            mem_gb=submission.mem_gb,
+            cpus=resolved_cpus,
+            mem_gb=resolved_mem_gb,
             walltime_limit_minutes=submission.walltime_limit_minutes,
             elapsed_minutes=0,
             submitted_at=self._clock(),
@@ -335,7 +399,12 @@ class FakeSlurmAdapter:
         self._base_priorities[(submission.node_id, job_id)] = base_priority
         return job.model_copy(deep=True)
 
-    def list_reservations(self, node_id: str) -> List[RawSlurmReservation]:
+    def list_reservations(
+        self,
+        node_id: str,
+        *,
+        jobs: Optional[Sequence[RawSlurmJob]] = None,
+    ) -> List[RawSlurmReservation]:
         self._ensure_reachable(node_id)
         return [
             res.model_copy(deep=True) for res in self._reservations.get(node_id, [])

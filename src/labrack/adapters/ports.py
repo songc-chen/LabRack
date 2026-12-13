@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import List, Optional, Protocol, Tuple
+from typing import Dict, List, Optional, Protocol, Sequence, Tuple
 
 from labrack.models import (
     NotificationMessage,
     OSIdentityAssertion,
     RawJobSubmission,
     RawNodeTelemetry,
+    RawPartitionDefaults,
     RawSlurmJob,
     RawSlurmNode,
     RawSlurmReservation,
@@ -48,6 +49,16 @@ class SlurmAdapter(Protocol):
     def get_node(self, node_id: str) -> RawSlurmNode:
         """Fetch raw Slurm state for a single workstation."""
 
+    def get_partition_defaults(
+        self, node_id: str, partition: str
+    ) -> Optional[RawPartitionDefaults]:
+        """Return cached live Slurm partition defaults, or None if unavailable."""
+
+    def get_node_partition_defaults(
+        self, node_id: str
+    ) -> Dict[str, RawPartitionDefaults]:
+        """Return cached live Slurm partition defaults for all partitions on a node."""
+
     def list_jobs(self, node_id: str) -> List[RawSlurmJob]:
         """List active and queued Slurm jobs on a workstation."""
 
@@ -66,7 +77,12 @@ class SlurmAdapter(Protocol):
     def submit_job(self, submission: RawJobSubmission) -> RawSlurmJob:
         """Submit a batch job via sbatch under the caller's local identity."""
 
-    def list_reservations(self, node_id: str) -> List[RawSlurmReservation]:
+    def list_reservations(
+        self,
+        node_id: str,
+        *,
+        jobs: Optional[Sequence[RawSlurmJob]] = None,
+    ) -> List[RawSlurmReservation]:
         """List native Slurm reservations on a workstation."""
 
     def update_job_nice(self, node_id: str, job_id: str, nice: int) -> None:

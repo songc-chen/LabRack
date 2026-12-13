@@ -184,32 +184,38 @@ def _make_harness(
             RawSlurmNode(
                 node_id="node-1",
                 slurm_state="mixed",
-                cpus_total=48,
+                cpus_total=44,
                 cpus_allocated=22,
-                mem_total_gb=451,
+                mem_total_gb=400,
                 mem_allocated_gb=200,
                 gpus_total=2,
                 gpus_allocated=1,
+                os_reserved_cpus=4,
+                os_reserved_mem_gb=51.0,
             ),
             RawSlurmNode(
                 node_id="node-2",
                 slurm_state="idle",
-                cpus_total=32,
+                cpus_total=30,
                 cpus_allocated=0,
-                mem_total_gb=515,
+                mem_total_gb=480,
                 mem_allocated_gb=0,
                 gpus_total=3,
                 gpus_allocated=0,
+                os_reserved_cpus=2,
+                os_reserved_mem_gb=35.0,
             ),
             RawSlurmNode(
                 node_id="node-3",
                 slurm_state="mixed",
-                cpus_total=128,
+                cpus_total=120,
                 cpus_allocated=30,
-                mem_total_gb=257,
+                mem_total_gb=232,
                 mem_allocated_gb=58,
                 gpus_total=4,
                 gpus_allocated=1,
+                os_reserved_cpus=8,
+                os_reserved_mem_gb=25.0,
             ),
         ],
         jobs=all_jobs,
@@ -1265,7 +1271,8 @@ def test_cli_dev_dry_run_bounds_reservation_auto_attach_and_route2_cross_node_ss
             nonce="cli-dev-1",
         )
 
-        # Dry-run on node-3 auto-attaches active Exclusive Reservation and proportional defaults (30 vCPU, 58G).
+        # Dry-run on node-3 auto-attaches active Exclusive Reservation and previews Slurm defaults
+        # while omitting --cpus-per-task/--mem from srun so Slurm applies DefCpuPerGPU/DefMemPerGPU.
         code_dry, out_dry, err_dry = _run_cli(
             app,
             ["dev", "--node", "node-3", "--time", "30m", "--dry-run"],
@@ -1274,8 +1281,8 @@ def test_cli_dev_dry_run_bounds_reservation_auto_attach_and_route2_cross_node_ss
         assert code_dry == 0, err_dry
         assert "24 vCPU, 46G RAM (reservation=deadline-sprint)" in out_dry
         assert "--qos=dev" in out_dry
-        assert "--cpus-per-task=24" in out_dry
-        assert "--mem=46G" in out_dry
+        assert "--cpus-per-task=" not in out_dry
+        assert "--mem=" not in out_dry
         assert "--time=00:30:00" in out_dry
         assert "--reservation=deadline-sprint" in out_dry
         assert "--pty bash" in out_dry
@@ -1321,7 +1328,8 @@ def test_cli_dev_dry_run_bounds_reservation_auto_attach_and_route2_cross_node_ss
         assert "ssh node-3 'lab dev --node node-3 --gpus 1 --time 45m'" in cross_err
         assert invoked == []
 
-        # Same-node `lab dev` (local=node-1, target auto-detected as node-1) executes srun.
+        # Same-node `lab dev` (local=node-1, target auto-detected as node-1) executes srun
+        # omitting --cpus-per-task and --mem so Slurm applies native partition defaults.
         same_code, _, same_err = _run_cli(
             app,
             ["dev", "--time", "1h"],
@@ -1331,8 +1339,8 @@ def test_cli_dev_dry_run_bounds_reservation_auto_attach_and_route2_cross_node_ss
         assert same_code == 0, same_err
         assert len(invoked) == 1
         assert invoked[0][0] == "srun"
-        assert "--cpus-per-task=17" in invoked[0]
-        assert "--mem=160G" in invoked[0]
+        assert not any(tok.startswith("--cpus-per-task=") for tok in invoked[0])
+        assert not any(tok.startswith("--mem=") for tok in invoked[0])
         assert "--pty" in invoked[0]
     finally:
         store.close()

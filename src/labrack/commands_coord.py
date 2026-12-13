@@ -14,12 +14,12 @@ def _common_parent() -> argparse.ArgumentParser:
     common.add_argument(
         "--url",
         default=argparse.SUPPRESS,
-        help="Thin Helper API base URL (overrides LABGPU_URL / ~/.config/labgpu/config.json)",
+        help="Thin Helper API base URL (overrides LABRACK_URL / ~/.config/labrack/config.json)",
     )
     common.add_argument(
         "--token",
         default=argparse.SUPPRESS,
-        help="Personal CLI Bearer token (overrides LABGPU_TOKEN / saved credentials)",
+        help="Personal CLI Bearer token (overrides LABRACK_TOKEN / saved credentials)",
     )
     return common
 

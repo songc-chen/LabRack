@@ -94,6 +94,10 @@ class JobTemplateRecord:
     updated_at: datetime
     partition: Optional[str] = None
     min_vram_gb: Optional[float] = None
+    requested_cpus: Optional[int] = None
+    requested_mem_gb: Optional[float] = None
+    cpus_explicit: bool = True
+    mem_explicit: bool = True
 
 
 @dataclass(frozen=True)
@@ -286,6 +290,10 @@ CREATE TABLE IF NOT EXISTS job_templates (
     reservation_name TEXT,
     partition TEXT,
     min_vram_gb REAL,
+    requested_cpus INTEGER,
+    requested_mem_gb REAL,
+    cpus_explicit INTEGER NOT NULL DEFAULT 1,
+    mem_explicit INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -491,6 +499,10 @@ class OperationalStore:
         for col_name, col_ddl in (
             ("partition", "TEXT"),
             ("min_vram_gb", "REAL"),
+            ("requested_cpus", "INTEGER"),
+            ("requested_mem_gb", "REAL"),
+            ("cpus_explicit", "INTEGER NOT NULL DEFAULT 1"),
+            ("mem_explicit", "INTEGER NOT NULL DEFAULT 1"),
         ):
             if col_name not in tpl_cols:
                 self._conn.execute(
@@ -887,6 +899,18 @@ class OperationalStore:
                 if row["min_vram_gb"] is not None
                 else None
             ),
+            requested_cpus=(
+                int(row["requested_cpus"])
+                if row["requested_cpus"] is not None
+                else None
+            ),
+            requested_mem_gb=(
+                float(row["requested_mem_gb"])
+                if row["requested_mem_gb"] is not None
+                else None
+            ),
+            cpus_explicit=bool(int(row["cpus_explicit"])),
+            mem_explicit=bool(int(row["mem_explicit"])),
         )
 
     def upsert_job_template(self, record: JobTemplateRecord) -> JobTemplateRecord:
@@ -898,8 +922,9 @@ class OperationalStore:
                     last_job_id, qos, gpu_count, cpus, mem_gb,
                     walltime_minutes, work_dir, script_path, command,
                     reservation_name, partition, min_vram_gb,
+                    requested_cpus, requested_mem_gb, cpus_explicit, mem_explicit,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(template_id) DO UPDATE SET
                     last_job_id = excluded.last_job_id,
                     qos = excluded.qos,
@@ -913,6 +938,10 @@ class OperationalStore:
                     reservation_name = excluded.reservation_name,
                     partition = excluded.partition,
                     min_vram_gb = excluded.min_vram_gb,
+                    requested_cpus = excluded.requested_cpus,
+                    requested_mem_gb = excluded.requested_mem_gb,
+                    cpus_explicit = excluded.cpus_explicit,
+                    mem_explicit = excluded.mem_explicit,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -932,6 +961,10 @@ class OperationalStore:
                     record.reservation_name,
                     record.partition,
                     record.min_vram_gb,
+                    record.requested_cpus,
+                    record.requested_mem_gb,
+                    1 if record.cpus_explicit else 0,
+                    1 if record.mem_explicit else 0,
                     _to_iso(record.created_at),
                     _to_iso(record.updated_at),
                 ),

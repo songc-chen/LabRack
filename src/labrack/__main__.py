@@ -40,8 +40,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         )
 
     if config_arg:
+        from labrack.logging_setup import configure_logging
         from labrack.main import build_app_from_config
 
+        configure_logging()
         resolved_path = str(Path(config_arg).resolve())
         os.environ["LABRACK_CONFIG"] = resolved_path
         os.environ["LAB_HELPER_CONFIG"] = resolved_path
@@ -50,6 +52,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         uvicorn.run(app, host=host, port=args.port)
         return
 
+    from labrack.logging_setup import configure_logging
+
+    configure_logging()
     host = args.host or "127.0.0.1"
     uvicorn.run("labrack.main:app", host=host, port=args.port)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
 import threading
 from datetime import datetime, timedelta, timezone
@@ -36,6 +37,7 @@ from labrack.store import JobTemplateRecord, OperationalStore, SwapRequestRecord
 from labrack.translator import normalize_slurm_state, translate_job_state
 
 ClockFn = Callable[[], datetime]
+logger = logging.getLogger(__name__)
 
 _MIN_NICE = -10000
 _MAX_NICE = 10000
@@ -210,6 +212,14 @@ class SwapService:
                     },
                     created_at=now,
                 )
+                logger.info(
+                    "Voluntary yield undone: job_id=%s node_id=%s user_id=%s qos=%s new_pos=%s",
+                    job_id,
+                    node_id,
+                    actor_user_id,
+                    job.qos,
+                    new_pos,
+                )
                 return VoluntaryYieldResponse(
                     ok=True,
                     node_id=node_id,
@@ -320,6 +330,14 @@ class SwapService:
                     "new_queue_position": new_pos,
                 },
                 created_at=now,
+            )
+            logger.info(
+                "Voluntary yield applied: job_id=%s node_id=%s user_id=%s qos=%s new_pos=%s",
+                job_id,
+                node_id,
+                actor_user_id,
+                job.qos,
+                new_pos,
             )
             return VoluntaryYieldResponse(
                 ok=True,
@@ -761,6 +779,17 @@ class SwapService:
                 expires_at=expires_at,
             )
 
+        logger.info(
+            "Swap created: swap_id=%s kind=%s stage=%s node_id=%s user_id=%s requester_job_id=%s target_job_id=%s qos=%s",
+            swap_id,
+            preview.kind,
+            record.stage,
+            req.node_id,
+            actor_user_id,
+            req.requester_job_id,
+            req.target_job_id,
+            preview.requester_job.qos,
+        )
         return self._to_swap_view(
             record,
             requester_job=preview.requester_job,
@@ -882,6 +911,14 @@ class SwapService:
                         "consents": updated_consents,
                     },
                     created_at=now,
+                )
+                logger.info(
+                    "Swap declined: swap_id=%s node_id=%s user_id=%s requester_job_id=%s target_job_id=%s",
+                    swap_id,
+                    rec.node_id,
+                    actor_user_id,
+                    rec.requester_job_id,
+                    rec.target_job_id,
                 )
                 return self._to_swap_view(rec, audit_id=audit_id)
 
@@ -1384,6 +1421,16 @@ class SwapService:
                     "consents": updated_consents,
                 },
                 created_at=now,
+            )
+            logger.info(
+                "Swap applied: swap_id=%s kind=%s node_id=%s user_id=%s requester_job_id=%s target_job_id=%s qos=%s",
+                swap_id,
+                rec.kind,
+                rec.node_id,
+                actor_user_id,
+                rec.requester_job_id,
+                rec.target_job_id,
+                rec.requester_qos,
             )
             return self._to_swap_view(
                 applied_rec, consent_tag=consent_tag, audit_id=audit_id
@@ -2701,6 +2748,16 @@ class SwapService:
                 "phase1_consents": dict(rec.consents),
             },
             created_at=now,
+        )
+        logger.info(
+            "Running handover applied: swap_id=%s node_id=%s user_id=%s cancelled_job_id=%s requeued_job_id=%s requester_job_id=%s qos=%s",
+            swap_id,
+            node_id,
+            actor_user_id,
+            job_a.job_id,
+            new_job.job_id,
+            rec.requester_job_id,
+            job_a.qos,
         )
 
         public_new_job = self._to_public_job(

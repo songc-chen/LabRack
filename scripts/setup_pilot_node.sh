@@ -37,6 +37,14 @@
 set -euo pipefail
 export LC_ALL=C
 
+# Sanitize Anaconda/Miniconda/Mamba paths and linker overrides so host-native
+# Ubuntu mysql/Slurm tools are always used (prevents conda mysql hitting /tmp/mysql.sock).
+CLEAN_PATH="$(printf '%s\n' "${PATH}" | tr ':' '\n' | grep -viE '(anaconda|miniconda|mambaforge|miniforge|conda)' | paste -sd: - || true)"
+if [ -n "${CLEAN_PATH}" ]; then
+    export PATH="${CLEAN_PATH}"
+fi
+unset LD_LIBRARY_PATH LIBRARY_PATH CPATH C_INCLUDE_PATH CONDA_PREFIX CONDA_DEFAULT_ENV CONDA_SHLVL
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UDEV_RULE_SRC="${SCRIPT_DIR}/udev/99-labrack-permissions.rules"
 PROLOG_SRC="${SCRIPT_DIR}/slurm/prolog_gpu_acl.sh"
@@ -180,7 +188,7 @@ echo "    Reserved OS:   CoreSpecCount=${RESERVE_CORES} physical cores, MemSpecL
 echo "    RealMemory:    ${REAL_MEM_MB} MB (Allocatable: ${ALLOC_CPUS} CPUs, ${ALLOC_MEM_MB} MB)"
 echo "    GPUs:          ${GPU_COUNT}x (${GPU_TYPE}, ${GPU_FILE_SPEC})"
 echo "    Slurm Defaults: DefCpuPerGPU=${DEF_CPU_PER_GPU}, DefMemPerGPU=${DEF_MEM_PER_GPU_MB}M, DefMemPerCPU=${DEF_MEM_PER_CPU_MB}M"
-echo "    CPU Pool Cap:  Partition=cpu QOS=cpu_pool GrpTRES=cpu=${CPU_PART_MAX_CPUS},mem=${CPU_PART_MAX_MEM_MB}M,gres/gpu=0 (MaxTime=1-00:00:00)"
+echo "    CPU Pool Cap:  Partition=cpu QOS=cpu_pool GrpTRES=cpu=${CPU_PART_MAX_CPUS},mem=${CPU_PART_MAX_MEM_MB}M,gres/gpu=0 (MaxTime=1-00:00:00, Flags=DenyOnLimit)"
 echo "    CgroupPlugin:  ${CGROUP_PLUGIN}"
 
 SLURM_CONF_CONTENT="$(cat <<EOF
@@ -223,7 +231,8 @@ PriorityDecayHalfLife=3-0
 PriorityMaxAge=7-0
 PriorityWeightAge=5000
 PriorityWeightQOS=10000
-PriorityWeightFairshare=1000
+# Cross-node Fairshare is applied via capped Nice (0..+2000) in the helper; disable native single-node factor.
+PriorityWeightFairshare=0
 PriorityFavorSmall=NO
 
 AccountingStorageType=accounting_storage/slurmdbd
@@ -231,6 +240,8 @@ AccountingStorageHost=127.0.0.1
 AccountingStoragePort=6819
 AccountingStorageEnforce=limits,qos
 AccountingStorageTRES=gres/gpu
+JobAcctGatherType=jobacct_gather/cgroup
+JobAcctGatherFrequency=task=10
 JobCompType=jobcomp/none
 PrivateData=none
 
@@ -246,7 +257,8 @@ CgroupPlugin=${CGROUP_PLUGIN}
 ConstrainCores=yes
 ConstrainRAMSpace=yes
 ConstrainDevices=yes
-ConstrainSwapSpace=no
+ConstrainSwapSpace=yes
+AllowedSwapSpace=0
 EOF
 )"
 
@@ -274,7 +286,7 @@ Before=slurmd.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'if [ -x /usr/bin/nvidia-modprobe ]; then /usr/bin/nvidia-modprobe -u -c=0 || true; fi; if ls /dev/nvidia[0-9]* >/dev/null 2>&1; then chown root:gpu-monitor /dev/nvidia[0-9]* && chmod 0660 /dev/nvidia[0-9]*; fi'
+ExecStart=/bin/sh -c '/usr/bin/nvidia-smi -L >/dev/null 2>&1 || true; if [ -x /usr/bin/nvidia-modprobe ]; then /usr/bin/nvidia-modprobe -u -c=0 || true; fi; if ls /dev/nvidia[0-9]* >/dev/null 2>&1; then chown root:gpu-monitor /dev/nvidia[0-9]* && chmod 0660 /dev/nvidia[0-9]*; fi'
 
 [Install]
 WantedBy=multi-user.target
@@ -326,7 +338,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "    Groups/Users: group 'gpu-monitor', service user 'labrack' (in gpu-monitor)"
     echo "    Slurm QOS:    dev (Prio=2000, 2h), normal (Prio=1000, 72h, MaxSubmit=5),"
     echo "                  long (Prio=1000, 7d, MaxSubmit=5, admin-only), priority (Prio=5000, 7d, admin-only),"
-    echo "                  cpu_pool (Partition QOS on 'cpu', GrpTRES=cpu=${CPU_PART_MAX_CPUS},mem=${CPU_PART_MAX_MEM_MB}M,gres/gpu=0, MaxWall=24h)"
+    echo "                  cpu_pool (Partition QOS on 'cpu', GrpTRES=cpu=${CPU_PART_MAX_CPUS},mem=${CPU_PART_MAX_MEM_MB}M,gres/gpu=0, MaxWall=24h, Flags=DenyOnLimit)"
     echo "    Slurm Admin:  labrack registered with AdminLevel=Operator (supports signed Nice -10000..+10000 & reservations)"
     if [ "${SKIP_SLURM_APT}" -eq 1 ]; then
         echo "    Slurm Pkg:    --skip-slurm-apt (using locally source-compiled Slurm 23.11)"
@@ -535,10 +547,12 @@ sacctmgr -i modify qos priority set \
     MaxWall=7-00:00:00
 
 # cpu_pool: Partition QOS attached to PartitionName=cpu enforcing asymmetric 45% CPU/RAM ceiling
+# Flags=DenyOnLimit rejects GPU requests on `-p cpu` immediately at submission time instead of queuing forever.
 sacctmgr -i add qos cpu_pool || true
 sacctmgr -i modify qos cpu_pool set \
     GrpTRES=cpu=${CPU_PART_MAX_CPUS},mem=${CPU_PART_MAX_MEM_MB}M \
-    MaxWall=1-00:00:00
+    MaxWall=1-00:00:00 \
+    Flags=DenyOnLimit
 
 sacctmgr -i add account lab Description="Lab Shared Account" Organization="Lab" || true
 sacctmgr -i modify account lab set QOS=dev,normal DefaultQOS=normal
@@ -569,7 +583,7 @@ done
 
 echo "==> Applying MaxTRESPerJob=gres/gpu=1 to dev QOS and gres/gpu=0 ceiling to cpu_pool QOS..."
 sacctmgr -i modify qos dev set MaxTRESPerJob=gres/gpu=1
-sacctmgr -i modify qos cpu_pool set GrpTRES=cpu=${CPU_PART_MAX_CPUS},mem=${CPU_PART_MAX_MEM_MB}M,gres/gpu=0
+sacctmgr -i modify qos cpu_pool set GrpTRES=cpu=${CPU_PART_MAX_CPUS},mem=${CPU_PART_MAX_MEM_MB}M,gres/gpu=0 Flags=DenyOnLimit
 
 echo "==> Starting slurmd..."
 systemctl enable --now slurmd

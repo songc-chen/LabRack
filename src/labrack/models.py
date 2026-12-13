@@ -31,6 +31,17 @@ class EnforceableResourceLimit(BaseModel):
     vram_policy: str = "whole_gpu_observed_not_sliced"
 
 
+class RawPartitionDefaults(BaseModel):
+    """Live Slurm partition defaults parsed from ``scontrol show partition -o``."""
+
+    partition: str
+    def_cpu_per_gpu: Optional[int] = None
+    def_mem_gb_per_gpu: Optional[float] = None
+    def_mem_gb_per_cpu: Optional[float] = None
+    max_cpus_per_node: Optional[int] = None
+    max_time_minutes: Optional[int] = None
+
+
 class RawSlurmNode(BaseModel):
     """Raw workstation state reported by Slurm (e.g. ``sinfo``)."""
 
@@ -44,6 +55,8 @@ class RawSlurmNode(BaseModel):
     mem_allocated_gb: float = 0.0
     gpus_total: int = 0
     gpus_allocated: int = 0
+    allocation_data_known: bool = True
+    allocation_conflict: bool = False
     os_reserved_cpus: Optional[int] = None
     os_reserved_cpu_cores: List[int] = Field(default_factory=list)
     os_reserved_mem_gb: Optional[float] = None
@@ -99,8 +112,8 @@ class RawJobSubmission(BaseModel):
     partition: str = Field(default="main", min_length=1)
     qos: QosName = "normal"
     gpu_count: int = Field(default=1, ge=0)
-    cpus: int = Field(default=1, ge=1)
-    mem_gb: float = Field(default=1.0, gt=0.0)
+    cpus: Optional[int] = Field(default=None, ge=1)
+    mem_gb: Optional[float] = Field(default=None, gt=0.0)
     min_vram_gb: Optional[float] = None
     walltime_limit_minutes: int = Field(default=60, ge=1)
     work_dir: str = Field(min_length=1)
@@ -406,6 +419,7 @@ class NodeStatusView(BaseModel):
     cpu_partition_max_cpus: Optional[int] = None
     cpu_partition_max_mem_gb: Optional[float] = None
     cpu_partition_max_walltime_minutes: int = 1440
+    dev_qos_max_walltime_minutes: int = 120
     host_resources: HostResourceBreakdown
     gpus: List[GpuSlotView]
     active_reservations: List[ReservationView] = Field(default_factory=list)
@@ -437,6 +451,7 @@ class FleetStatusResponse(BaseModel):
     generated_at: datetime
     refresh_interval_seconds: int
     staleness_threshold_seconds: int
+    dev_qos_max_walltime_minutes: int = 120
     summary: FleetSummary
     nodes: List[NodeStatusView]
 

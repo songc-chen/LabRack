@@ -21,6 +21,8 @@ User=labrack
 Group=labrack
 WorkingDirectory=/opt/labrack
 StateDirectory=labrack
+LogsDirectory=labrack
+Environment=LABRACK_LOG_FILE=/var/log/labrack/helper.log
 EnvironmentFile=/etc/labrack/helper.env
 # Alternative if invoking via uv directly:
 # ExecStart=/usr/local/bin/uv run --no-sync python -m labrack --config /etc/labrack/fleet.yaml --host 0.0.0.0 --port 8000
@@ -33,7 +35,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/var/lib/labrack
+ReadWritePaths=/var/lib/labrack /var/log/labrack
 LockPersonality=yes
 RestrictRealtime=yes
 

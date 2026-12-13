@@ -240,7 +240,14 @@ def test_route2_slurm_parses_classic_outputs_across_1905_2108_2311_without_json(
                 return _cp(argv, returncode=1, stderr="slurm_load_jobs error: Invalid job id specified")
             return _cp(argv, stdout=scontrol_job_lines + "\n")
         if cmd == "scontrol" and argv[1:3] == ["show", "node"]:
-            return _cp(argv, stdout="")
+            sinfo_cpus_alloc = sinfo_line.split("|")[2].split("/")[0]
+            return _cp(
+                argv,
+                stdout=(
+                    f"NodeName={node_id} State=MIXED "
+                    f"AllocTRES=cpu={sinfo_cpus_alloc},mem=160G,gres/gpu={len(expected_indices)}\n"
+                ),
+            )
         raise AssertionError(f"Unexpected Slurm command for {slurm_version}: {argv}")
 
     runner = RecordingRunner(handler)

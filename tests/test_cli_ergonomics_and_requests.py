@@ -555,3 +555,38 @@ def test_patrol_unmanaged_gpu_notification_uses_labrack_commands(tmp_path: Path)
         assert "`lab run`" not in ext_msgs[0].body
     finally:
         store.close()
+
+
+def test_cli_offline_helper_reports_actionable_diagnostics_and_slurm_fallback() -> None:
+    import httpx
+
+    def _refuse(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("[Errno 111] Connection refused")
+
+    transport = httpx.MockTransport(_refuse)
+
+    for argv in (
+        ["status"],
+        ["run", "--local", "--gpus", "1", "--", "python", "train.py"],
+    ):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        rc = lab_cli_main(
+            argv,
+            client_factory=lambda u, t: LabApiClient(
+                base_url=u or "http://127.0.0.1:8000",
+                token=t,
+                transport=transport,
+            ),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        assert rc == 1
+        err_text = stderr.getvalue()
+        assert "Thin Helper Layer is offline or unreachable" in err_text
+        assert "http://127.0.0.1:8000" in err_text
+        assert "systemctl status labrack-helper labrack-agent" in err_text
+        assert "squeue" in err_text
+        assert "sbatch" in err_text
+        assert "API error (0)" not in err_text
+

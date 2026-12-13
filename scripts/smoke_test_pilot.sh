@@ -322,6 +322,79 @@ else
     skip "T10: labrack CLI/helper unreachable or fewer than 2 GPUs (Stage 1 Slurm-only run)"
 fi
 
+# ---------------------------------------------------------------------------
+# Test 11: cpu partition rejects GPU requests at submission time (DenyOnLimit)
+#          while pure CPU-only jobs without --qos succeed under cpu_pool
+# ---------------------------------------------------------------------------
+if sinfo -h -p cpu >/dev/null 2>&1 && [ -n "$(sinfo -h -p cpu 2>/dev/null || true)" ]; then
+    BAD_CPU_GPU_JID="$(sbatch --parsable -p cpu --gres=gpu:1 --cpus-per-task=1 --mem=512M --time=00:01:00 \
+        --output=/dev/null --wrap='hostname' 2>/dev/null || true)"
+    if [ -n "${BAD_CPU_GPU_JID}" ]; then
+        CREATED_JOBS+=("${BAD_CPU_GPU_JID}")
+        scancel "${BAD_CPU_GPU_JID}" >/dev/null 2>&1 || true
+        fail "T11a: GPU request on -p cpu was unexpectedly accepted as job ${BAD_CPU_GPU_JID} (expected DenyOnLimit rejection)"
+    else
+        pass "T11a: GPU request (--gres=gpu:1) on -p cpu rejected immediately at submission time"
+    fi
+
+    CPU_ONLY_OUT="$(srun -p cpu --cpus-per-task=1 --mem=512M --time=00:01:00 \
+        bash -c 'echo CPU_POOL_OK' 2>&1 || true)"
+    if printf '%s\n' "${CPU_ONLY_OUT}" | grep -qx 'CPU_POOL_OK'; then
+        pass "T11b: pure CPU-only job on -p cpu (without --qos) succeeded under automatic cpu_pool QOS"
+    else
+        fail "T11b: pure CPU-only job on -p cpu failed (got '${CPU_ONLY_OUT}')"
+    fi
+else
+    skip "T11: cpu partition not configured on this workstation"
+fi
+
+# ---------------------------------------------------------------------------
+# Test 12: cgroup job accounting (sacct records non-zero TotalCPU & MaxRSS)
+# ---------------------------------------------------------------------------
+if scontrol show config 2>/dev/null | grep -Eq 'JobAcctGatherType[[:space:]]*=[[:space:]]*jobacct_gather/cgroup'; then
+    ACCT_JID="$(sbatch --parsable --qos=normal --cpus-per-task=1 --mem=512M --time=00:02:00 \
+        --output=/dev/null \
+        --wrap='python3 -c "import time; b=bytearray(64*1024*1024); b[0]=1; b[-1]=1; t=time.time(); s=0
+while time.time()-t < 12: s += 1"' 2>/dev/null || true)"
+    if [ -n "${ACCT_JID}" ]; then
+        CREATED_JOBS+=("${ACCT_JID}")
+        for _ in $(seq 1 30); do
+            if [ -z "$(squeue -h -j "${ACCT_JID}" 2>/dev/null || true)" ]; then
+                break
+            fi
+            sleep 1
+        done
+        sleep 2
+        ACCT_ROWS="$(sacct -j "${ACCT_JID}" --noheader --parsable2 -o TotalCPU,MaxRSS 2>/dev/null || true)"
+        HAS_CPU="$(printf '%s\n' "${ACCT_ROWS}" | awk -F'|' '$1 != "" && $1 != "00:00:00" && $1 != "00:00.000" {print $1; exit}')"
+        HAS_RSS="$(printf '%s\n' "${ACCT_ROWS}" | awk -F'|' '$2 != "" && $2 != "0" {print $2; exit}')"
+        if [ -n "${HAS_CPU}" ] && [ -n "${HAS_RSS}" ]; then
+            pass "T12: jobacct_gather/cgroup recorded TotalCPU=${HAS_CPU} and MaxRSS=${HAS_RSS} for short job ${ACCT_JID}"
+        else
+            fail "T12: sacct missing TotalCPU/MaxRSS for job ${ACCT_JID} (rows='${ACCT_ROWS}')"
+        fi
+    else
+        skip "T12: could not submit accounting test job (user may be at submission cap)"
+    fi
+else
+    skip "T12: JobAcctGatherType=jobacct_gather/cgroup not enabled yet (pending maintenance window)"
+fi
+
+# ---------------------------------------------------------------------------
+# Test 13: cgroup swap isolation (memory overrun OOM-killed instead of thrashing swap)
+# ---------------------------------------------------------------------------
+if [ -r /etc/slurm/cgroup.conf ] && grep -Eq '^[[:space:]]*ConstrainSwapSpace=yes' /etc/slurm/cgroup.conf; then
+    OOM_OUT="$(srun --qos=normal --cpus-per-task=1 --mem=128M --time=00:01:00 \
+        python3 -c 'b = bytearray(400 * 1024 * 1024); b[-1] = 1; print("NO_OOM")' 2>&1 || true)"
+    if printf '%s\n' "${OOM_OUT}" | grep -qx 'NO_OOM'; then
+        fail "T13: 400 MB allocation inside 128 MB --mem cgroup unexpectedly completed (swap isolation not enforced)"
+    else
+        pass "T13: cgroup swap isolation OOM-killed 400 MB overrun inside 128 MB --mem allocation"
+    fi
+else
+    skip "T13: ConstrainSwapSpace=yes not enabled in /etc/slurm/cgroup.conf yet (pending maintenance window)"
+fi
+
 echo ""
 echo "=== Smoke Test Summary: PASS=${PASS} FAIL=${FAIL} SKIP=${SKIP} ==="
 [ "${FAIL}" -eq 0 ]

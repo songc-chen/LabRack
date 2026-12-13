@@ -590,7 +590,8 @@ def test_cli_cpu_only_run_and_dev_dry_run_use_cpu_partition_and_gpus_flag() -> N
     assert "--partition=cpu" in out2.getvalue()
     assert "--gpus" not in out2.getvalue()
 
-    # 3. lab run --gpus 2 --dry-run uses --gpus=2 and ~80% elastic defaults (48 CPUs, 92G RAM)
+    # 3. lab run --gpus 2 --dry-run uses --gpus=2, previews ~80% elastic defaults,
+    # and omits --cpus-per-task/--mem so Slurm applies DefCpuPerGPU/DefMemPerGPU natively
     out3, err3 = io.StringIO(), io.StringIO()
     rc3 = lab_cli_main(
         ["run", "--node", "node-3", "--gpus", "2", "--dry-run", "--", "python", "train.py"],
@@ -599,9 +600,10 @@ def test_cli_cpu_only_run_and_dev_dry_run_use_cpu_partition_and_gpus_flag() -> N
         stderr=err3,
     )
     assert rc3 == 0, err3.getvalue()
+    assert "48 vCPU, 92G RAM" in out3.getvalue()
     assert "--gpus=2" in out3.getvalue()
-    assert "--cpus-per-task=48" in out3.getvalue()
-    assert "--mem=92G" in out3.getvalue()
+    assert "--cpus-per-task=" not in out3.getvalue()
+    assert "--mem=" not in out3.getvalue()
 
 
 def test_rerun_cross_pool_reroutes_partition_and_explicit_partition_mismatch_rejected(

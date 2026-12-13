@@ -526,8 +526,8 @@ def test_debug_command_presets_use_proportional_per_gpu_defaults():
     assert set(presets.keys()) == {"30m", "1h", "2h"}
     assert presets["1h"]["lab_command"] == "lab dev --node node-3 --gpus 1 --time 1h"
     assert "--gpus=1" in presets["1h"]["slurm_command"]
-    assert "--cpus-per-task=24" in presets["1h"]["slurm_command"]
-    assert "--mem=46G" in presets["1h"]["slurm_command"]
+    assert "--cpus-per-task=" not in presets["1h"]["slurm_command"]
+    assert "--mem=" not in presets["1h"]["slurm_command"]
     assert "--qos=dev" in presets["1h"]["slurm_command"]
 
 
