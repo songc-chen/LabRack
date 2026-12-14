@@ -542,10 +542,15 @@ def test_docs_spec_runbook_and_readme_completeness_and_public_hygiene() -> None:
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert len(readme_text.strip()) > 500
     assert "10.0.0." not in readme_text or "10.0.0.x" in readme_text
-    assert "uv run --extra dev pytest -v" in readme_text
-    assert "setup_pilot_node.sh --dry-run" in readme_text
-    assert "prolog_gpu_acl.sh" in readme_text
-    assert "epilog_gpu_acl.sh" in readme_text
+    for token in ("labrack status", "labrack dev", "labrack run", "sbatch", "--demo"):
+        assert token in readme_text
+
+    readme_zh = REPO_ROOT / "README.zh-CN.md"
+    assert readme_zh.exists()
+    readme_zh_text = readme_zh.read_text(encoding="utf-8")
+    assert len(readme_zh_text.strip()) > 500
+    assert "10.0.0." not in readme_zh_text or "10.0.0.x" in readme_zh_text
+    assert "labrack status" in readme_zh_text
 
     smoke_src = (SCRIPTS_DIR / "smoke_test_pilot.sh").read_text(encoding="utf-8")
     for token in ("T8:", "T9:", "T10:", "660:root:gpu-monitor", "NoNewPrivs:0", "/usr/local/bin/labrack", "--array="):
@@ -554,6 +559,15 @@ def test_docs_spec_runbook_and_readme_completeness_and_public_hygiene() -> None:
     # Internal docs are omitted in public exports; validate doc consistency when present.
     if not (DOCS_DIR / "SPEC.md").exists():
         return
+
+    dev_guide_text = (DOCS_DIR / "DEVELOPMENT.md").read_text(encoding="utf-8")
+    for token in (
+        "uv run --extra dev pytest -v",
+        "setup_pilot_node.sh --dry-run",
+        "prolog_gpu_acl.sh",
+        "epilog_gpu_acl.sh",
+    ):
+        assert token in dev_guide_text
 
     spec_text = (DOCS_DIR / "SPEC.md").read_text(encoding="utf-8")
     runbook_text = (DOCS_DIR / "RUNBOOK.md").read_text(encoding="utf-8")
@@ -589,8 +603,9 @@ def test_docs_spec_runbook_and_readme_completeness_and_public_hygiene() -> None:
     assert "QA-301" in qa_guide_text
     assert "NoNewPrivs: 0" in ops_checklist_text
     assert "docs/USER_GUIDE.md" in readme_text
-    assert "docs/QA_LIVE_TEST_GUIDE.md" in readme_text
-    assert "docs/OPS_SMOKE_CHECKLIST.md" in readme_text
+    assert "docs/DEVELOPMENT.md" in readme_text
+    assert "QA_LIVE_TEST_GUIDE.md" in dev_guide_text
+    assert "OPS_SMOKE_CHECKLIST.md" in dev_guide_text
 
 
 @requires_bash

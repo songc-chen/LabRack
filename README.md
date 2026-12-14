@@ -1,113 +1,74 @@
-# LabRack
+<p align="center">
+  <strong>English</strong> &nbsp;|&nbsp; <a href="./README.zh-CN.md">简体中文</a>
+</p>
 
-A lightweight, open-source resource management and scheduling system for heterogeneous GPU/CPU Linux workstations on an intranet.
+<p align="center">
+  <img src="./assets/readme/hero-en.svg" width="100%" alt="LabRack — View, request, and manage heterogeneous workstations over Standard Slurm">
+</p>
 
-## Overview
+<p align="center">
+  <img src="./assets/dashboard-preview.png" width="100%" alt="LabRack live dashboard showing multi-workstation GPU, CPU, RAM allocation and queues">
+</p>
 
-`LabRack` coordinates GPU, CPU, host memory, and GPU-memory visibility and allocation across multiple heterogeneous Linux workstations without requiring heavyweight cluster infrastructure or external cloud services. It pairs **unmodified, version-pinned Standard Slurm** (independent per-node Slurm under Route 2) with a stateless **Thin Helper Layer**, a minimalist React 19 Web dashboard, an ergonomic `labrack` CLI (with `lab` alias), strictly 1-to-1 private notifications, and an optional AI Agent HTTP/MCP interface.
+## Why LabRack?
 
-### Design Goals
+Standard Slurm works reliably on a single server, but labs with multiple standalone heterogeneous workstations quickly run into fragmented visibility, siloed resource budgets, and awkward group-chat negotiations. **LabRack** adds a lightweight, stateless coordination layer directly on top of unmodified Standard Slurm:
 
-- **Useful GPU utilization first**: Reduce unnecessary GPU idle time and match CPU and memory resources to GPU and CPU-only workloads while enforcing fairness (`normal` + `long` cross-node Fairshare with 0.5x uncontested / 1.0x contested decay) and explicit resource boundaries.
-- **Lightweight operation**: Keep installation, pure-config workstation onboarding, and daily administration simple with zero Node.js runtime in production and zero scheduling ledger duplication.
-- **Explainable scheduling**: Make queuing, borrowing, voluntary yields, peer queue swaps, admin-approved `long`/`priority` QOS, and time-bounded Exclusive Reservations transparent and auditable.
-- **Failure-safe resource accounting**: Distinguish observed usage, reserved resources, and enforceable limits; never treat stale telemetry or offline nodes as available capacity; never auto-kill idle or unmanaged GPU processes.
-- **Proactive hard enforcement**: Pair Slurm `task/cgroup` isolation with `udev` `0660 root:gpu-monitor` GPU permissions + `Prolog`/`Epilog` per-job `setfacl` ACLs and `systemd` `user-.slice` raw-SSH headroom caps.
-- **Intranet-first architecture**: Run all core inventory, queuing, scheduling, and lifecycle management through ordinary software with zero AI model dependency.
+- **Unified Cross-Workstation Fairshare** — Track compute usage across all workstations under one shared rolling 72-hour Fairshare budget, so heavy runs on one server naturally balance queue priority across the whole lab.
+- **Zero-Preemption Queue Coordination** — LabRack never silently kills or preempts a running job. Voluntarily step back (`labrack yield`), request a consent-based queue swap (`labrack swap`), or arrange a checkpoint-safe handover through strictly 1-to-1 private cards.
+- **Heterogeneous Workstation Fleet** — Unify workstations with different GPU models, CPU core counts, and memory capacities under one calm dashboard and one consistent workflow — covering GPU, CPU-only, and interactive workloads.
 
-## Quick Start & Testing
+## Quick Start
 
-All Python environments, dependencies (`pyproject.toml` + `uv.lock`), runtime commands, and tests are managed exclusively with `uv`.
+Use whichever interface feels most natural: the **Terminal** (`labrack` CLI or **native Slurm**), or the **Web Dashboard**. LabRack reads unmodified Standard Slurm directly — every native Slurm job appears on the dashboard automatically with zero lock-in.
 
-### 1. Automated Tests & Frontend Build
+### Terminal: `labrack` CLI & Native Slurm
 
-Run the automated Seam 1 & Route-2 adapter test suite (deterministic in-memory fakes):
-
-```bash
-uv run --extra dev pytest -v
-```
-
-Preview the workstation Slurm & proactive hard-enforcement generator safely without root or GPUs:
+First-time setup on a workstation (reuses your existing Linux SSH account):
 
 ```bash
-bash scripts/setup_pilot_node.sh --dry-run --gpu-count 4 --gpu-type rtx6000d
+labrack auth set-url http://<helper-host>:8000
+labrack auth token --save
 ```
 
-Build the React 19 + TypeScript + Vite dashboard into static `frontend/dist/` assets (dev/CI only; production workstations require zero Node.js):
+Common daily commands — use `labrack` or native Slurm interchangeably:
+
+| Task | `labrack` CLI | Native Slurm |
+| --- | --- | --- |
+| Check available resources | `labrack status` | `sinfo && squeue` |
+| Interactive debug session | `labrack dev --time 30m` *(exit with `labrack exit`)* | `srun --gres=gpu:1 --time=00:30:00 --pty bash` |
+| GPU batch job | `labrack run --gpus 2 --time 12h -- python train.py` | `sbatch --gres=gpu:2 --time=12:00:00 train.sh` |
+| CPU-only batch job | `labrack run --gpus 0 --cpus 4 --mem 16 --time 2h -- python prep.py` | `sbatch -p cpu -c 4 --mem=16G --time=02:00:00 prep.sh` |
+| Cancel a job | `labrack cancel <job_id>` | `scancel <job_id>` |
+
+Coordinate queue order from the terminal:
 
 ```bash
-cd frontend && npm ci && npm run build
+labrack yield <job_id>                   # voluntarily step back while staying queued
+labrack swap <my_job_id> <target_job_id> # request a queue swap via 1-to-1 private consent
 ```
 
-### 2. Local Demo Mode
+### Web Dashboard
 
-Start the local demo API server (seeded with a 3-workstation, 9-GPU fake fleet; serves `frontend/dist/` automatically when built, with interactive OpenAPI docs at `/docs`):
+Prefer a visual workflow without memorizing commands? Everything works in the browser:
+
+1. **Check live availability** — Open your lab's LabRack URL (no login needed) to view every workstation's free GPUs, CPU/RAM allocation, and active queues in one place.
+2. **Pair your browser once** — Run `labrack auth web` in SSH and open the printed link (or click **Pair browser** in the bottom-left sidebar and enter the 8-character code).
+3. **Launch and re-run jobs** — Click into any workstation and press **Launch Job**: choose GPU count (`0` for CPU-only), walltime, working directory, and script or command — CPU cores and RAM fill in proportionally. Open **My Jobs → Re-run** anytime to repeat or tweak a past experiment.
+4. **Coordinate in Inbox** — Click any queued job to **Step Back** or **Request Swap**, and accept or decline 1-to-1 swap and handover requests directly in **Inbox**.
+
+## Try the Local Demo
+
+Preview the full dashboard locally with a seeded 3-workstation simulated fleet (no GPUs or Slurm required):
 
 ```bash
 uv run python -m labrack --demo --port 8000
-# or directly with uvicorn reload:
-uv run uvicorn labrack.main:app --reload --port 8000
 ```
 
-### 3. Production Mode (`--config`) & Optional Extras
+Then open `http://127.0.0.1:8000` in your browser.
 
-Production Route-2 deployments use optional extras cleanly separated from core tests:
+## Acknowledgments
 
-- **`route2`**: Installs `nvidia-ml-py` for live `pynvml` telemetry in `labrack-agent`:
-  ```bash
-  uv sync --extra route2
-  ```
-- **`mcp`**: Installs the Model Context Protocol SDK for the optional thin `labrack-mcp` stdio wrapper (`LABRACK_TOKEN` with `scope="agent"`):
-  ```bash
-  uv sync --extra mcp
-  uv run --extra mcp labrack-mcp
-  ```
-
-Launch the central Thin Helper Layer in production `--config` mode (requires `helper_hmac_secret_env` and per-node `agent_token_env` secrets; fails closed if missing):
-
-```bash
-uv run --extra route2 python -m labrack --config /etc/labrack/fleet.yaml --host 0.0.0.0 --port 8000
-```
-
-### 4. Key API & CLI Surfaces
-
-Read-only dashboard endpoints require no authentication (canonical `/api/v1/*` routes also accept `/api/*` aliases):
-
-- `GET /api/v1/health` — Helper liveness and topology metadata
-- `GET /api/v1/fleet` — Unified multi-workstation GPU slot, CPU/memory, reservation, and queue snapshot
-- `GET /api/v1/nodes/{node_id}` — Single-workstation detail and quick-copy presets
-- `GET /api/v1/queue` — Unified cross-node queue (filterable by `node_id`, `owner`, `qos`, `state`)
-- `GET /api/v1/jobs/{node_id}/{job_id}` — Public job detail and expandable raw Slurm diagnostics (zero private commands/paths)
-- `GET /api/v1/onboarding` — Structured 3-step newcomer quick-start guide
-
-Authenticated user, coordination, admin, and agent workflows:
-
-- **10-second zero-password pairing**: `labrack auth web` (kernel `SO_PEERCRED` / `MUNGE` verified, strict allowlist against `config.users`) and `labrack auth token --scope cli|agent`.
-- **Ergonomic CLI**: `labrack status` / `labrack ls`, `labrack dev`, `labrack exit`, `labrack run`, `labrack cancel`, `labrack yield`, `labrack swap`, `labrack request`, and `labrack inbox`.
-
-## Proactive Hard-Enforcement & Deployment Templates
-
-Under `scripts/`, the repository includes ready-to-deploy templates integrated by `scripts/setup_pilot_node.sh`:
-
-- `scripts/udev/99-labrack-permissions.rules` — Sets `/dev/nvidia[0-9]*` to `0660 root:gpu-monitor` so raw SSH sessions without a Slurm job ACL cannot open GPUs, while `labrack` (`gpu-monitor` group) collects `pynvml` telemetry.
-- `scripts/slurm/prolog_gpu_acl.sh` & `scripts/slurm/epilog_gpu_acl.sh` — Slurm `Prolog`/`Epilog` hooks granting per-job `setfacl` `rw` ACLs strictly to allocated `/dev/nvidia<idx>` devices and revoking them safely on exit.
-- `scripts/systemd/user-.slice.d/labrack-headroom.conf` — `systemd` `user-.slice` drop-in capping raw SSH sessions inside reserved OS headroom.
-- `scripts/systemd/labrack-helper.service`, `scripts/systemd/labrack-agent.service`, & `scripts/systemd/labrack-gpu-perms.service` — Non-root `systemd` units for the Helper Layer, per-node Agent, and boot-time GPU permissions.
-- `scripts/build_slurm_2311.sh`, `scripts/inspect_node.sh`, & `scripts/smoke_test_pilot.sh` — Slurm 23.11 native build, Phase 0 read-only audit, and live pilot-node smoke suite.
-
-## Repository Layout
-
-```text
-.
-├── config/        # Sanitized Slurm (4-tier QOS, Prolog/Epilog) and Thin Helper fleet YAML examples
-├── frontend/      # React 19 + TypeScript + Vite + Tailwind/shadcn dashboard (builds static frontend/dist/)
-├── scripts/       # Pilot setup, udev/Prolog/Epilog/systemd templates, Slurm build & smoke scripts
-├── src/           # Unified labrack package (Thin Helper Layer backend, Node Agent, CLI & MCP)
-├── tests/         # Seam 1 automated HTTP integration tests and Route-2 unit tests
-├── README.md      # Project overview, extras, templates, and test commands
-└── pyproject.toml # Python packaging, entrypoints, and optional extras ([dev], [route2], [mcp])
-```
-
-## Security & Privacy
-
-Never commit real credentials, SSH keys, private IP addresses, internal host inventories, GPU UUIDs, or environment-specific `.env` files. Keep local configuration separate from sanitized examples under `config/`.
+<p align="left">
+  <a href="https://github.com/oil-oil/beautify-github-readme"><img src="./assets/readme/made-with-beautify.svg" width="300" alt="README made with beautify-github-readme"></a>
+</p>

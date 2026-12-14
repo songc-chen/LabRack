@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 64" width="420" height="64" role="img" aria-labelledby="title desc">
+  <title id="title">README made with beautify-github-readme</title>
+  <desc id="desc">Compact LabRack-styled attribution badge linking to the beautify-github-readme skill.</desc>
+
+  <!-- Self-contained light card matching LabRack hero surface -->
+  <rect x="1" y="1" width="418" height="62" rx="16" fill="#f5f5f7" stroke="#d2d2d7" stroke-width="1.25"/>
+
+  <!-- LabRack status-dot motif -->
+  <rect x="14" y="14" width="128" height="36" rx="18" fill="#ffffff" stroke="#e5e5ea" stroke-width="1"/>
+  <circle cx="30" cy="32" r="4.5" fill="#34c759"/>
+  <text x="42" y="36" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#6e6e73" letter-spacing="0.4">README MADE WITH</text>
+
+  <!-- Skill name + restrained outbound arrow -->
+  <text x="158" y="37" font-family="ui-monospace, 'SF Mono', Consolas, monospace" font-size="14.5" font-weight="600" fill="#1d1d1f">beautify-github-readme</text>
+  <path d="M391 26 L399 26 L399 34 M399 26 L389 36" fill="none" stroke="#0071e3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
