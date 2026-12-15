@@ -165,12 +165,12 @@ align_gpu() {
 }
 
 check_sync() {
-    local source=$1 plan
-    plan=$(uv --directory "$source" sync "${sync_args[@]}" --dry-run 2>&1) ||
+    local sync_dir=$1 plan
+    plan=$(uv --directory "$sync_dir" sync "${sync_args[@]}" --dry-run 2>&1) ||
         fail "Dependency preview failed: $plan"
     printf '%s\n' "$plan"
-    # A temporary candidate path changes the editable project URL only.
-    if [[ "$source" != "$repo" && "$plan" == *" + labrack @ file://$source"* && "$plan" == *" - labrack=="* ]]; then
+    # Editable project sync refreshes the labrack package entry itself (temp or in-place).
+    if [[ "$plan" == *" + labrack @ file://$sync_dir"* && "$plan" == *" - labrack=="* ]]; then
         plan=$(sed -E '/^ - labrack==/d; /^Would uninstall 1 package$/d' <<< "$plan")
     fi
     if grep -Eiq 'would (re)?(create|remove|replace|uninstall)|^[[:space:]]*-[[:space:]]' <<< "$plan"; then
@@ -180,7 +180,7 @@ check_sync() {
 
 upgrade() (
     local source=$repo unit actual
-    local -a sync_args=(--frozen --python "$base" --inexact "${extras[@]}")
+    local -a sync_args=(--frozen --no-dev --python "$base" --inexact "${extras[@]}")
     export UV_PROJECT_ENVIRONMENT="$repo/.venv" UV_PYTHON_DOWNLOADS=never UV_NO_CONFIG=1
     [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || fail "Expected full commit ID"
     [[ $(git -C "$repo" cat-file -t "$revision") == commit ]] || fail "Expected a commit object"

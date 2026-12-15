@@ -754,6 +754,20 @@ runuser() {
 }
 uv() {
     if [[ "$*" == *--dry-run* ]]; then
+        if [[ -n "${fake_repo_plan:-}" ]]; then
+            if [[ "$2" == "$app" ]]; then
+                [[ $(git -C "$app" rev-parse HEAD) == "$sha" ]] || return 98
+                echo "UV PREVIEW checkout at candidate" >&3
+                echo "$fake_repo_plan"
+                return 0
+            fi
+            [[ $(git -C "$app" rev-parse HEAD) != "$sha" ]] || return 98
+            echo "UV PREVIEW candidate archive before fast-forward" >&3
+        fi
+        if [[ -n "${fake_archive_extra:-}${fake_archive_self:-}" && "$2" != "$app" ]]; then
+            printf 'Would uninstall 1 package\n - labrack==0.1.0\n + labrack @ file://%s\n%b\n' "$2" "${fake_archive_extra:-}"
+            return 0
+        fi
         echo "${fake_plan:-Audited packages}"
         [[ -z "${fake_conflict:-}" ]]
     else
@@ -809,8 +823,8 @@ git -C "$app" checkout -q -B main HEAD~
 
 
 @requires_bash
-@pytest.mark.parametrize("reject", [True, False])
-def test_upgrade_candidate_exit_preserves_repository(reject: bool) -> None:
+@pytest.mark.parametrize("outcome", ["preview-rejection", "checkout-rejection", "success"])
+def test_upgrade_candidate_exit_preserves_repository(outcome: str) -> None:
     setup = """
 # Replace deletion with a trace, including any runner trap inherited at exit.
 rm() { printf 'DELETE ATTEMPT %s\n' "$*" >&3; }
@@ -827,16 +841,73 @@ git -C "$app" -c user.name=Test -c user.email=test@example.invalid -c commit.gpg
 sha=$(git -C "$app" rev-parse HEAD)
 git -C "$app" checkout -q -B main HEAD~
 """
-    if reject:
+    if outcome == "preview-rejection":
         setup += "\nfake_plan='Would uninstall 1 package'\n"
-    result = _upgrade_sandbox(setup, mode="--dry-run" if reject else "")
+    elif outcome == "checkout-rejection":
+        setup += "\nfake_repo_plan='Would uninstall 1 package'\n"
+    result = _upgrade_sandbox(setup, mode="--dry-run" if outcome == "preview-rejection" else "")
     assert "DELETE ATTEMPT" not in result.stdout
     assert "REPO SENTINEL PRESENT" in result.stdout
-    assert (result.returncode != 0) == reject, result.stderr
-    if reject:
-        assert "Review environment rebuild or package removal" in result.stderr
-    else:
+    if outcome == "success":
+        assert result.returncode == 0, result.stderr
         assert "CALL systemctl restart labrack-agent.service" in result.stdout
+    else:
+        assert result.returncode == 1, result.stderr
+        assert "Review environment rebuild or package removal" in result.stderr
+        assert "CALL " not in result.stdout
+    if outcome == "checkout-rejection":
+        previews = [line for line in result.stdout.splitlines() if line.startswith("UV PREVIEW ")]
+        assert previews == [
+            "UV PREVIEW candidate archive before fast-forward",
+            "UV PREVIEW checkout at candidate",
+        ]
+
+
+@requires_bash
+@pytest.mark.parametrize("phase", ["archive", "checkout"])
+@pytest.mark.parametrize("extra", [
+    " - other==1.0",
+    "Would recreate environment",
+    "Would uninstall 2 packages\n - other==1.0\n + other==2.0",
+    "Would remove 1 package",
+])
+def test_upgrade_rejects_self_refresh_with_other_removals(phase: str, extra: str) -> None:
+    setup = """
+echo candidate > "$app/release"
+git -C "$app" add release
+git -C "$app" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgSign=false commit -qm candidate
+sha=$(git -C "$app" rev-parse HEAD)
+git -C "$app" checkout -q -B main HEAD~
+"""
+    plan = "Would uninstall 1 package\n - labrack==0.1.0\n + labrack @ file://%s\n" + extra
+    if phase == "checkout":
+        setup += "\nfake_repo_plan=$(printf '%b' " + shlex.quote(plan) + ' "$app")\n'
+    else:
+        # The candidate archive is created inside TMPDIR. Use the uv stub's first-preview hook.
+        setup += "\nfake_archive_extra=" + shlex.quote(extra) + "\n"
+    result = _upgrade_sandbox(setup)
+    assert result.returncode != 0
+    assert "Review environment rebuild or package removal" in result.stderr
+    assert "CALL uv " not in result.stdout
+    assert "CALL rsync " not in result.stdout
+    assert "CALL systemctl restart " not in result.stdout
+
+
+@requires_bash
+def test_upgrade_allows_in_place_editable_self_refresh() -> None:
+    setup = """
+echo candidate > "$app/release"
+git -C "$app" add release
+git -C "$app" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgSign=false commit -qm candidate
+sha=$(git -C "$app" rev-parse HEAD)
+git -C "$app" checkout -q -B main HEAD~
+fake_archive_self=1
+fake_repo_plan=$(printf 'Would uninstall 1 package\\n - labrack==0.1.0 (from file://%s)\\n + labrack @ file://%s\\n' "$app" "$app")
+"""
+    result = _upgrade_sandbox(setup)
+    assert result.returncode == 0, result.stderr
+    assert "CALL uv " in result.stdout
+    assert "CALL systemctl restart labrack-agent.service" in result.stdout
 
 
 @requires_bash
@@ -891,7 +962,7 @@ def test_upgrade_preserves_profiles_and_role_twice(role: str, profiles: tuple[st
     syncs = [line for line in calls if line.startswith("CALL uv ")]
     assert len(syncs) == 2
     for sync in syncs:
-        for flag in ("--frozen", "--inexact", "--python", "/shared/python3.11", "--extra route2"):
+        for flag in ("--frozen", "--no-dev", "--inexact", "--python", "/shared/python3.11", "--extra route2"):
             assert flag in sync
         for profile in ("mcp", "jupyter"):
             assert (f"--extra {profile}" in sync) == (profile in profiles)
