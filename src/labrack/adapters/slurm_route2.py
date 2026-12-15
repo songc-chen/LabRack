@@ -268,8 +268,6 @@ def _parse_slurm_datetime(raw: str) -> Optional[datetime]:
         dt = datetime.fromisoformat(cleaned)
     except ValueError:
         return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
 
 

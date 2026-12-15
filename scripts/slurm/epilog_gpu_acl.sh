@@ -101,12 +101,51 @@ if command -v squeue >/dev/null 2>&1; then
     done
 fi
 
+# Resolve the complete NVML index to Linux device minor snapshot before ACL changes.
+declare -A GPU_MINORS=() SEEN_MINORS=()
+GPU_MAP_COMMAND="${LABRACK_GPU_MAP_COMMAND:-/usr/bin/nvidia-smi}"
+PROC_GPU_DIR="${LABRACK_PROC_GPU_DIR:-/proc/driver/nvidia/gpus}"
+GPU_PCI_LIST="$("$GPU_MAP_COMMAND" --query-gpu=index,pci.bus_id --format=csv,noheader,nounits)" || {
+    echo "gpu_acl: cannot query NVML GPU mapping" >&2
+    exit 1
+}
+while IFS=, read -r map_idx map_bus; do
+    map_idx="${map_idx//[[:space:]]/}"
+    map_bus="${map_bus//[[:space:]]/}"
+    [[ "$map_idx" =~ ^[0-9]+$ && "$map_bus" =~ ^[[:xdigit:]]{8}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]$ ]] || {
+        echo "gpu_acl: invalid NVML mapping" >&2; exit 1;
+    }
+    map_idx=$((10#$map_idx))
+    map_bus="${map_bus:4}"
+    map_bus="${map_bus,,}"
+    info="${PROC_GPU_DIR}/${map_bus}/information"
+    map_minor="$(awk -F: '/^Device Minor[[:space:]]*:/ {gsub(/[[:space:]]/, "", $2); print $2}' "$info")" || {
+        echo "gpu_acl: cannot read GPU device minor" >&2; exit 1;
+    }
+    [[ "$map_minor" =~ ^[0-9]+$ && -z "${GPU_MINORS[$map_idx]:-}" ]] || {
+        echo "gpu_acl: invalid or duplicate GPU mapping" >&2; exit 1;
+    }
+    map_minor=$((10#$map_minor))
+    [[ -z "${SEEN_MINORS[$map_minor]:-}" ]] || {
+        echo "gpu_acl: duplicate GPU device minor" >&2; exit 1;
+    }
+    GPU_MINORS["$map_idx"]=$map_minor
+    SEEN_MINORS["$map_minor"]=1
+done <<< "$GPU_PCI_LIST"
+for idx in "${GPU_INDICES[@]}"; do
+    [[ -n "${GPU_MINORS[$idx]:-}" ]] || { echo "gpu_acl: missing GPU mapping for $idx" >&2; exit 1; }
+done
+
+for idx in "${!HELD_INDICES[@]}"; do
+    [[ -n "${GPU_MINORS[$idx]:-}" ]] || { echo "gpu_acl: missing held GPU mapping for $idx" >&2; exit 1; }
+done
+
 DEV_DIR="${LABRACK_DEV_DIR:-${LABGPU_DEV_DIR:-/dev}}"
 for idx in "${GPU_INDICES[@]}"; do
     if [ -n "${HELD_INDICES[${idx}]:-}" ]; then
         continue
     fi
-    setfacl -x "u:${JOB_USER}" "${DEV_DIR}/nvidia${idx}" || true
+    setfacl -x "u:${JOB_USER}" "${DEV_DIR}/nvidia${GPU_MINORS[$idx]}" || true
 done
 
 # Revoke NVIDIA control-device ACLs only when the user holds no other active

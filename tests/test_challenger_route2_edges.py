@@ -104,6 +104,7 @@ def _run_acl_script(
     squeue_exit: int = 0,
     scontrol_by_jid: Optional[Dict[str, str]] = None,
     include_squeue_in_path: bool = True,
+    gpu_minors: tuple[int, ...] = (0, 1, 2, 3),
 ) -> tuple[subprocess.CompletedProcess[str], List[str]]:
     bash_script_path = _to_bash_path(script_path)
     scontrol_cases = "\n".join(
@@ -123,12 +124,27 @@ EOF
 chmod +x "$WORK_TMP/bin/squeue"
 """
 
+    mapping = " ".join(str(n) for n in gpu_minors)
     harness = f"""
 set -euo pipefail
 WORK_TMP="$(mktemp -d /tmp/labgpu_chal.XXXXXX)"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP/bin" "$WORK_TMP/dev"
 touch "$WORK_TMP/setfacl.log"
+mkdir -p "$WORK_TMP/proc"
+minors=({mapping})
+for i in "${{!minors[@]}}"; do
+    bus=$(printf '0000:%02x:00.0' "$i")
+    mkdir -p "$WORK_TMP/proc/$bus"
+    printf 'Device Minor: %s\n' "${{minors[$i]}}" > "$WORK_TMP/proc/$bus/information"
+done
+cat <<'EOF' > "$WORK_TMP/bin/nvidia-smi"
+#!/usr/bin/env bash
+for i in 0 1 2 3; do printf '%s, 00000000:%02x:00.0\n' "$i" "$i"; done
+EOF
+chmod +x "$WORK_TMP/bin/nvidia-smi"
+export LABRACK_GPU_MAP_COMMAND="$WORK_TMP/bin/nvidia-smi"
+export LABRACK_PROC_GPU_DIR="$WORK_TMP/proc"
 for i in 0 1 2 3; do
     touch "$WORK_TMP/dev/nvidia$i"
 done

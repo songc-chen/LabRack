@@ -834,3 +834,32 @@ def test_telemetry_tolerates_minor_rpc_and_ntp_skew_but_rejects_far_future():
     assert node1["health"] == "online"
     assert node1["telemetry_age_seconds"] == 0.0
 
+
+
+@pytest.mark.parametrize("state", ["maint", "idle+maint", "mixed+maint", "allocated+maint"])
+def test_maintenance_state_preserves_jobs_without_free_capacity(state):
+    client, slurm, _, _ = _build_client()
+    node = slurm.get_node("node-1")
+    node.slurm_state = state
+    slurm.upsert_node(node)
+    view = client.get("/api/nodes/node-1").json()
+    assert view["health"] == "online"
+    assert "maintenance" in view["health_note"].lower()
+    assert view["gpus"][0]["job_id"] == "101"
+    assert view["gpus"][0]["state"] == "busy_batch"
+    assert view["running_jobs"][0]["job_id"] == "101"
+    assert view["free_gpu_count"] == 0
+    assert view["debug_command_presets"] == []
+
+
+def test_maintenance_with_stale_telemetry_never_shows_free_capacity():
+    client, slurm, telemetry, _ = _build_client()
+    node = slurm.get_node("node-1")
+    node.slurm_state = "mixed+maint"
+    slurm.upsert_node(node)
+    snapshot = telemetry.get_node_telemetry("node-1")
+    snapshot.sampled_at = FIXED_NOW - timedelta(hours=1)
+    telemetry.put_snapshot(snapshot)
+    view = client.get("/api/nodes/node-1").json()
+    assert view["health"] == "stale"
+    assert view["free_gpu_count"] == 0

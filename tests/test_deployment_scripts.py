@@ -72,6 +72,7 @@ def _run_acl_script(
     scontrol_by_jid: Optional[Dict[str, str]] = None,
     include_squeue_in_path: bool = True,
     include_ctrl_devs: bool = False,
+    gpu_minors: tuple[int, ...] = (0, 1, 2, 3),
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Execute prolog_gpu_acl.sh or epilog_gpu_acl.sh in an isolated temp harness."""
     bash_script_path = _to_bash_path(script_path)
@@ -97,12 +98,27 @@ EOF
 chmod +x "$TMP/bin/squeue"
 """
 
+    mapping = " ".join(str(n) for n in gpu_minors)
     harness = f"""
 set -euo pipefail
 WORK_TMP="$(mktemp -d /tmp/labgpu_test.XXXXXX)"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP/bin" "$WORK_TMP/dev"
 touch "$WORK_TMP/setfacl.log"
+mkdir -p "$WORK_TMP/proc"
+minors=({mapping})
+for i in "${{!minors[@]}}"; do
+    bus=$(printf '0000:%02x:00.0' "$i")
+    mkdir -p "$WORK_TMP/proc/$bus"
+    printf 'Device Minor: %s\n' "${{minors[$i]}}" > "$WORK_TMP/proc/$bus/information"
+done
+cat <<'EOF' > "$WORK_TMP/bin/nvidia-smi"
+#!/usr/bin/env bash
+for i in 0 1 2 3; do printf '%s, 00000000:%02x:00.0\n' "$i" "$i"; done
+EOF
+chmod +x "$WORK_TMP/bin/nvidia-smi"
+export LABRACK_GPU_MAP_COMMAND="$WORK_TMP/bin/nvidia-smi"
+export LABRACK_PROC_GPU_DIR="$WORK_TMP/proc"
 for i in 0 1 2 3; do
     touch "$WORK_TMP/dev/nvidia$i"
 done
@@ -239,6 +255,76 @@ def test_setup_pilot_node_rejects_invalid_arguments() -> None:
 # ---------------------------------------------------------------------------
 # 2. prolog_gpu_acl.sh & epilog_gpu_acl.sh behavioral tests
 # ---------------------------------------------------------------------------
+
+
+@requires_bash
+@pytest.mark.parametrize("script,operation", [
+    ("prolog_gpu_acl.sh", "-m u:alice:rw "),
+    ("epilog_gpu_acl.sh", "-x u:alice "),
+])
+@pytest.mark.parametrize("gpu,minor", [("0", 1), ("1", 0)])
+def test_gpu_acl_maps_nvml_index_to_reversed_device_minor(
+    script: str, operation: str, gpu: str, minor: int
+) -> None:
+    result, lines = _run_acl_script(
+        SCRIPTS_DIR / "slurm" / script,
+        env={"SLURM_JOB_USER": "alice", "SLURM_JOB_GPUS": gpu},
+        gpu_minors=(1, 0, 2, 3),
+    )
+    assert result.returncode == 0, result.stderr
+    assert len(lines) == 1
+    assert lines[0].startswith(operation) and lines[0].endswith(f"/dev/nvidia{minor}")
+
+
+@requires_bash
+def test_reversed_gpu_range_preserves_other_running_job() -> None:
+    script = SCRIPTS_DIR / "slurm"
+    env = {"SLURM_JOB_USER": "alice", "SLURM_JOB_ID": "101", "SLURM_JOB_GPUS": "0-1"}
+    grant, lines = _run_acl_script(script / "prolog_gpu_acl.sh", env=env, gpu_minors=(1, 0, 2, 3))
+    assert grant.returncode == 0, grant.stderr
+    assert [line.rsplit("/", 1)[-1] for line in lines] == ["nvidia1", "nvidia0"]
+    revoke, lines = _run_acl_script(
+        script / "epilog_gpu_acl.sh", env=env, gpu_minors=(1, 0, 2, 3),
+        squeue_stdout="101\n102\n",
+        scontrol_by_jid={"102": "JobId=102 GRES_IDX=gpu:1(IDX:1)"},
+    )
+    assert revoke.returncode == 0, revoke.stderr
+    assert len(lines) == 1 and lines[0].endswith("/dev/nvidia1")
+
+
+@requires_bash
+@pytest.mark.parametrize("script", ["prolog_gpu_acl.sh", "epilog_gpu_acl.sh"])
+def test_gpu_acl_missing_mapping_fails_before_changes(script: str) -> None:
+    result, lines = _run_acl_script(
+        SCRIPTS_DIR / "slurm" / script,
+        env={"SLURM_JOB_USER": "alice", "SLURM_JOB_GPUS": "4"},
+    )
+    assert result.returncode != 0
+    assert lines == []
+
+
+@requires_bash
+def test_gpu_acl_rejects_duplicate_minors_before_acl_changes() -> None:
+    for script in ("prolog_gpu_acl.sh", "epilog_gpu_acl.sh"):
+        result, lines = _run_acl_script(
+            SCRIPTS_DIR / "slurm" / script,
+            env={"SLURM_JOB_USER": "alice", "SLURM_JOB_GPUS": "0"},
+            gpu_minors=(1, 1, 2, 3),
+        )
+        assert result.returncode != 0
+        assert lines == []
+
+
+@requires_bash
+def test_epilog_rejects_unmapped_other_running_job() -> None:
+    result, lines = _run_acl_script(
+        SCRIPTS_DIR / "slurm" / "epilog_gpu_acl.sh",
+        env={"SLURM_JOB_USER": "alice", "SLURM_JOB_GPUS": "0"},
+        squeue_stdout="102\n",
+        scontrol_by_jid={"102": "JobId=102 GRES_IDX=gpu:1(IDX:4)"},
+    )
+    assert result.returncode != 0
+    assert lines == []
 
 
 @requires_bash
@@ -916,6 +1002,26 @@ def test_recovery_preview_checks_without_mutating() -> None:
     assert result.returncode == 0, result.stderr
     assert "CALL " not in result.stdout
     assert "slurmdbd" in result.stdout
+
+
+@requires_bash
+@pytest.mark.parametrize("role", ["worker", "hub"])
+def test_upgrade_runtime_checks_from_private_caller_directory(role: str) -> None:
+    setup = """
+mkdir "$root/private"
+chmod 700 "$root/private"
+cd "$root/private"
+unset UV_NO_CONFIG
+runuser() {
+    [[ "$1 $2 $3" == "-u labrack --" ]] || return 1
+    [[ "$PWD" == "$app" && "${UV_NO_CONFIG:-}" == 1 ]] || return 1
+    echo "CHECK accessible working directory and UV_NO_CONFIG" >&3
+}
+"""
+    result = _upgrade_sandbox(setup, role=role, mode="--dry-run")
+    assert result.returncode == 0, result.stderr
+    assert "CHECK accessible working directory and UV_NO_CONFIG" in result.stdout
+    assert "CALL " not in result.stdout
 
 
 @requires_bash

@@ -375,6 +375,10 @@ class FleetService:
         is_stale = telemetry_age is None or telemetry_age > staleness_limit
         state = slurm_node.slurm_state.strip().lower() if slurm_node else ""
         health_note = None
+        state_parts = set(state.split("+"))
+        maintenance = "maint" in state_parts and all(
+            part in _SCHEDULABLE_STATES or part == "maint" for part in state_parts
+        )
         if slurm_node is None or slurm_node.node_id != node_cfg.node_id:
             health, health_note = "offline", "Scheduler status unavailable."
         elif state.endswith("*") or state in _OFFLINE_SLURM_STATES:
@@ -383,6 +387,8 @@ class FleetService:
             health, health_note = "offline", "No valid telemetry snapshot available."
         elif is_stale:
             health, health_note = "stale", "Telemetry has exceeded its freshness limit."
+        elif maintenance:
+            health, health_note = "online", "Workstation in maintenance reservation. Resources are unavailable for general scheduling."
         elif state in _DRAINING_SLURM_STATES:
             health, health_note = "online", "Workstation draining. Existing jobs may continue."
         elif state in _SCHEDULABLE_STATES:
@@ -424,7 +430,7 @@ class FleetService:
         unavail_gpus = sum(1 for g in gpus if g.state in {"offline", "unknown"})
 
         # Remaining allocatable capacity for accurate `Resources` wait-reason explanations (online nodes only)
-        if health == "online" and slurm_node is not None and slurm_node.allocation_data_known:
+        if health == "online" and not maintenance and slurm_node is not None and slurm_node.allocation_data_known:
             ctx_free_gpus: Optional[int] = free_gpus
             ctx_free_cpus: Optional[int] = max(
                 0, node_cfg.allocatable_cpus - slurm_node.cpus_allocated

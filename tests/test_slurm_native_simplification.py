@@ -563,17 +563,17 @@ def test_alloc_tres_parsing_dedups_typed_gpus_and_reuses_same_poll_snapshot() ->
         "AllocTRES=cpu=12,mem=92160M,gres/gpu=2,gres/gpu:rtx6000ada=2\n"
     )
     res_stdout = (
-        "ReservationName=partial-res StartTime=2026-12-12T11:00:00 "
-        "EndTime=2026-12-12T20:00:00 Users=bob_lab Nodes=node-2 "
+        "ReservationName=partial-res StartTime=2026-12-12T11:00:00+00:00 "
+        "EndTime=2026-12-12T20:00:00+00:00 Users=bob_lab Nodes=node-2 "
         "Flags=IGNORE_JOBS TRES=gres/gpu=1\n"
     )
     squeue_stdout = (
-        "401|alice|main|normal|RUNNING|None|12|90G|04:00:00|00:30:00|2026-12-12T11:00:00|2026-12-12T11:30:00|0|1000|(null)\n"
+        "401|alice|main|normal|RUNNING|None|12|90G|04:00:00|00:30:00|2026-12-12T11:00:00+00:00|2026-12-12T11:30:00+00:00|0|1000|(null)\n"
     )
     scontrol_job_stdout = (
         "JobId=401 UserId=alice(1001) Partition=main QOS=normal JobState=RUNNING Reason=None "
         "NumCPUs=12 AllocTRES=cpu=12,mem=90G,gres/gpu=2 GRES_IDX=gpu:rtx6000ada:2(IDX:0-1) "
-        "SubmitTime=2026-12-12T11:00:00 StartTime=2026-12-12T11:30:00 TimeLimit=04:00:00 RunTime=00:30:00\n"
+        "SubmitTime=2026-12-12T11:00:00+00:00 StartTime=2026-12-12T11:30:00+00:00 TimeLimit=04:00:00 RunTime=00:30:00\n"
     )
 
     def runner(_node_id: str, argv: Sequence[str], _timeout: float):
@@ -637,12 +637,12 @@ def test_alloc_tres_parsing_dedups_typed_gpus_and_reuses_same_poll_snapshot() ->
     # 5. Missing/malformed AllocTRES falls back to same poll's allocated jobs (including COMPLETING)
     node_stdout = "NodeName=node-2 State=MIXED CPUTot=32 CPUAlloc=12 AllocTRES=gres/gpu=BAD_INT\n"
     squeue_stdout = (
-        "402|alice|main|normal|COMPLETING|None|12|90G|04:00:00|00:30:00|2026-12-12T11:00:00|2026-12-12T11:30:00|0|1000|(null)\n"
+        "402|alice|main|normal|COMPLETING|None|12|90G|04:00:00|00:30:00|2026-12-12T11:00:00+00:00|2026-12-12T11:30:00+00:00|0|1000|(null)\n"
     )
     scontrol_job_stdout = (
         "JobId=402 UserId=alice(1001) Partition=main QOS=normal JobState=COMPLETING Reason=None "
         "NumCPUs=12 AllocTRES=cpu=12,mem=90G,gres/gpu=2 GRES_IDX=gpu:rtx6000ada:2(IDX:0-1) "
-        "SubmitTime=2026-12-12T11:00:00 StartTime=2026-12-12T11:30:00 TimeLimit=04:00:00 RunTime=00:30:00\n"
+        "SubmitTime=2026-12-12T11:00:00+00:00 StartTime=2026-12-12T11:30:00+00:00 TimeLimit=04:00:00 RunTime=00:30:00\n"
     )
     res_stdout = "No reservations in the system\n"
     dispatch_counts["squeue"] = 0

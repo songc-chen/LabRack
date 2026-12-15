@@ -2009,3 +2009,54 @@ def test_format_reservation_time_args_immediate_and_future() -> None:
         f"StartTime={future_start.astimezone().strftime('%Y-%m-%dT%H:%M:%S')}",
         f"EndTime={future_end.astimezone().strftime('%Y-%m-%dT%H:%M:%S')}",
     ]
+
+
+def test_slurm_local_timestamps_in_shanghai(monkeypatch):
+    import time
+    from labrack.adapters.slurm_route2 import _parse_slurm_datetime
+    from labrack.services.fairshare import _format_wait_age
+    from labrack.services.fleet import FleetService
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("requires POSIX tzset")
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    time.tzset()
+    try:
+        now = datetime(2026, 12, 10, 4, 0, tzinfo=timezone.utc)
+        adapter = Route2SlurmAdapter(_route2_config(), clock=lambda: now)
+        node = _route2_config().get_node("node-1")
+        reservation = adapter._parse_reservation_line(node, "ReservationName=active StartTime=2026-12-10T11:00:00 EndTime=2026-12-10T13:00:00 Users=alice Flags=IGNORE_JOBS TRES=gres/gpu=1")
+        assert reservation.start_time == datetime(2026, 12, 10, 3, 0, tzinfo=timezone.utc)
+        assert reservation.end_time == datetime(2026, 12, 10, 5, 0, tzinfo=timezone.utc)
+        assert reservation.start_time <= now < reservation.end_time
+        assert FleetService._build_upcoming_reservations(None, [reservation], now) == []
+        job = adapter._parse_squeue_line("node-1", "1001|alice|main|normal|RUNNING|None|2|4G|01:00:00|00:30:00|2026-12-10T11:00:00|2026-12-10T11:10:00|0|1000|(null)")
+        assert job.submitted_at == datetime(2026, 12, 10, 3, 0, tzinfo=timezone.utc)
+        assert job.started_at == datetime(2026, 12, 10, 3, 10, tzinfo=timezone.utc)
+        assert _format_wait_age(now, job.submitted_at) == "1h"
+        detail = adapter._parse_scontrol_job_line_with_presence("node-1", "JobId=1001 UserId=alice(1001) Partition=main QOS=normal JobState=RUNNING SubmitTime=2026-12-10T11:00:00 StartTime=2026-12-10T11:10:00")
+        assert detail[0].submitted_at == job.submitted_at
+        assert detail[0].started_at == job.started_at
+        assert _parse_slurm_datetime("2026-12-10T11:00:00+08:00") == job.submitted_at
+        def sacct_runner(argv, _stdin):
+            return _cp(argv, stdout="1001|alice|main|normal|COMPLETED|cpu=2,mem=4G,gres/gpu=1|4G|01:00:00|00:30:00|2026-12-10T11:00:00|2026-12-10T11:10:00|/tmp/work\n")
+
+        completed = Route2SlurmAdapter(
+            _route2_config(), runner=RecordingRunner(sacct_runner), clock=lambda: now
+        ).list_completed_jobs("node-1", local_username="alice", limit=10)
+        assert completed[0].submitted_at == job.submitted_at
+        assert completed[0].started_at == job.started_at
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+@pytest.mark.parametrize("state", ["maint", "idle+maint", "mixed+maint", "allocated+maint"])
+def test_route2_sinfo_preserves_maintenance_state(state):
+    def handler(argv, _stdin):
+        if Path(argv[0]).name == "sinfo":
+            return _cp(argv, stdout=f"node-1|{state}|0/44/0/44|409600|gpu:rtx4090:2|none\n")
+        return _cp(argv, stdout="")
+
+    adapter = Route2SlurmAdapter(_route2_config(), runner=RecordingRunner(handler))
+    assert adapter.get_node("node-1").slurm_state == state

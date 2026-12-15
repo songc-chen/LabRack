@@ -2,7 +2,7 @@
 # Update a provisioned workstation or recover its existing services.
 set -euo pipefail
 umask 022
-export LC_ALL=C GIT_OPTIONAL_LOCKS=0
+export LC_ALL=C GIT_OPTIONAL_LOCKS=0 UV_NO_CONFIG=1
 
 repo=/opt/labrack
 units=/etc/systemd/system
@@ -78,6 +78,7 @@ check_role() {
 check_runtime() {
     local unit user profile pattern start
     local -a runner
+    cd "$repo" || fail "Cannot access installation directory"
     [[ ! -L "$repo/.venv" && "$base" = /* && -x "$base" && "$(realpath -e "$repo/.venv/bin/python")" == "$base" ]] ||
         fail "Interpreter differs from the approved base"
     case "$base" in /home/*|/root/*|*conda*) fail "Private interpreter" ;; esac
