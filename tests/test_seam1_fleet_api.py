@@ -836,7 +836,21 @@ def test_telemetry_tolerates_minor_rpc_and_ntp_skew_but_rejects_far_future():
 
 
 
-@pytest.mark.parametrize("state", ["maint", "idle+maint", "mixed+maint", "allocated+maint"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "maint",
+        "idle+maint",
+        "mixed+maint",
+        "allocated+maint",
+        "idle$",
+        "mixed$",
+        "allocated$",
+        "idle+maintenance+reserved",
+        "mixed+maintenance+reserved",
+        "allocated+maintenance+reserved",
+    ],
+)
 def test_maintenance_state_preserves_jobs_without_free_capacity(state):
     client, slurm, _, _ = _build_client()
     node = slurm.get_node("node-1")
@@ -847,7 +861,24 @@ def test_maintenance_state_preserves_jobs_without_free_capacity(state):
     assert "maintenance" in view["health_note"].lower()
     assert view["gpus"][0]["job_id"] == "101"
     assert view["gpus"][0]["state"] == "busy_batch"
+    assert view["gpus"][0]["owner"]["user_id"] == "alice"
+    assert view["gpus"][1]["state"] == "unknown"
     assert view["running_jobs"][0]["job_id"] == "101"
+    assert view["free_gpu_count"] == 0
+    assert view["debug_command_presets"] == []
+
+
+@pytest.mark.parametrize("state", ["down+maint", "drained+maint", "mixed$*", "down$"])
+def test_maintenance_fail_closed_for_offline_or_drained_states(state):
+    client, slurm, _, _ = _build_client()
+    node = slurm.get_node("node-1")
+    node.slurm_state = state
+    slurm.upsert_node(node)
+    view = client.get("/api/nodes/node-1").json()
+    assert view["health"] in {"offline", "unknown"}
+    assert view["health"] != "online"
+    if state.endswith("*"):
+        assert view["health"] == "offline"
     assert view["free_gpu_count"] == 0
     assert view["debug_command_presets"] == []
 

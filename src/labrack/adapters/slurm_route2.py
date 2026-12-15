@@ -2412,6 +2412,11 @@ class Route2SlurmAdapter:
             "ALL_NODES" in flags
             or "WHOLE_NODE" in flags
             or (
+                "MAINT" in flags
+                and (gpu_count is None or gpu_count == 0)
+                and not gpu_indices
+            )
+            or (
                 node_cfg.reservation_scope == "whole_node_only"
                 and not gpu_indices
             )

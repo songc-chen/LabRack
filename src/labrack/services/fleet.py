@@ -56,6 +56,7 @@ _SCHEDULABLE_STATES = {
 }
 _OFFLINE_SLURM_STATES = {"down", "down*", "unknown", "fail", "failing", "power_down"}
 _DRAINING_SLURM_STATES = {"drain", "drng", "draining", "drained"}
+_MAINTENANCE_SLURM_FLAGS = {"maint", "maintenance"}
 _MAX_TELEMETRY_FUTURE_SKEW_SECONDS = 0.5
 _DEBUG_PRESETS: Tuple[Tuple[str, int, str], ...] = (
     ("30m", 30, "00:30:00"),
@@ -376,8 +377,17 @@ class FleetService:
         state = slurm_node.slurm_state.strip().lower() if slurm_node else ""
         health_note = None
         state_parts = set(state.split("+"))
-        maintenance = "maint" in state_parts and all(
-            part in _SCHEDULABLE_STATES or part == "maint" for part in state_parts
+        maintenance = (
+            (state.endswith("$") and state[:-1] in _SCHEDULABLE_STATES)
+            or (
+                bool(state_parts & _MAINTENANCE_SLURM_FLAGS)
+                and all(
+                    part in _SCHEDULABLE_STATES
+                    or part in _MAINTENANCE_SLURM_FLAGS
+                    or part == "reserved"
+                    for part in state_parts
+                )
+            )
         )
         if slurm_node is None or slurm_node.node_id != node_cfg.node_id:
             health, health_note = "offline", "Scheduler status unavailable."

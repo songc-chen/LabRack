@@ -2051,12 +2051,64 @@ def test_slurm_local_timestamps_in_shanghai(monkeypatch):
         time.tzset()
 
 
-@pytest.mark.parametrize("state", ["maint", "idle+maint", "mixed+maint", "allocated+maint"])
-def test_route2_sinfo_preserves_maintenance_state(state):
+@pytest.mark.parametrize(
+    "raw_state",
+    [
+        "maint",
+        "idle+maint",
+        "mixed+maint",
+        "allocated+maint",
+        "idle$",
+        "mixed$",
+        "allocated$",
+        "IDLE+MAINTENANCE+RESERVED",
+        "MIXED+MAINTENANCE+RESERVED",
+        "ALLOCATED+MAINTENANCE+RESERVED",
+    ],
+)
+def test_route2_sinfo_preserves_maintenance_state(raw_state):
     def handler(argv, _stdin):
         if Path(argv[0]).name == "sinfo":
-            return _cp(argv, stdout=f"node-1|{state}|0/44/0/44|409600|gpu:rtx4090:2|none\n")
+            return _cp(argv, stdout=f"node-1|{raw_state}|0/44/0/44|409600|gpu:rtx4090:2|none\n")
         return _cp(argv, stdout="")
 
     adapter = Route2SlurmAdapter(_route2_config(), runner=RecordingRunner(handler))
-    assert adapter.get_node("node-1").slurm_state == state
+    assert adapter.get_node("node-1").slurm_state == raw_state.lower()
+
+
+def test_route2_maint_reservation_without_gpu_tres_parses_as_whole_node():
+    config = _route2_config()
+    node_cfg = config.get_node("node-3")
+    assert node_cfg is not None and node_cfg.gpu_count == 4
+
+    def handler(argv, _stdin):
+        if Path(argv[0]).name == "scontrol" and argv[1:3] == ["show", "reservation"]:
+            return _cp(
+                argv,
+                stdout=(
+                    "ReservationName=maint-window "
+                    "StartTime=2026-12-10T02:00:00 EndTime=2026-12-11T02:00:00 "
+                    "Users=root Flags=MAINT,IGNORE_JOBS,SPEC_NODES TRES=cpu=48 "
+                    "Comment=PlannedMaintenance\n"
+                ),
+            )
+        return _cp(argv, stdout="")
+
+    adapter = Route2SlurmAdapter(config, runner=RecordingRunner(handler))
+    reservations = adapter.list_reservations("node-3")
+    assert len(reservations) == 1
+    res = reservations[0]
+    assert res.whole_node is True
+    assert res.gpu_count == node_cfg.gpu_count
+    assert res.gpu_indices == list(range(node_cfg.gpu_count))
+
+    # Explicit GPU TRES on a MAINT reservation still respects partial-GPU scope.
+    partial = adapter._parse_reservation_line(
+        node_cfg,
+        "ReservationName=maint-gpu0 StartTime=2026-12-10T02:00:00 EndTime=2026-12-11T02:00:00 "
+        "Users=root Flags=MAINT,IGNORE_JOBS TRES=gres/gpu=1(IDX:0)",
+    )
+    assert partial is not None
+    assert partial.whole_node is False
+    assert partial.gpu_count == 1
+    assert partial.gpu_indices == [0]
