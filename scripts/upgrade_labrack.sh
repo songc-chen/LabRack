@@ -192,7 +192,7 @@ upgrade() (
     check_bundle
     if [[ "$current" != "$revision" ]]; then
         source=$(mktemp -d)
-        trap 'rm -rf -- "$source"' EXIT
+        # Leave the archive for inspection. Never recursively clean up from this runner.
         git -C "$repo" archive "$revision" | tar -x -C "$source"
     fi
     [[ ! -L "$source/frontend" && ! -L "$source/frontend/dist" ]] || fail "Linked candidate destination"

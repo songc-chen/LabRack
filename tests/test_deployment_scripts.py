@@ -809,6 +809,37 @@ git -C "$app" checkout -q -B main HEAD~
 
 
 @requires_bash
+@pytest.mark.parametrize("reject", [True, False])
+def test_upgrade_candidate_exit_preserves_repository(reject: bool) -> None:
+    setup = """
+# Replace deletion with a trace, including any runner trap inherited at exit.
+rm() { printf 'DELETE ATTEMPT %s\n' "$*" >&3; }
+command() {
+    if [[ ${1:-} == rm ]]; then rm "${@:2}"; else builtin command "$@"; fi
+}
+export TMPDIR="$root"
+echo keep > "$app/.venv/repo-sentinel"
+source=$app
+trap 'rc=$?; [[ $(cat "$app/.venv/repo-sentinel") == keep ]] || exit 97; echo "REPO SENTINEL PRESENT"; exit "$rc"' EXIT
+echo candidate > "$app/release"
+git -C "$app" add release
+git -C "$app" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgSign=false commit -qm candidate
+sha=$(git -C "$app" rev-parse HEAD)
+git -C "$app" checkout -q -B main HEAD~
+"""
+    if reject:
+        setup += "\nfake_plan='Would uninstall 1 package'\n"
+    result = _upgrade_sandbox(setup, mode="--dry-run" if reject else "")
+    assert "DELETE ATTEMPT" not in result.stdout
+    assert "REPO SENTINEL PRESENT" in result.stdout
+    assert (result.returncode != 0) == reject, result.stderr
+    if reject:
+        assert "Review environment rebuild or package removal" in result.stderr
+    else:
+        assert "CALL systemctl restart labrack-agent.service" in result.stdout
+
+
+@requires_bash
 def test_recovery_preview_checks_without_mutating() -> None:
     result = _upgrade_sandbox(mode="--restore-services --dry-run")
     assert result.returncode == 0, result.stderr
