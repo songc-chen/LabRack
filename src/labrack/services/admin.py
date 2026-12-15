@@ -566,6 +566,8 @@ class AdminService:
             decision.start_time if decision and decision.start_time else None
         ) or record.start_time or now
         start_time = _ensure_utc(start_raw)
+        if start_time < now:
+            start_time = now
         end_time = start_time + timedelta(hours=duration_hours)
 
         local_usernames: List[str] = []

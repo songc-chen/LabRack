@@ -684,6 +684,76 @@ def test_build_slurm_2311_dry_run_and_skip_slurm_apt() -> None:
     assert smoke_bad.returncode == 2
 
 
+def _upgrade_sandbox(args: str, setup: str = "") -> subprocess.CompletedProcess[str]:
+    # Redirect every host path to a disposable tree and stub privileged commands.
+    script = (SCRIPTS_DIR / "upgrade_labrack.sh").read_text(encoding="utf-8")
+    script = script.replace("$EUID == 0", "1 == 1")
+    for prefix in ("/opt/", "/etc/", "/var/", "/run/", "/usr/", " /lib/"):
+        script = script.replace(prefix, (" " if prefix.startswith(" ") else "") + "$root" + prefix.strip())
+    template = shlex.quote(_to_bash_path(SCRIPTS_DIR / "setup_pilot_node.sh"))
+    return _run_bash(
+        f"""
+set -eu
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+cd "$root"
+mkdir -p opt/labrack/scripts etc/systemd/system etc/slurm etc/labrack var/lib/mysql var/lib/labrack dist
+cp {template} opt/labrack/scripts/
+touch dist/index.html
+systemctl() {{ echo "systemctl $*"; [[ "$*" != "start ${{failed:-}}" ]]; }}
+sinfo() {{ echo "sinfo"; }}
+install() {{ if [[ "$7" == /dev/stdin ]]; then cat > "$8"; fi; }}
+git() {{
+    if [[ "$3" == branch ]]; then echo main; fi
+    if [[ "$3" == diff && "$4" == --quiet ]]; then return "${{dirty:-0}}"; fi
+}}
+uv() {{ :; }}
+rsync() {{ :; }}
+{setup}
+set -- {args}
+{script}
+grep -q 'Before=slurmd.service' etc/systemd/system/labrack-gpu-perms.service
+"""
+    )
+
+
+@requires_bash
+@pytest.mark.parametrize("helper", [True, False])
+def test_upgrade_and_restore_service_scope(helper: bool) -> None:
+    setup = "touch etc/systemd/system/labrack-helper.service" if helper else ""
+    apps = ["labrack-agent.service"] + (["labrack-helper.service"] if helper else [])
+    online = _upgrade_sandbox("--dist dist", setup)
+    assert online.returncode == 0, online.stderr
+    assert "restore --worktree -- uv.lock" in online.stdout
+    assert "pull --ff-only origin main" in online.stdout
+    assert "sync --frozen --extra route2 --inexact" in online.stdout
+    assert "--chown=root:root --chmod=D755,F644" in online.stdout.replace("\\,", ",")
+    assert "slurm" not in online.stdout and "mariadb" not in online.stdout
+    assert [line.split()[-1] for line in online.stdout.splitlines()
+            if line.startswith("systemctl restart ")] == ["labrack-gpu-perms.service", *apps]
+
+    recovery = _upgrade_sandbox("--restore-services", setup)
+    assert recovery.returncode == 0, recovery.stderr
+    assert "git " not in recovery.stdout and "rsync " not in recovery.stdout
+    assert [line.split()[-1] for line in recovery.stdout.splitlines()
+            if line.startswith("systemctl start ")] == [
+        "mariadb", "slurmdbd", "slurmctld", "labrack-gpu-perms.service", "slurmd", *apps
+    ]
+    assert recovery.stdout.endswith("sinfo\n")
+
+
+@requires_bash
+def test_upgrade_stops_before_unsafe_changes() -> None:
+    for setup in ("dirty=1", "mv dist/index.html dist/file; ln -s file dist/index.html"):
+        result = _upgrade_sandbox("--dist dist", setup)
+        assert result.returncode != 0
+        assert "restore --worktree" not in result.stdout
+    missing = _upgrade_sandbox("--restore-services", "rmdir var/lib/mysql")
+    assert missing.returncode != 0 and "systemctl" not in missing.stdout
+    failed = _upgrade_sandbox("--restore-services", "failed=slurmdbd")
+    assert failed.returncode != 0 and "slurmctld" not in failed.stdout
+
+
 def test_fake_slurm_demo_rejects_missing_sentinel_paths() -> None:
     from labrack.adapters.fake_slurm import FakeSlurmAdapter
 

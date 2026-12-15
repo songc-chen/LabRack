@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import posixpath
 import secrets
@@ -22,7 +23,7 @@ import socket
 import struct
 import subprocess
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -69,6 +70,49 @@ ALLOWED_QOS = {"dev", "normal", "long", "priority"}
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def format_reservation_time_args(
+    start_time: datetime,
+    end_time: datetime,
+    *,
+    now: Optional[datetime] = None,
+) -> List[str]:
+    """Build scontrol reservation time arguments in the node's local timezone.
+
+    Uses ``StartTime=now`` + ``Duration=<minutes>`` when ``start_time`` is immediate
+    (or within 5 seconds of ``now``) to avoid UTC/local mismatches and RPC lag.
+    """
+    start_utc = (
+        start_time.astimezone(timezone.utc)
+        if start_time.tzinfo
+        else start_time.replace(tzinfo=timezone.utc)
+    )
+    end_utc = (
+        end_time.astimezone(timezone.utc)
+        if end_time.tzinfo
+        else end_time.replace(tzinfo=timezone.utc)
+    )
+    now_utc = (
+        _utc_now()
+        if now is None
+        else (
+            now.astimezone(timezone.utc)
+            if now.tzinfo
+            else now.replace(tzinfo=timezone.utc)
+        )
+    )
+    if start_utc <= now_utc + timedelta(seconds=5):
+        duration_minutes = max(
+            1, math.ceil((end_utc - start_utc).total_seconds() / 60)
+        )
+        return ["StartTime=now", f"Duration={duration_minutes}"]
+    start_local = start_utc.astimezone()
+    end_local = end_utc.astimezone()
+    return [
+        f"StartTime={start_local.strftime('%Y-%m-%dT%H:%M:%S')}",
+        f"EndTime={end_local.strftime('%Y-%m-%dT%H:%M:%S')}",
+    ]
 
 
 def is_absolute_path(path: str) -> bool:
@@ -972,24 +1016,12 @@ def create_node_agent_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        start_utc = (
-            req.start_time.astimezone(timezone.utc)
-            if req.start_time.tzinfo
-            else req.start_time.replace(tzinfo=timezone.utc)
-        )
-        end_utc = (
-            req.end_time.astimezone(timezone.utc)
-            if req.end_time.tzinfo
-            else req.end_time.replace(tzinfo=timezone.utc)
-        )
-
         argv = [
             bin_path("scontrol"),
             "create",
             "reservation",
             f"ReservationName={res_name}",
-            f"StartTime={start_utc.strftime('%Y-%m-%dT%H:%M:%S')}",
-            f"EndTime={end_utc.strftime('%Y-%m-%dT%H:%M:%S')}",
+            *format_reservation_time_args(req.start_time, req.end_time),
             f"Users={','.join(users)}",
             f"Nodes={slurm_node}",
             "Flags=IGNORE_JOBS",

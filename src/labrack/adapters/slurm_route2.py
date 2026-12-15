@@ -35,6 +35,7 @@ from labrack.models import (
 )
 from labrack.node_agent import (
     ALLOWED_QOS,
+    format_reservation_time_args,
     format_slurm_minutes,
     is_absolute_path,
     validate_command,
@@ -1821,8 +1822,7 @@ class Route2SlurmAdapter:
             "create",
             "reservation",
             f"ReservationName={res_name}",
-            f"StartTime={start_utc.strftime('%Y-%m-%dT%H:%M:%S')}",
-            f"EndTime={end_utc.strftime('%Y-%m-%dT%H:%M:%S')}",
+            *format_reservation_time_args(start_utc, end_utc, now=self._clock()),
             f"Users={','.join(users)}",
             f"Nodes={slurm_node}",
             "Flags=IGNORE_JOBS",

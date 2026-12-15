@@ -351,7 +351,8 @@ fi
 # ---------------------------------------------------------------------------
 # Test 12: cgroup job accounting (sacct records non-zero TotalCPU & MaxRSS)
 # ---------------------------------------------------------------------------
-if scontrol show config 2>/dev/null | grep -Eq 'JobAcctGatherType[[:space:]]*=[[:space:]]*jobacct_gather/cgroup'; then
+SLURM_CFG="$(scontrol show config 2>/dev/null || true)"
+if grep -Eq 'JobAcctGatherType[[:space:]]*=[[:space:]]*jobacct_gather/cgroup' <<< "${SLURM_CFG}"; then
     ACCT_JID="$(sbatch --parsable --qos=normal --cpus-per-task=1 --mem=512M --time=00:02:00 \
         --output=/dev/null \
         --wrap='python3 -c "import time; b=bytearray(64*1024*1024); b[0]=1; b[-1]=1; t=time.time(); s=0

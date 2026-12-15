@@ -1988,3 +1988,24 @@ def test_route2_sinfo_deduplicates_multi_partition_single_node() -> None:
     assert node.slurm_state == "idle"
     assert node.gpus_total == 3
     assert node.cpus_total == 28
+
+
+def test_format_reservation_time_args_immediate_and_future() -> None:
+    from labrack.node_agent import format_reservation_time_args
+
+    now = datetime(2026, 12, 15, 2, 16, 0, tzinfo=timezone.utc)
+    # Immediate (start <= now + 5s) uses StartTime=now + Duration=<minutes>
+    assert format_reservation_time_args(
+        now, now + timedelta(hours=168), now=now
+    ) == ["StartTime=now", "Duration=10080"]
+    assert format_reservation_time_args(
+        now - timedelta(minutes=30), now + timedelta(hours=24), now=now
+    ) == ["StartTime=now", "Duration=1470"]
+
+    # Future reservation formats in host local timezone for scontrol
+    future_start = now + timedelta(hours=2)
+    future_end = future_start + timedelta(hours=4)
+    assert format_reservation_time_args(future_start, future_end, now=now) == [
+        f"StartTime={future_start.astimezone().strftime('%Y-%m-%dT%H:%M:%S')}",
+        f"EndTime={future_end.astimezone().strftime('%Y-%m-%dT%H:%M:%S')}",
+    ]
