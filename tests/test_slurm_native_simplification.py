@@ -483,6 +483,7 @@ def test_jobs_service_keeps_omitted_fields_unset_and_preserves_explicit_template
             JobSubmitRequest(
                 node_id="node-2",
                 gpu_count=2,
+                walltime_minutes=30,
                 work_dir="/home/bob_lab/work",
                 command="python train.py",
             ),
@@ -500,6 +501,7 @@ def test_jobs_service_keeps_omitted_fields_unset_and_preserves_explicit_template
             JobSubmitRequest(
                 node_id="node-2",
                 gpu_count=0,
+                walltime_minutes=30,
                 work_dir="/home/bob_lab/work",
                 command="python prep.py",
             ),
@@ -518,6 +520,7 @@ def test_jobs_service_keeps_omitted_fields_unset_and_preserves_explicit_template
                 gpu_count=1,
                 cpus=10,
                 mem_gb=64.0,
+                walltime_minutes=30,
                 work_dir="/home/bob_lab/work",
                 command="python custom.py",
             ),
@@ -788,92 +791,6 @@ def test_partial_and_whole_node_reservation_approval_notification_copy(
 # ---------------------------------------------------------------------------
 
 
-def test_cli_dev_lease_limit_uses_configured_policy_on_dry_run_and_live(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("LABRACK_LOCAL_NODE", "node-2")
-    monkeypatch.setenv("LABGPU_CONFIG_DIR", str(tmp_path / "cfg"))
-    cfg = load_config(EXAMPLE_CONFIG_PATH)
-    cfg.policy.dev_qos_max_walltime_minutes = 90
-    clock = MutableClock()
-    store = OperationalStore(tmp_path / "dev_limit.db", clock=clock)
-    try:
-        slurm = FakeSlurmAdapter(
-            nodes=[
-                RawSlurmNode(
-                    node_id="node-2",
-                    slurm_state="idle",
-                    cpus_total=30,
-                    cpus_allocated=0,
-                    mem_total_gb=480.0,
-                    mem_allocated_gb=0.0,
-                    gpus_total=3,
-                    gpus_allocated=0,
-                )
-            ],
-            clock=clock,
-        )
-        telemetry = FakeTelemetryAdapter(
-            snapshots=[_fresh_telemetry("node-2", clock.current, gpu_count=3)]
-        )
-        app = create_app(
-            config=cfg,
-            slurm=slurm,
-            telemetry=telemetry,
-            notifier=InMemoryPrivateNotifier(),
-            clock=clock,
-            store=store,
-            static_dir=None,
-        )
-
-        def _make_client(_u: Optional[str], _t: Optional[str]) -> LabApiClient:
-            return LabApiClient(base_url="http://testserver", app=app)
-
-        invoked: List[List[str]] = []
-
-        def _fake_runner(argv: List[str]) -> int:
-            invoked.append(argv)
-            return 0
-
-        # At limit (90m): passes on both --dry-run and live path
-        out_ok, err_ok = io.StringIO(), io.StringIO()
-        rc_ok_dry = lab_cli_main(
-            ["dev", "--node", "node-2", "--time", "90m", "--dry-run"],
-            client_factory=_make_client,
-            subprocess_runner=_fake_runner,
-            stdout=out_ok,
-            stderr=err_ok,
-        )
-        assert rc_ok_dry == 0, err_ok.getvalue()
-        assert "--time=01:30:00" in out_ok.getvalue()
-
-        rc_ok_live = lab_cli_main(
-            ["dev", "--node", "node-2", "--time", "90m"],
-            client_factory=_make_client,
-            subprocess_runner=_fake_runner,
-            stdout=io.StringIO(),
-            stderr=io.StringIO(),
-        )
-        assert rc_ok_live == 0
-        assert len(invoked) == 1
-
-        # One minute over (91m): rejected on BOTH --dry-run and live path
-        for extra_flags in (["--dry-run"], []):
-            err_over = io.StringIO()
-            rc_over = lab_cli_main(
-                ["dev", "--node", "node-2", "--time", "91m", *extra_flags],
-                client_factory=_make_client,
-                subprocess_runner=_fake_runner,
-                stdout=io.StringIO(),
-                stderr=err_over,
-            )
-            assert rc_over != 0
-            assert "90m" in err_over.getvalue()
-        assert len(invoked) == 1
-    finally:
-        store.close()
-
-
 def test_submit_adapter_error_translation_and_status_code_separation(
     tmp_path: Path,
 ) -> None:
@@ -1128,6 +1045,7 @@ def test_same_pool_queue_ranking_across_fleet_detail_my_jobs_submit_and_handover
             JobSubmitRequest(
                 node_id="node-2",
                 gpu_count=1,
+                walltime_minutes=30,
                 work_dir="/home/bob_lab/work",
                 command="python gpu3.py",
             ),
@@ -1140,6 +1058,7 @@ def test_same_pool_queue_ranking_across_fleet_detail_my_jobs_submit_and_handover
             JobSubmitRequest(
                 node_id="node-2",
                 gpu_count=0,
+                walltime_minutes=30,
                 work_dir="/home/bob_lab/work",
                 command="python cpu3.py",
             ),

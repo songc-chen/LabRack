@@ -15,9 +15,12 @@ import {
   X,
 } from "lucide-react";
 import { ApiError, exchangePairingCode, fetchAuthMe } from "@/api/client";
+import { writeLease } from "@/api/leaseClient";
+import { leaseCopy } from "@/i18n/leases";
 import {
   rerunJobTemplate,
   submitJob,
+  formatJobError,
   type JobRerunPayload,
   type JobTemplateView,
 } from "@/api/jobsClient";
@@ -46,10 +49,10 @@ export interface LaunchJobModalProps {
   onClose: () => void;
   isAuthenticated?: boolean;
   onJobSubmitted?: () => void;
+  onViewLease?: () => void;
   onViewSubmittedJob?: (nodeId: string, jobId: string) => void;
 }
 
-const DEV_DURATION_MINUTES = [30, 60, 120] as const;
 const BATCH_DURATION_MINUTES = [240, 720, 1440, 4320] as const;
 const CPU_DURATION_MINUTES = [60, 240, 720, 1440] as const;
 
@@ -83,6 +86,7 @@ export function LaunchJobModal({
   isAuthenticated: authProp,
   onJobSubmitted,
   onViewSubmittedJob,
+  onViewLease,
 }: LaunchJobModalProps) {
   const isRerunMode = Boolean(rerunTemplate);
   const availableNodes = useMemo(
@@ -97,14 +101,12 @@ export function LaunchJobModal({
     rerunTemplate ? "batch" : initialMode,
   );
   const [gpuCount, setGpuCount] = useState<number>(
-    rerunTemplate ? rerunTemplate.gpu_count : 1,
+    rerunTemplate ? rerunTemplate.gpu_count : -1,
   );
   const [walltimeMinutes, setWalltimeMinutes] = useState<number>(
     rerunTemplate
       ? rerunTemplate.walltime_minutes
-      : initialMode === "dev"
-        ? 60
-        : 720,
+      : 0,
   );
   const [workDir, setWorkDir] = useState<string>(
     rerunTemplate?.work_dir ?? "",
@@ -134,6 +136,12 @@ export function LaunchJobModal({
   const [detectedAuth, setDetectedAuth] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [leaseSubmitted, setLeaseSubmitted] = useState(false);
+  const [leaseReason, setLeaseReason] = useState("");
+  const [leaseStart, setLeaseStart] = useState("");
+  const [jupyter, setJupyter] = useState(true);
+  const [warning, setWarning] = useState<string | null>(null);
+  const lease = leaseCopy(dict);
   const [submittedJob, setSubmittedJob] = useState<{
     jobId: string;
     nodeId: string;
@@ -161,7 +169,6 @@ export function LaunchJobModal({
   }, [isRerunMode, availableNodes, selectedNodeId, node]);
 
   const activeNodeId = activeNode?.node_id ?? null;
-  const activeNodeGpuCount = activeNode?.gpu_count ?? null;
   const propNodeId = node?.node_id ?? null;
   const rerunTemplateKey = rerunTemplate
     ? `${rerunTemplate.template_id}:${rerunTemplate.updated_at}`
@@ -174,12 +181,11 @@ export function LaunchJobModal({
         node ??
         availableNodes[0] ??
         null;
-      const maxGpus = target ? target.gpu_count : rerunTemplate.gpu_count;
       const hasScript = Boolean(rerunTemplate.script_path?.trim());
 
       setSelectedNodeId(target?.node_id ?? rerunTemplate.node_id);
       setMode("batch");
-      setGpuCount(Math.min(Math.max(0, rerunTemplate.gpu_count), maxGpus));
+      setGpuCount(rerunTemplate.gpu_count);
       setWalltimeMinutes(rerunTemplate.walltime_minutes);
       setWorkDir(rerunTemplate.work_dir);
       setExecMode(hasScript ? "script" : "command");
@@ -198,7 +204,13 @@ export function LaunchJobModal({
     if (!propNodeId) return;
     setSelectedNodeId(propNodeId);
     setMode(initialMode);
-    setWalltimeMinutes(initialMode === "dev" ? 60 : 720);
+    setGpuCount(-1);
+    setWalltimeMinutes(0);
+    setLeaseSubmitted(false);
+    setLeaseReason("");
+    setLeaseStart("");
+    setJupyter(true);
+    setWarning(null);
     setExecMode("script");
     setSubmitError(null);
     setSubmittedJob(null);
@@ -208,10 +220,6 @@ export function LaunchJobModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [propNodeId, initialMode, rerunTemplateKey]);
 
-  useEffect(() => {
-    if (activeNodeGpuCount === null) return;
-    setGpuCount((prev) => Math.min(Math.max(0, prev), activeNodeGpuCount));
-  }, [activeNodeGpuCount]);
 
   useEffect(() => {
     if (!activeNodeId || authProp !== undefined) return;
@@ -223,14 +231,13 @@ export function LaunchJobModal({
   const cpuPartition = activeNode?.cpu_partition || "cpu";
   const maxCpuWalltimeMin = activeNode?.cpu_partition_max_walltime_minutes || 1440;
 
-  const isCpuOnly = mode === "batch" && gpuCount === 0;
-  const effectiveGpus = mode === "dev" ? 1 : gpuCount;
+  const isCpuOnly = gpuCount === 0;
+  const effectiveGpus = Math.max(0, gpuCount);
+  const approvalRequired = mode === "dev" && (gpuCount > 1 || walltimeMinutes > 120);
 
   const availableDurationMinutes = useMemo(() => {
     let base: number[];
-    if (mode === "dev") {
-      base = [...DEV_DURATION_MINUTES];
-    } else if (isCpuOnly) {
+    if (isCpuOnly) {
       const filtered = CPU_DURATION_MINUTES.filter((m) => m <= maxCpuWalltimeMin);
       base = filtered.length > 0 ? [...filtered] : [60];
     } else {
@@ -245,7 +252,7 @@ export function LaunchJobModal({
       base = [...base, rerunTemplate.walltime_minutes].sort((a, b) => a - b);
     }
     return base;
-  }, [mode, isCpuOnly, maxCpuWalltimeMin, rerunTemplate]);
+  }, [isCpuOnly, maxCpuWalltimeMin, rerunTemplate]);
 
   if (!activeNode) return null;
 
@@ -300,13 +307,15 @@ export function LaunchJobModal({
       ? parsedMem
       : defaultMemGb;
 
-  const effectiveWalltimeMinutes = availableDurationMinutes.includes(
-    walltimeMinutes,
-  )
-    ? walltimeMinutes
-    : availableDurationMinutes[
-        Math.min(1, availableDurationMinutes.length - 1)
-      ];
+  const effectiveWalltimeMinutes = walltimeMinutes;
+  const resourcesSelected =
+    gpuCount >= 0 && gpuCount <= activeNode.gpu_count &&
+    (mode === "dev"
+      ? Number.isInteger(walltimeMinutes) && walltimeMinutes > 0 && walltimeMinutes <= 10080
+      : availableDurationMinutes.includes(walltimeMinutes)) &&
+    (!isCpuOnly || walltimeMinutes <= maxCpuWalltimeMin);
+  const canSubmitLease = resourcesSelected && !leaseSubmitted &&
+    (!approvalRequired || Boolean(leaseReason.trim()));
   const effectiveWalltimeLabel = formatDurationToken(effectiveWalltimeMinutes);
   const effectiveSlurmTime = toSlurmTimeFromMinutes(effectiveWalltimeMinutes);
 
@@ -324,7 +333,7 @@ export function LaunchJobModal({
       : trimmedScript || trimmedArgs || "python train.py";
 
   const cpuFlag =
-    cpusOverride.trim() || isCpuOnly ? ` --cpus ${effectiveCpus}` : "";
+    cpusOverride.trim() ? ` --cpus ${effectiveCpus}` : "";
   const memFlag = memOverride.trim() ? ` --mem ${effectiveMemGb}` : "";
   const cwdLabFlag = trimmedWorkDir
     ? ` --cwd ${shellQuoteIfNeeded(trimmedWorkDir)}`
@@ -335,7 +344,7 @@ export function LaunchJobModal({
 
   const labCmd =
     mode === "dev"
-      ? `lab dev --node ${activeNode.node_id} --gpus 1 --time ${effectiveWalltimeLabel}${cpuFlag}${memFlag}`
+      ? `lab dev --node ${activeNode.node_id} --gpus ${effectiveGpus} --time ${effectiveWalltimeLabel}${cpuFlag}${memFlag}${jupyter ? "" : " --no-jupyter"}${approvalRequired && leaseReason.trim() ? ` --reason ${shellQuoteIfNeeded(leaseReason.trim())}` : ""}${approvalRequired && leaseStart ? ` --earliest-start ${new Date(leaseStart).toISOString()}` : ""}`
       : isRerunMode
         ? execMode === "script" && trimmedScript
           ? `lab run --node ${activeNode.node_id} --gpus ${effectiveGpus} --time ${effectiveWalltimeLabel}${cpuFlag}${memFlag}${cwdLabFlag} --script ${shellQuoteIfNeeded(trimmedScript)}`
@@ -352,7 +361,7 @@ export function LaunchJobModal({
         : `sbatch --qos=normal --gres=gpu:${effectiveGpus} --cpus-per-task=${effectiveCpus} --mem=${formatGbCompact(effectiveMemGb)}G --time=${effectiveSlurmTime}${chdirSlurmFlag} --wrap="${previewCommand}"`;
 
   const showQueueNotice =
-    mode === "batch" &&
+    gpuCount >= 0 &&
     effectiveGpus > 0 &&
     activeNode.health === "online" &&
     effectiveGpus > activeNode.free_gpu_count;
@@ -373,6 +382,7 @@ export function LaunchJobModal({
   ];
 
   const handleCopy = async (kind: "lab" | "slurm", text: string) => {
+    if (!resourcesSelected || (mode === "dev" && !canSubmitLease)) return;
     const ok = await copyToClipboard(text);
     if (!ok) return;
     setCopiedTarget(kind);
@@ -426,6 +436,44 @@ export function LaunchJobModal({
   const handleWebSubmit = async () => {
     setSubmitError(null);
     setSubmittedJob(null);
+    setWarning(null);
+
+    if (mode === "dev") {
+      if (!canSubmitLease) return;
+      if ((parsedCpus !== null && (!Number.isInteger(parsedCpus) || parsedCpus < 1)) ||
+          (parsedMem !== null && (!Number.isFinite(parsedMem) || parsedMem <= 0))) {
+        setSubmitError(lease.invalid);
+        return;
+      }
+      setSubmitting(true);
+      try {
+        await writeLease({
+          node_id: activeNode.node_id,
+          gpu_count: gpuCount,
+          cpu_only: isCpuOnly,
+          duration_minutes: walltimeMinutes,
+          jupyter,
+          ...(parsedCpus !== null && { cpus: parsedCpus }),
+          ...(parsedMem !== null && { mem_gb: parsedMem }),
+          ...(approvalRequired && {
+            reason: leaseReason.trim(),
+            ...(leaseStart && { earliest_start: new Date(leaseStart).toISOString() }),
+          }),
+        });
+        setLeaseSubmitted(true);
+        onJobSubmitted?.();
+      } catch (err) {
+        setSubmitError(formatJobError(err, lease.failure));
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    if (!resourcesSelected) {
+      setSubmitError(dict.launchChooseResources);
+      return;
+    }
 
     if (!trimmedWorkDir) {
       setSubmitError(dict.launchWorkDirRequired);
@@ -508,6 +556,7 @@ export function LaunchJobModal({
           rerunTemplate.template_id,
           hasOverrides ? overrides : undefined,
         );
+        setWarning(res.warning ?? null);
         setSubmittedJob({
           jobId: res.job.job_id,
           nodeId: res.job.node_id,
@@ -522,7 +571,7 @@ export function LaunchJobModal({
         onJobSubmitted?.();
       } catch (err) {
         setSubmitError(
-          err instanceof Error ? err.message : dict.launchRerunSubmitFailed,
+          formatJobError(err, dict.launchRerunSubmitFailed),
         );
       } finally {
         setSubmitting(false);
@@ -541,7 +590,7 @@ export function LaunchJobModal({
         node_id: activeNode.node_id,
         qos: "normal",
         gpu_count: effectiveGpus,
-        cpus: isCpuOnly ? effectiveCpus : parsedCpus,
+        cpus: parsedCpus,
         // For CPU-only without explicit RAM override, omit mem_gb so Slurm DefMemPerCPU governs.
         mem_gb: parsedMem,
         walltime_minutes: effectiveWalltimeMinutes,
@@ -550,6 +599,7 @@ export function LaunchJobModal({
         args: trimmedArgs || null,
         partition: isCpuOnly ? cpuPartition : null,
       });
+      setWarning(res.warning ?? null);
       setSubmittedJob({
         jobId: res.job.job_id,
         nodeId: res.job.node_id,
@@ -564,7 +614,7 @@ export function LaunchJobModal({
       onJobSubmitted?.();
     } catch (err) {
       setSubmitError(
-        err instanceof Error ? err.message : dict.launchSubmitFailed,
+        formatJobError(err, dict.launchSubmitFailed),
       );
     } finally {
       setSubmitting(false);
@@ -624,13 +674,13 @@ export function LaunchJobModal({
                 value={mode}
                 onChange={(next) => {
                   setMode(next);
-                  setWalltimeMinutes(next === "dev" ? 60 : 720);
+                  setWalltimeMinutes(0);
                   setSubmitError(null);
                 }}
                 ariaLabel="Launch mode"
                 options={[
                   { value: "batch", label: dict.launchModeBatch },
-                  { value: "dev", label: dict.launchModeDev },
+                  { value: "dev", label: lease.interactive },
                 ]}
               />
             </div>
@@ -676,7 +726,6 @@ export function LaunchJobModal({
               mode === "batch" ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1",
             )}
           >
-            {mode === "batch" && (
               <div className="flex flex-col gap-1.5">
                 <span className="text-[12.5px] font-semibold text-text-secondary">
                   {dict.launchGpuCount}
@@ -689,8 +738,14 @@ export function LaunchJobModal({
                   options={gpuOptions}
                 />
               </div>
-            )}
 
+            {mode === "dev" ? (
+              <label className="grid gap-1 text-[12.5px] font-semibold text-text-secondary">
+                {lease.duration}
+                <Input type="number" min={1} max={isCpuOnly ? maxCpuWalltimeMin : 10080}
+                  value={walltimeMinutes || ""} onChange={(event) => setWalltimeMinutes(Number(event.target.value))} />
+              </label>
+            ) : (
             <div className="flex flex-col gap-1.5">
               <span className="text-[12.5px] font-semibold text-text-secondary">
                 {dict.launchWalltime}
@@ -706,7 +761,23 @@ export function LaunchJobModal({
                 }))}
               />
             </div>
+            )}
           </div>
+
+          {mode === "dev" && (
+            <div className="grid gap-3 text-[13px]">
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={jupyter} onChange={(event) => setJupyter(event.target.checked)} />
+                {lease.jupyter}
+              </label>
+              {approvalRequired && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="grid gap-1">{lease.reason}<Input required value={leaseReason} onChange={(event) => setLeaseReason(event.target.value)} /></label>
+                  <label className="grid min-w-0 gap-1">{lease.start}<Input type="datetime-local" value={leaseStart} onChange={(event) => setLeaseStart(event.target.value)} /><span className="text-text-tertiary">{!leaseStart && lease.immediate}</span></label>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Snapshot queue notice when requested GPUs exceed currently free GPUs */}
           {showQueueNotice && (
@@ -743,7 +814,7 @@ export function LaunchJobModal({
               <strong className="text-[12.5px]">
                 {isCpuOnly ? dict.launchQuotaCpuOnlyHeading : dict.launchQuotaHeading}
               </strong>
-              {!isCpuOnly && !isRerunMode && (
+              {mode === "batch" && !isCpuOnly && !isRerunMode && (
                 <button
                   type="button"
                   className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[12px] font-semibold text-tone-blue hover:opacity-80"
@@ -782,7 +853,7 @@ export function LaunchJobModal({
                 )}
               </span>
             )}
-            <span className="font-medium">
+            {gpuCount >= 0 && <span className="font-medium">
               {isCpuOnly
                 ? dict.launchQuotaSelectedCpuOnly(
                     effectiveCpus,
@@ -794,11 +865,11 @@ export function LaunchJobModal({
                     effectiveCpus,
                     effectiveMemGb,
                   )}
-            </span>
+            </span>}
           </div>
 
           {/* CPU / RAM inputs: always visible for CPU-only or rerun edit, collapsible for GPU launch */}
-          {(isCpuOnly || isRerunMode || showQuotaOverrides) && (
+          {(mode === "dev" || isCpuOnly || isRerunMode || showQuotaOverrides) && (
             <div className="grid grid-cols-2 gap-3">
               <label className="flex flex-col gap-1.5">
                 <span className="text-[12.5px] font-semibold text-text-secondary">
@@ -814,7 +885,7 @@ export function LaunchJobModal({
                   }
                   className="tabular-nums"
                   value={cpusOverride}
-                  placeholder={String(defaultCpus)}
+                  placeholder={gpuCount >= 0 ? String(defaultCpus) : undefined}
                   onChange={(e) => setCpusOverride(e.target.value)}
                 />
               </label>
@@ -832,7 +903,7 @@ export function LaunchJobModal({
                   }
                   className="tabular-nums"
                   value={memOverride}
-                  placeholder={formatGbCompact(defaultMemGb)}
+                  placeholder={gpuCount >= 0 ? formatGbCompact(defaultMemGb) : undefined}
                   onChange={(e) => setMemOverride(e.target.value)}
                 />
               </label>
@@ -938,7 +1009,7 @@ export function LaunchJobModal({
           )}
 
           <div className="overflow-x-auto rounded-[10px] border border-hairline bg-surface-subtle px-3.5 py-3 font-mono text-[12px] break-all whitespace-pre-wrap text-foreground">
-            {labCmd}
+            {resourcesSelected ? labCmd : dict.launchChooseResources}
           </div>
 
           {submitError && (
@@ -947,7 +1018,15 @@ export function LaunchJobModal({
               className="flex items-center gap-2 rounded-[10px] bg-tone-red-soft px-3 py-2 text-[12.5px] text-tone-red"
             >
               <AlertCircle size={14} className="shrink-0" aria-hidden="true" />
-              <span>{submitError}</span>
+              <span className="min-w-0 whitespace-pre-wrap break-words font-mono">{submitError}</span>
+            </div>
+          )}
+
+          {warning && <pre role="status" className="m-0 whitespace-pre-wrap break-words rounded-[8px] bg-tone-amber-soft p-2 text-tone-amber">{warning}</pre>}
+          {leaseSubmitted && mode === "dev" && (
+            <div role="status" className="flex flex-wrap items-center justify-between gap-2 text-tone-green">
+              {lease.success}
+              {onViewLease && <Button type="button" size="sm" onClick={onViewLease}>{lease.view}</Button>}
             </div>
           )}
 
@@ -1038,22 +1117,24 @@ export function LaunchJobModal({
 
         <DialogFooter className="flex flex-row flex-wrap items-center justify-between gap-2.5 border-t border-hairline px-6 py-4 sm:justify-between">
           <div className="flex flex-wrap gap-2">
-            <Button
+            {mode === "batch" && <Button
               type="button"
               variant="secondary"
               size="sm"
+              disabled={!resourcesSelected}
               onClick={() => void handleCopy("slurm", slurmCmd)}
             >
               {copiedTarget === "slurm" ? <Check size={14} /> : <Copy size={14} />}
               <span>
                 {copiedTarget === "slurm" ? dict.copied : dict.launchCopySlurm}
               </span>
-            </Button>
+            </Button>}
 
             <Button
               type="button"
               variant="secondary"
               size="sm"
+              disabled={!resourcesSelected || (mode === "dev" && !canSubmitLease)}
               onClick={() => void handleCopy("lab", labCmd)}
             >
               {copiedTarget === "lab" ? <Check size={14} /> : <Copy size={14} />}
@@ -1063,17 +1144,19 @@ export function LaunchJobModal({
             </Button>
           </div>
 
-          {mode === "batch" && isAuthenticated && (
+          {isAuthenticated && (
             <Button
               type="button"
-              disabled={submitting}
+              disabled={submitting || (mode === "dev" ? !canSubmitLease : !resourcesSelected)}
               onClick={() => void handleWebSubmit()}
             >
               <Play size={14} />
               <span>
                 {submitting
                   ? dict.launchSubmitting
-                  : isRerunMode
+                  : mode === "dev"
+                    ? approvalRequired ? lease.approval : lease.submit
+                    : isRerunMode
                     ? dict.launchRerunSubmitBtn
                     : dict.launchSubmitBtn}
               </span>

@@ -322,7 +322,7 @@ def test_operational_logs_cover_health_transitions_jobs_ticks_and_agent_without_
         assert "Agent validate_path failed: node_id=node-1" in logs
         assert "sudo: a password is required" in logs
         assert "Agent sbatch failed: node_id=node-1" in logs
-        assert "QOSMaxSubmitJobPerUserLimit" in logs
+        assert "QOSMaxSubmitJobPerUserLimit" not in logs
 
         # Privacy & secret assertions
         assert secret_cmd not in logs

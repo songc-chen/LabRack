@@ -26,6 +26,7 @@ from labrack.client import (
     save_token,
 )
 from labrack.commands_coord import register_coord_commands
+from labrack.commands_dev import add_dev_parser, handle_dev
 
 ClientFactory = Callable[[Optional[str], Optional[str]], LabApiClient]
 SubprocessRunner = Callable[[List[str]], int]
@@ -143,50 +144,6 @@ def detect_local_node(
         return str(fleet_nodes[0]["node_id"])
 
     return None
-
-
-def build_dev_subshell_launcher(gpu_count: int) -> str:
-    """Build an interactive bash launcher for `labrack dev` with visual boundary and exit guard.
-
-    All interactive overrides (`PS1`, `IGNOREEOF=1`, `labrack()`, `lab()`, and bare `exit()`)
-    are strictly scoped inside `[[ $- == *i* ]]` with zero `export -f` so child scripts and
-    non-interactive subshells are never polluted.
-    """
-    rc_body = f"""if [ -r "$HOME/.bashrc" ]; then
-  . "$HOME/.bashrc"
-fi
-if [[ $- == *i* ]]; then
-  export LABRACK_DEV_LEASE=1
-  IGNOREEOF=1
-  _labrack_dev_tag="[dev #${{SLURM_JOB_ID:-dev}} | {int(gpu_count)} GPU]"
-  PS1="${{_labrack_dev_tag}} ${{PS1:-\\u@\\h:\\w\\$ }}"
-  labrack() {{
-    if [[ $# -eq 1 && "$1" == "exit" ]]; then
-      builtin exit 0
-    fi
-    command labrack "$@"
-  }}
-  lab() {{
-    if [[ $# -eq 1 && "$1" == "exit" ]]; then
-      builtin exit 0
-    fi
-    command lab "$@"
-  }}
-  exit() {{
-    printf '%s\\n' "Inside active labrack dev lease #${{SLURM_JOB_ID:-dev}}. Use 'labrack exit' to end this lease cleanly (without closing SSH)." >&2
-    return 1
-  }}
-  unset _labrack_dev_tag
-fi
-rm -f "${{LABRACK_DEV_RC:-}}"
-unset LABRACK_DEV_RC"""
-    return (
-        '_rc=$(mktemp "${TMPDIR:-/tmp}/labrack-dev-rc.XXXXXX") || exit 1\n'
-        "cat <<'__LABRACK_DEV_RC__' > \"$_rc\"\n"
-        f"{rc_body}\n"
-        "__LABRACK_DEV_RC__\n"
-        'LABRACK_DEV_RC="$_rc" exec bash --rcfile "$_rc" -i'
-    )
 
 
 def compute_proportional_resources(
@@ -463,125 +420,6 @@ def _handle_status(
     return 0
 
 
-def _handle_dev(
-    args: argparse.Namespace,
-    client: LabApiClient,
-    subprocess_runner: SubprocessRunner,
-    out: TextIO,
-    err: TextIO,
-) -> int:
-    try:
-        walltime_minutes = parse_walltime(args.time)
-    except ValueError as exc:
-        err.write(f"Error: {exc}\n")
-        return 1
-
-    fleet = client.get_fleet()
-    cli_cfg = load_cli_config()
-    local_node = detect_local_node(
-        fleet["nodes"], configured_node=cli_cfg.get("node_id")
-    )
-    target_node = args.node or local_node
-    if not target_node:
-        known = ", ".join(n["node_id"] for n in fleet["nodes"])
-        err.write(
-            f"Error: Unable to auto-detect workstation. Pass --node <id> ({known}).\n"
-        )
-        return 1
-
-    node_view = next(
-        (n for n in fleet["nodes"] if n["node_id"] == target_node), None
-    )
-    if node_view is None:
-        err.write(f"Error: Unknown workstation '{target_node}'.\n")
-        return 1
-
-    cpus, mem_gb = compute_proportional_resources(
-        node_view, args.gpus, cpus=args.cpus, mem_gb=args.mem
-    )
-    bounds_err = _validate_node_bounds(
-        node_view,
-        qos="dev",
-        gpu_count=args.gpus,
-        cpus=cpus,
-        mem_gb=mem_gb,
-        walltime_minutes=walltime_minutes,
-        min_vram_gb=args.min_vram,
-        dev_qos_max_walltime_minutes=fleet.get("dev_qos_max_walltime_minutes"),
-    )
-    if bounds_err:
-        err.write(f"Error: {bounds_err}\n")
-        return 1
-
-    reservation_name = args.reservation
-    if not reservation_name and args.gpus > 0 and client.token:
-        try:
-            me = client.get_auth_me()
-            if me.get("authenticated") and me.get("user"):
-                reservation_name = detect_active_reservation(
-                    node_view, me["user"]["user_id"], gpu_count=args.gpus
-                )
-        except LabApiError:
-            pass
-
-    partition = (
-        _extract_cpu_partition(node_view)
-        if args.gpus == 0
-        else _extract_partition(node_view)
-    )
-    srun_argv = [
-        "srun",
-        f"--partition={partition}",
-        "--qos=dev",
-    ]
-    if args.gpus > 0:
-        srun_argv.append(f"--gpus={args.gpus}")
-        if args.cpus is not None:
-            srun_argv.append(f"--cpus-per-task={args.cpus}")
-    else:
-        srun_argv.append(f"--cpus-per-task={cpus}")
-    if args.mem is not None:
-        srun_argv.append(f"--mem={_fmt_mem(args.mem)}")
-    srun_argv.append(f"--time={format_slurm_time(walltime_minutes)}")
-    if reservation_name:
-        srun_argv.append(f"--reservation={reservation_name}")
-
-    if args.dry_run:
-        dry_argv = [*srun_argv, "--pty", "bash"]
-        res_note = f" (reservation={reservation_name})" if reservation_name else ""
-        out.write(
-            f"[dry-run] Target {target_node}: {cpus} vCPU, {_fmt_mem(mem_gb)} RAM{res_note}\n"
-        )
-        out.write(" ".join(shlex.quote(tok) for tok in dry_argv) + "\n")
-        return 0
-
-    srun_argv.extend(["--pty", "bash", "-c", build_dev_subshell_launcher(args.gpus)])
-
-    if local_node is not None and local_node != target_node:
-        topology = "route2"
-        try:
-            topology = str(client.get_health().get("topology") or "route2")
-        except LabApiError:
-            pass
-        if topology == "route2":
-            extra_flags = ""
-            if args.cpus is not None:
-                extra_flags += f" --cpus {args.cpus}"
-            if args.mem is not None:
-                extra_flags += f" --mem {args.mem:g}"
-            if args.reservation:
-                extra_flags += f" --reservation {shlex.quote(args.reservation)}"
-            err.write(
-                f"Workstation '{target_node}' runs independent per-node Slurm (Route 2); "
-                f"cannot open an interactive srun PTY from '{local_node}'.\n"
-                f"Run on {target_node}:\n"
-                f"  ssh {target_node} 'lab dev --node {target_node} --gpus {args.gpus} --time {args.time}{extra_flags}'\n"
-            )
-            return 2
-
-    return subprocess_runner(srun_argv)
-
-
 def _handle_run(
     args: argparse.Namespace,
     client: LabApiClient,
@@ -589,6 +427,14 @@ def _handle_run(
     out: TextIO,
     err: TextIO,
 ) -> int:
+    if args.time is None:
+        err.write("Choose a time limit. For example, lab run --time 4h --gpus 1 -- python train.py\n")
+        return 1
+    if args.cpu_only:
+        args.gpus = 0
+    if args.gpus is None or args.gpus < 0:
+        err.write("Choose --gpus N or --cpu-only. For example, lab run --time 30m --cpu-only -- hostname\n")
+        return 1
     try:
         walltime_minutes = parse_walltime(args.time)
     except ValueError as exc:
@@ -604,7 +450,7 @@ def _handle_run(
     if not script_path and not command_str:
         err.write(
             "Error: Provide a script via --script <path> or a command after `--` "
-            "(e.g. `lab run --gpus 1 -- python train.py`).\n"
+            "(e.g. `lab run --time 4h --gpus 1 -- python train.py`).\n"
         )
         return 1
 
@@ -698,6 +544,8 @@ def _handle_run(
             )
             out.write(" ".join(shlex.quote(tok) for tok in sbatch_argv) + "\n")
             return 0
+        out.write(f"Resources: {args.gpus} GPU, {cpus} vCPU, {_fmt_mem(mem_gb)} RAM\n")
+        out.flush()
         return subprocess_runner(sbatch_argv)
 
     payload: Dict[str, Any] = {
@@ -714,6 +562,8 @@ def _handle_run(
         "reservation_name": reservation_name,
     }
     res = client.submit_job(payload)
+    if warning := res.get("warning"):
+        err.write(warning.rstrip("\n") + "\n")
     job = res["job"]
     res_note = (
         f", reservation={res['reservation_name']}"
@@ -814,19 +664,6 @@ def _handle_inbox(
             f"[{msg.get('status', 'unread')}] {msg['message_id']}: "
             f"{msg['title']} — {msg['body']}\n"
         )
-    return 0
-
-
-def _handle_exit(out: TextIO) -> int:
-    if os.environ.get("LABRACK_DEV_LEASE") == "1":
-        out.write(
-            "You are in a subprocess of a labrack dev lease. "
-            "Run `labrack exit` directly at the interactive dev prompt to end the lease.\n"
-        )
-        return 0
-    out.write(
-        "Not inside an active labrack dev lease. Nothing was exited (your SSH session is untouched).\n"
-    )
     return 0
 
 
@@ -1059,34 +896,7 @@ def build_parser(
         "--json", action="store_true", help="Emit JSON output"
     )
 
-    # dev
-    dev_p = subparsers.add_parser(
-        "dev",
-        parents=[common],
-        help="Start a short-TTL interactive GPU lease (srun --pty)",
-    )
-    dev_p.add_argument("--node", help="Target workstation ID (auto-detected if omitted)")
-    dev_p.add_argument(
-        "--gpus", type=int, default=1, help="GPU count (dev QOS allows 1)"
-    )
-    dev_p.add_argument(
-        "--time", default="1h", help="Walltime limit (e.g. 30m, 1h, 2h; default 1h)"
-    )
-    dev_p.add_argument(
-        "--cpus",
-        type=int,
-        help="Override default per-GPU CPUs (set lower on light jobs; CR_Core_Memory allocates whole physical cores, e.g. 2 logical CPUs/core under SMT)",
-    )
-    dev_p.add_argument(
-        "--mem",
-        type=float,
-        help="Override default per-GPU host RAM in GB (set lower on light jobs for faster backfill)",
-    )
-    dev_p.add_argument("--min-vram", type=float, help="Minimum required VRAM (GB)")
-    dev_p.add_argument("--reservation", help="Explicit Slurm reservation name")
-    dev_p.add_argument(
-        "--dry-run", action="store_true", help="Print resolved srun command and exit"
-    )
+    add_dev_parser(subparsers, common)
 
     # run
     run_p = subparsers.add_parser(
@@ -1095,9 +905,11 @@ def build_parser(
         help="Submit a batch training job with proportional CPU/RAM defaults",
     )
     run_p.add_argument("--node", help="Target workstation ID (auto-detected if omitted)")
-    run_p.add_argument("--gpus", type=int, default=1, help="GPU count (default 1)")
+    resources = run_p.add_mutually_exclusive_group()
+    resources.add_argument("--gpus", type=int, help="GPU count (0 for CPU only)")
+    resources.add_argument("--cpu-only", action="store_true", help="Use the CPU partition")
     run_p.add_argument(
-        "--time", default="12h", help="Walltime limit (e.g. 4h, 12h, 2d; default 12h)"
+        "--time", help="Required walltime limit (e.g. 4h, 12h, 2d)"
     )
     run_p.add_argument(
         "--cpus",
@@ -1149,13 +961,6 @@ def build_parser(
     inbox_p.add_argument("--snooze", metavar="MESSAGE_ID", help="Snooze notification")
     inbox_p.add_argument("--dismiss", metavar="MESSAGE_ID", help="Dismiss notification")
     inbox_p.add_argument("--json", action="store_true", help="Emit JSON output")
-
-    # exit (safe outside dev lease; inside dev lease intercepted by interactive shell function)
-    subparsers.add_parser(
-        "exit",
-        parents=[common],
-        help="Exit an active `labrack dev` interactive lease cleanly without closing SSH",
-    )
 
     # request (priority / long / reservation)
     req_p = subparsers.add_parser(
@@ -1283,9 +1088,6 @@ def main(
         parser.print_help(out)
         return 0
 
-    if args.command_name == "exit":
-        return _handle_exit(out)
-
     if args.command_name == "auth" and not getattr(args, "auth_cmd", None):
         parser.parse_args(["auth", "--help"])
         return 0
@@ -1297,8 +1099,9 @@ def main(
     url_override = getattr(args, "url", None)
     token_override = getattr(args, "token", None)
 
+    auto = getattr(args, 'dev_action', None) == 'auto-attach'
     factory: ClientFactory = client_factory or (
-        lambda u, t: LabApiClient(base_url=u, token=t)
+        lambda u, t: LabApiClient(base_url=u, token=t, timeout=0.8 if auto else 15.0)
     )
     provider: AssertionProvider = assertion_provider or (
         lambda node_id: acquire_os_assertion(
@@ -1320,7 +1123,7 @@ def main(
             if args.command_name in ("status", "ls"):
                 return _handle_status(args, client, out, err)
             if args.command_name == "dev":
-                return _handle_dev(args, client, runner, out, err)
+                return handle_dev(args, client, runner, out, err, parse_walltime)
             if args.command_name == "run":
                 return _handle_run(args, client, runner, out, err)
             if args.command_name == "cancel":

@@ -108,6 +108,7 @@ BASE_DEPS=(
     libreadline-dev
     libjson-c-dev
     libyaml-dev
+    liblua5.3-dev
     libsystemd-dev
 )
 
@@ -215,9 +216,9 @@ for bin in /usr/sbin/slurmctld /usr/sbin/slurmd /usr/sbin/slurmdbd /usr/bin/sbat
         exit 1
     fi
 done
-for plugin in auth_munge.so accounting_storage_mysql.so; do
+for plugin in auth_munge.so accounting_storage_mysql.so cli_filter_lua.so; do
     if [ ! -f "/usr/lib/slurm/${plugin}" ]; then
-        echo "Error: required Slurm plugin '/usr/lib/slurm/${plugin}' was not built (check libmunge-dev / libmariadb-dev)" >&2
+        echo "Error: required Slurm plugin '/usr/lib/slurm/${plugin}' was not built (check libmunge-dev / libmariadb-dev / liblua5.3-dev)" >&2
         exit 1
     fi
 done

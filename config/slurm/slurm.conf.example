@@ -89,6 +89,9 @@ PrivateData=none
 DefMemPerCPU=<DEF_MEM_PER_CPU_MB>
 NodeName=<HOSTNAME> NodeAddr=127.0.0.1 Sockets=<SOCKETS> CoresPerSocket=<CORES_PER_SOCKET> ThreadsPerCore=<THREADS_PER_CORE> CoreSpecCount=<RESERVE_CORES> RealMemory=<REAL_MEM_MB> MemSpecLimit=<RESERVE_MEM_MB> Gres=gpu:<GPU_TYPE>:<GPU_COUNT> State=UNKNOWN
 
+# Install the matching Slurm Lua plugin and cli_filter.lua before enabling.
+CliFilterPlugins=cli_filter/lua
+
 # Primary GPU partition (100% access when no CPU-only jobs run; ~80% per-GPU elastic defaults)
 PartitionName=main Nodes=<HOSTNAME> Default=YES MaxTime=7-00:00:00 State=UP OverSubscribe=NO DefCpuPerGPU=<DEF_CPU_PER_GPU> DefMemPerGPU=<DEF_MEM_PER_GPU_MB>
 # Asymmetric CPU-only partition (45% GrpTRES ceiling via Partition QOS cpu_pool; gres/gpu=0)

@@ -7,8 +7,9 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from labrack.adapters.ports import AdapterError
+from labrack.adapters.ports import AdapterError, SlurmSubmitError
 from labrack.api.deps import require_user
+from labrack.api.routers.jobs import submission_error_response
 from labrack.models import PublicJobView
 from labrack.schemas.agent import AgentJobExplanationResponse, AgentStatusResponse
 from labrack.schemas.fairshare import FairshareUserSummary
@@ -21,6 +22,7 @@ from labrack.services.auth import AuthContext
 from labrack.services.fairshare import FairshareService
 from labrack.services.fleet import FleetService, _format_estimated_window
 from labrack.services.jobs import (
+    JobChoiceError,
     JobForbiddenError,
     JobNotFoundError,
     JobsService,
@@ -210,6 +212,8 @@ def submit_agent_job(
             payload,
             source="agent",
         )
+    except (JobChoiceError, SlurmSubmitError) as exc:
+        return submission_error_response(exc)
     except (
         JobValidationError,
         JobForbiddenError,

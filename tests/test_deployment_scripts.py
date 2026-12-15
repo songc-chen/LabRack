@@ -684,74 +684,231 @@ def test_build_slurm_2311_dry_run_and_skip_slurm_apt() -> None:
     assert smoke_bad.returncode == 2
 
 
-def _upgrade_sandbox(args: str, setup: str = "") -> subprocess.CompletedProcess[str]:
-    # Redirect every host path to a disposable tree and stub privileged commands.
+def _upgrade_sandbox(
+    setup: str = "", *, role: str = "worker", mode: str = "", passes: int = 1
+) -> subprocess.CompletedProcess[str]:
+    # Only Git and file checks are real. Record mutations separately from printed previews.
     script = (SCRIPTS_DIR / "upgrade_labrack.sh").read_text(encoding="utf-8")
     script = script.replace("$EUID == 0", "1 == 1")
     for prefix in ("/opt/", "/etc/", "/var/", "/run/", "/usr/", " /lib/"):
         script = script.replace(prefix, (" " if prefix.startswith(" ") else "") + "$root" + prefix.strip())
-    template = shlex.quote(_to_bash_path(SCRIPTS_DIR / "setup_pilot_node.sh"))
     return _run_bash(
-        f"""
-set -eu
+        f"source_dir={shlex.quote(_to_bash_path(REPO_ROOT))}\nrole={role}\n"
+        + r"""
+set -euo pipefail
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 cd "$root"
-mkdir -p opt/labrack/scripts etc/systemd/system etc/slurm etc/labrack var/lib/mysql var/lib/labrack dist
-cp {template} opt/labrack/scripts/
-touch dist/index.html
-systemctl() {{ echo "systemctl $*"; [[ "$*" != "start ${{failed:-}}" ]]; }}
-sinfo() {{ echo "sinfo"; }}
-install() {{ if [[ "$7" == /dev/stdin ]]; then cat > "$8"; fi; }}
-git() {{
-    if [[ "$3" == branch ]]; then echo main; fi
-    if [[ "$3" == diff && "$4" == --quiet ]]; then return "${{dirty:-0}}"; fi
-}}
-uv() {{ :; }}
-rsync() {{ :; }}
-{setup}
-set -- {args}
-{script}
-grep -q 'Before=slurmd.service' etc/systemd/system/labrack-gpu-perms.service
+exec 3>&1
+app=$root/opt/labrack
+units=$root/etc/systemd/system
+helper=$units/labrack-helper.service
+site=$app/.venv/lib/python3.11/site-packages
+base=$root/shared/python3.11
+mkdir -p "$app/scripts" "$app/.venv/bin" "$site/nvidia_ml_py-1.dist-info" "$units" \
+    etc/slurm etc/labrack var/lib/mysql var/lib/labrack dist/assets shared
+cp "$source_dir"/{uv.lock,pyproject.toml} "$app/"
+cp -r "$source_dir"/scripts/{systemd,setup_pilot_node.sh} "$app/scripts/"
+sed -i "s|/opt/labrack|$app|g" "$app"/scripts/systemd/labrack-*.service
+printf '.venv/\nfrontend/dist/\n' > "$app/.gitignore"
+git init -q -b main "$app"
+git -C "$app" add .
+git -C "$app" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgSign=false commit -qm baseline
+sha=$(git -C "$app" rev-parse HEAD)
+touch "$base" "$app/.venv/bin/"{labrack,labrack-mcp,jupyter-server}
+chmod 755 "$base" "$app/.venv/bin/"*
+ln -s "$base" "$app/.venv/bin/python"
+echo html > dist/index.html
+echo chunk > dist/assets/app.js
+digest=$(cd dist && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+printf 'revision=%s\nrole=%s\nbackup=test-backup\n' "$sha" "$role" > rollback
+fake_state=not-found
+fake_enabled=disabled
+fake_active=inactive
+if [[ $role == hub ]]; then
+    fake_state=loaded fake_enabled=enabled fake_active=active
+    cp "$app/scripts/systemd/labrack-helper.service" "$helper"
+    mkdir -p "$app/frontend"
+    cp -r dist "$app/frontend/"
+fi
+systemctl() {
+    case "$1" in
+        show)
+            case "$*" in
+                *User*) echo labrack ;;
+                *ExecStart*) echo "{ path=${fake_python:-$app/.venv/bin/python} ; }" ;;
+                *LoadState*) echo "$fake_state" ;;
+                *UnitFileState*) if [[ $fake_state == not-found ]]; then echo; else echo "$fake_enabled"; fi ;;
+                *ActiveState*) echo "$fake_active" ;;
+                *) return 1 ;;
+            esac ;;
+        *) echo "CALL systemctl $*" >&3; [[ $* != *" ${fake_failed:-NO_UNIT}" ]] ;;
+    esac
+}
+sinfo() { echo 'CALL sinfo' >&3; }
+install() { echo "CALL install $*" >&3; }
+runuser() {
+    [[ "$1 $2 $3" == "-u labrack --" ]] || return 1
+    echo "CHECK labrack" >&3
+    [[ ! -f "$root/bad-import" ]]
+}
+uv() {
+    if [[ "$*" == *--dry-run* ]]; then
+        echo "${fake_plan:-Audited packages}"
+        [[ -z "${fake_conflict:-}" ]]
+    else
+        echo "CALL uv $*" >&3
+        if [[ -n "${drift:-}" ]]; then echo drift >> "$dist/index.html"; fi
+        if [[ -n "${post_fail:-}" ]]; then touch "$root/bad-import"; fi
+    fi
+}
+rsync() {
+    echo "CALL rsync $*" >&3
+    [[ -z "${copy_fail:-}" ]] || return 1
+    mkdir -p "${!#}"
+    cp -r "${@: -2:1}/." "${!#}"
+}
+extras=(--extra route2)
 """
+        + setup
+        + f"\nfor pass in {{1..{passes}}}; do (\n"
+        + r"""
+set -- --role "$role" --python "$base" "${extras[@]}" --rollback "$root/rollback"
+"""
+        + ("" if "--restore-services" in mode else
+           'set -- "$@" --revision "$sha" --dist "$root/dist" --bundle-sha256 "${digest%% *}"\n')
+        + f'set -- "$@" {mode}\n'
+        + script
+        + '\n); done\nif [[ -n "${expect_head:-}" ]]; then test "$(git -C "$app" rev-parse HEAD)" = "$expect_head"; fi\n'
     )
 
 
 @requires_bash
-@pytest.mark.parametrize("helper", [True, False])
-def test_upgrade_and_restore_service_scope(helper: bool) -> None:
-    setup = "touch etc/systemd/system/labrack-helper.service" if helper else ""
-    apps = ["labrack-agent.service"] + (["labrack-helper.service"] if helper else [])
-    online = _upgrade_sandbox("--dist dist", setup)
-    assert online.returncode == 0, online.stderr
-    assert "restore --worktree -- uv.lock" in online.stdout
-    assert "pull --ff-only origin main" in online.stdout
-    assert "sync --frozen --extra route2 --inexact" in online.stdout
-    assert "--chown=root:root --chmod=D755,F644" in online.stdout.replace("\\,", ",")
-    assert "slurm" not in online.stdout and "mariadb" not in online.stdout
-    assert [line.split()[-1] for line in online.stdout.splitlines()
-            if line.startswith("systemctl restart ")] == ["labrack-gpu-perms.service", *apps]
-
-    recovery = _upgrade_sandbox("--restore-services", setup)
-    assert recovery.returncode == 0, recovery.stderr
-    assert "git " not in recovery.stdout and "rsync " not in recovery.stdout
-    assert [line.split()[-1] for line in recovery.stdout.splitlines()
-            if line.startswith("systemctl start ")] == [
-        "mariadb", "slurmdbd", "slurmctld", "labrack-gpu-perms.service", "slurmd", *apps
-    ]
-    assert recovery.stdout.endswith("sinfo\n")
+@pytest.mark.parametrize("linked", [True, False])
+def test_upgrade_fast_forwards_to_reviewed_commit(linked: bool) -> None:
+    setup = """
+echo candidate > "$app/release"
+git -C "$app" add release
+git -C "$app" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgSign=false commit -qm candidate
+sha=$(git -C "$app" rev-parse HEAD)
+expect_head=$sha
+git -C "$app" checkout -q -B main HEAD~
+"""
+    if linked:
+        setup = setup.replace(
+            'echo candidate > "$app/release"',
+            'ln -s "$root" "$app/frontend" && git -C "$app" add frontend && touch "$app/release"',
+        )
+    result = _upgrade_sandbox(setup)
+    if linked:
+        assert result.returncode != 0 and "Linked candidate" in result.stderr
+        assert "CALL " not in result.stdout
+        return
+    assert result.returncode == 0, result.stderr
+    assert "CALL uv " in result.stdout
 
 
 @requires_bash
-def test_upgrade_stops_before_unsafe_changes() -> None:
-    for setup in ("dirty=1", "mv dist/index.html dist/file; ln -s file dist/index.html"):
-        result = _upgrade_sandbox("--dist dist", setup)
-        assert result.returncode != 0
-        assert "restore --worktree" not in result.stdout
-    missing = _upgrade_sandbox("--restore-services", "rmdir var/lib/mysql")
-    assert missing.returncode != 0 and "systemctl" not in missing.stdout
-    failed = _upgrade_sandbox("--restore-services", "failed=slurmdbd")
-    assert failed.returncode != 0 and "slurmctld" not in failed.stdout
+def test_recovery_preview_checks_without_mutating() -> None:
+    result = _upgrade_sandbox(mode="--restore-services --dry-run")
+    assert result.returncode == 0, result.stderr
+    assert "CALL " not in result.stdout
+    assert "slurmdbd" in result.stdout
+
+
+@requires_bash
+def test_upgrade_preview_checks_without_mutating() -> None:
+    result = _upgrade_sandbox(mode="--dry-run")
+    assert result.returncode == 0, result.stderr
+    assert "CALL " not in result.stdout
+    assert "CHECK labrack" in result.stdout
+    assert "worker" in result.stdout and "route2" in result.stdout
+
+
+@requires_bash
+@pytest.mark.parametrize("mode", ["", "--dry-run"])
+@pytest.mark.parametrize("setup", [
+    "mv dist missing", "rm dist/index.html", "rm dist/assets/app.js", "touch dist/extra",
+    "echo drift >> dist/assets/app.js", "ln -s index.html dist/link",
+    "echo drift >> $app/uv.lock", "touch $app/file; git -C $app add file",
+    "git -C $app checkout -qb other", "sha=$(printf '%040d' 1)",
+    "rm rollback", ": > rollback", "sed -i s/^revision=.*/revision=stale/ rollback",
+    "cp $base other; base=$root/other", "fake_plan='Would recreate environment'",
+    "fake_state=loaded fake_active=failed; touch $helper", "fake_state=masked", "ln -s missing $helper",
+    "fake_state=loaded fake_enabled=enabled fake_active=active; touch $helper",
+    "fake_python=/bin/false", "rm $base", "touch bad-import", "mkdir $site/mcp-1.dist-info",
+    "fake_conflict=1", "fake_plan='Would uninstall 1 package'", "extras+=(--extra unknown)",
+])
+def test_upgrade_preflight_stops_before_writes(mode: str, setup: str) -> None:
+    result = _upgrade_sandbox(setup, mode=mode)
+    assert result.returncode != 0, setup
+    assert "CALL " not in result.stdout
+
+
+@requires_bash
+@pytest.mark.parametrize("role,profiles", [
+    ("worker", ()), ("worker", ("mcp",)), ("hub", ("jupyter",)), ("hub", ("mcp", "jupyter")),
+])
+def test_upgrade_preserves_profiles_and_role_twice(role: str, profiles: tuple[str, ...]) -> None:
+    setup = "fake_state=loaded; touch $helper\n" if role == "worker" and profiles else ""
+    for profile in profiles:
+        package = "jupyter_server" if profile == "jupyter" else profile
+        setup += f"extras+=(--extra {profile}); mkdir $site/{package}-1.dist-info\n"
+    result = _upgrade_sandbox(setup, role=role, passes=2)
+    assert result.returncode == 0, result.stderr
+    calls = [line for line in result.stdout.splitlines() if line.startswith("CALL ")]
+    syncs = [line for line in calls if line.startswith("CALL uv ")]
+    assert len(syncs) == 2
+    for sync in syncs:
+        for flag in ("--frozen", "--inexact", "--python", "/shared/python3.11", "--extra route2"):
+            assert flag in sync
+        for profile in ("mcp", "jupyter"):
+            assert (f"--extra {profile}" in sync) == (profile in profiles)
+    assert sum("--chmod=D755,F644" in line and "--chown=root:root" in line for line in calls) == 2
+    units = ["labrack-gpu-perms.service", "labrack-agent.service"]
+    if role == "hub":
+        units.append("labrack-helper.service")
+    else:
+        assert not any("labrack-helper" in line for line in calls)
+    assert [s.split()[-1] for s in calls if s.startswith("CALL systemctl restart ")] == units * 2
+    assert not any("mariadb" in s or "slurm" in s for s in calls)
+
+
+@requires_bash
+@pytest.mark.parametrize("setup", ["drift=1", "post_fail=1", "copy_fail=1", "fake_failed=labrack-agent.service"])
+def test_upgrade_stops_on_failure(setup: str) -> None:
+    result = _upgrade_sandbox(setup, role="hub")
+    assert result.returncode != 0
+    assert "CALL uv " in result.stdout
+    assert "CALL systemctl restart labrack-helper" not in result.stdout
+    if setup == "drift=1":
+        assert "CALL rsync" not in result.stdout
+    if setup != "fake_failed=labrack-agent.service":
+        assert "CALL systemctl restart" not in result.stdout
+
+
+@requires_bash
+@pytest.mark.parametrize("role", ["worker", "hub"])
+def test_recovery_preserves_worker_role_and_service_order(role: str) -> None:
+    result = _upgrade_sandbox("fake_state=loaded; touch $helper", role=role, mode="--restore-services")
+    assert result.returncode == 0, result.stderr
+    assert "CALL uv " not in result.stdout and "CALL rsync" not in result.stdout
+    units = ["mariadb", "slurmdbd", "slurmctld", "labrack-gpu-perms.service", "slurmd", "labrack-agent.service"]
+    if role == "hub":
+        units.append("labrack-helper.service")
+    else:
+        assert "labrack-helper" not in result.stdout
+    assert [s.split()[-1] for s in result.stdout.splitlines() if s.startswith("CALL systemctl start ")] == units
+    assert "CALL sinfo" in result.stdout
+
+
+@requires_bash
+def test_recovery_stops_before_missing_state_or_after_failed_service() -> None:
+    missing = _upgrade_sandbox("rmdir var/lib/mysql", mode="--restore-services")
+    assert missing.returncode != 0 and "CALL " not in missing.stdout
+    failed = _upgrade_sandbox("fake_failed=slurmdbd", mode="--restore-services")
+    assert failed.returncode != 0 and "CALL systemctl start slurmctld" not in failed.stdout
+
 
 
 def test_fake_slurm_demo_rejects_missing_sentinel_paths() -> None:
@@ -763,5 +920,25 @@ def test_fake_slurm_demo_rejects_missing_sentinel_paths() -> None:
     assert adapter.validate_path("node-1", "alice", "/nonexistent/work") is False
     adapter.register_path("node-1", "alice", "/missing/l3")
     assert adapter.validate_path("node-1", "alice", "/missing/l3") is True
+
+
+@requires_bash
+def test_setup_pilot_node_gres_autodetect_nvml(tmp_path: Path) -> None:
+    setup_path = _to_bash_path(SCRIPTS_DIR / "setup_pilot_node.sh")
+    fake_nvml = tmp_path / "gpu_nvml.so"
+    fake_nvml.write_text("", encoding="utf-8")
+    fake_nvml_bash = _to_bash_path(fake_nvml)
+
+    nvml = _run_bash(
+        f"SLURM_GPU_NVML_SO={shlex.quote(fake_nvml_bash)} "
+        f"bash {shlex.quote(setup_path)} --dry-run --gpu-count 2 --gpu-type rtx4090"
+    )
+    assert nvml.returncode == 0, nvml.stderr
+    assert "Gres=gpu:2" in nvml.stdout
+    assert "Gres=gpu:rtx4090:2" not in nvml.stdout
+    assert "AutoDetect=nvml" in nvml.stdout
+    assert "File=/dev/nvidia" not in nvml.stdout
+    assert "ignoring --gpu-type 'rtx4090'" in nvml.stderr
+
 
 

@@ -265,7 +265,7 @@ class SwapService:
                     (
                         j
                         for j in pending_sorted[job_idx + 1 :]
-                        if j.qos in _TRANSFERABLE_QOS and not j.reservation_name
+                        if j.qos in _TRANSFERABLE_QOS and not j.reservation_name and not j.lease_id
                     ),
                     None,
                 )
@@ -416,7 +416,9 @@ class SwapService:
                 f"Target job #{tgt_job.job_id} is attached to Exclusive Reservation "
                 f"'{tgt_job.reservation_name}' and cannot participate in peer queue swaps."
             )
-        if tgt_job.qos == "dev" or tgt_job.qos not in _TRANSFERABLE_QOS:
+        if tgt_job.lease_id:
+            raise SwapValidationError("Interactive leases cannot be transferred")
+        if tgt_job.qos not in _TRANSFERABLE_QOS:
             raise SwapValidationError(
                 f"Target job #{tgt_job.job_id} has qos='{tgt_job.qos}'. "
                 f"Only non-reservation batch jobs (normal, long, priority) can participate "
@@ -447,7 +449,7 @@ class SwapService:
 
             phase1_slice = pending_sorted[:req_idx]
             for inter_job in phase1_slice:
-                if inter_job.reservation_name or inter_job.qos not in _TRANSFERABLE_QOS:
+                if inter_job.reservation_name or inter_job.lease_id or inter_job.qos not in _TRANSFERABLE_QOS:
                     raise SwapValidationError(
                         f"Cannot swap past non-transferable job #{inter_job.job_id} "
                         f"(qos={inter_job.qos}, reservation={inter_job.reservation_name})."
@@ -522,7 +524,7 @@ class SwapService:
 
         bypassed_slice = pending_sorted[tgt_idx:req_idx]
         for inter_job in bypassed_slice:
-            if inter_job.reservation_name or inter_job.qos not in _TRANSFERABLE_QOS:
+            if inter_job.reservation_name or inter_job.lease_id or inter_job.qos not in _TRANSFERABLE_QOS:
                 raise SwapValidationError(
                     f"Cannot swap past non-transferable job #{inter_job.job_id} "
                     f"(qos={inter_job.qos}, reservation={inter_job.reservation_name})."
@@ -1768,7 +1770,7 @@ class SwapService:
                 f"running job #{rec.target_job_id} is bound to reservation '{job_a.reservation_name}'",
                 raw_jobs,
             )
-        if job_a.qos not in _TRANSFERABLE_QOS or job_a.qos != rec.target_qos:
+        if job_a.lease_id or job_a.qos not in _TRANSFERABLE_QOS or job_a.qos != rec.target_qos:
             return (
                 False,
                 f"running job #{rec.target_job_id} changed QOS from '{rec.target_qos}' to '{job_a.qos}'",
@@ -1793,7 +1795,7 @@ class SwapService:
                 f"requester job #{rec.requester_job_id} is bound to reservation '{job_k.reservation_name}'",
                 raw_jobs,
             )
-        if job_k.qos not in _TRANSFERABLE_QOS or job_k.qos != rec.requester_qos:
+        if job_k.lease_id or job_k.qos not in _TRANSFERABLE_QOS or job_k.qos != rec.requester_qos:
             return (
                 False,
                 f"requester job #{rec.requester_job_id} changed QOS from '{rec.requester_qos}' to '{job_k.qos}'",
@@ -1818,7 +1820,7 @@ class SwapService:
             b_state = normalize_slurm_state(b_job.raw_state)
             if b_state != "pending":
                 return False, f"bypassed job #{bid} is now {b_state}", raw_jobs
-            if b_job.reservation_name or b_job.qos not in _TRANSFERABLE_QOS:
+            if b_job.reservation_name or b_job.lease_id or b_job.qos not in _TRANSFERABLE_QOS:
                 return (
                     False,
                     f"bypassed job #{bid} is no longer transferable",
@@ -1840,7 +1842,7 @@ class SwapService:
                 )
 
         for inter_job in pending_sorted[:req_idx]:
-            if inter_job.reservation_name or inter_job.qos not in _TRANSFERABLE_QOS:
+            if inter_job.reservation_name or inter_job.lease_id or inter_job.qos not in _TRANSFERABLE_QOS:
                 return (
                     False,
                     f"non-transferable job #{inter_job.job_id} sits ahead of #{rec.requester_job_id}",
@@ -2857,7 +2859,9 @@ class SwapService:
             )
 
         badges: List[str] = []
-        if raw.qos == "dev":
+        if raw.lease_id:
+            badges.append("Interactive Lease")
+        elif raw.qos == "dev":
             badges.append("Interactive dev")
         elif raw.qos == "priority":
             badges.append("Admin priority")
@@ -2976,7 +2980,7 @@ class SwapService:
                 f"{label} job #{job.job_id} is attached to Exclusive Reservation "
                 f"'{job.reservation_name}' and cannot participate in Voluntary Yield or Peer Swaps."
             )
-        if job.qos not in _TRANSFERABLE_QOS:
+        if job.lease_id or job.qos not in _TRANSFERABLE_QOS:
             raise SwapValidationError(
                 f"{label} job #{job.job_id} has qos='{job.qos}'. Only pending non-reservation "
                 f"batch jobs (normal, long, priority) can participate in Voluntary Yield or Peer Swaps "
@@ -3016,7 +3020,7 @@ class SwapService:
                     f"job #{jid} is now bound to reservation '{job.reservation_name}'",
                     raw_jobs,
                 )
-            if job.qos not in _TRANSFERABLE_QOS:
+            if job.lease_id or job.qos not in _TRANSFERABLE_QOS:
                 return (
                     False,
                     f"job #{jid} changed QOS to non-transferable '{job.qos}'",
@@ -3066,7 +3070,7 @@ class SwapService:
             )
 
         for inter_job in pending_sorted[tgt_idx + 1 : req_idx]:
-            if inter_job.reservation_name or inter_job.qos not in _TRANSFERABLE_QOS:
+            if inter_job.reservation_name or inter_job.lease_id or inter_job.qos not in _TRANSFERABLE_QOS:
                 return (
                     False,
                     f"non-transferable job #{inter_job.job_id} entered queue between #{rec.target_job_id} and #{rec.requester_job_id}",

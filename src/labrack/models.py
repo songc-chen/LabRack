@@ -71,6 +71,7 @@ class RawSlurmJob(BaseModel):
     ``stderr_path``) MUST NEVER be serialized into public read-only API views.
     """
 
+    lease_id: Optional[str] = None
     job_id: str
     node_id: str
     local_username: str

@@ -72,7 +72,7 @@ class NiceReconciler:
             if (
                 j is None
                 or normalize_slurm_state(j.raw_state) != "pending"
-                or j.reservation_name
+                or j.lease_id or j.reservation_name
             ):
                 self._store.deactivate_yield_resume_override(
                     node_id, rec.job_id, updated_at=current
@@ -83,7 +83,7 @@ class NiceReconciler:
         for j in jobs:
             if normalize_slurm_state(j.raw_state) != "pending":
                 continue
-            if j.reservation_name:
+            if j.lease_id or j.reservation_name:
                 continue
             resume_rec = self._store.get_yield_resume_override(node_id, j.job_id)
             if resume_rec is None or resume_rec.after_job_id is None:
@@ -113,7 +113,7 @@ class NiceReconciler:
                 continue
             if normalize_slurm_state(job.raw_state) != "pending":
                 continue
-            if job.reservation_name:
+            if job.lease_id or job.reservation_name:
                 continue
 
             yield_rec = self._store.get_yield_override(node_id, job.job_id)
@@ -161,7 +161,7 @@ class NiceReconciler:
                 continue
             if normalize_slurm_state(j.raw_state) != "pending":
                 continue
-            if j.reservation_name:
+            if j.lease_id or j.reservation_name:
                 continue
 
             rec = self._store.get_yield_resume_override(node_id, j.job_id)
@@ -211,7 +211,7 @@ class NiceReconciler:
                 for o in jobs
                 if o.job_id != j.job_id
                 and normalize_slurm_state(o.raw_state) == "pending"
-                and not o.reservation_name
+                and not o.lease_id and not o.reservation_name
                 and (o.gpu_count == 0) == (j.gpu_count == 0)
             ]
             current_j = j

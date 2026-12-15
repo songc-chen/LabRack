@@ -31,6 +31,27 @@ class LabApiError(LabCliError):
         self.detail = detail
 
 
+def response_error(response: httpx.Response) -> LabApiError:
+    status = response.status_code
+    detail = response.reason_phrase or f"HTTP {status}"
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        if isinstance(code := body.get("error_code"), str):
+            detail = f"HTTP {status} {code}"
+            if status not in (401, 403) and isinstance(command := body.get("command"), str):
+                detail += f" ({command} exited {body.get('exit_code')})"
+                if isinstance(stderr := body.get("raw_stderr"), str) and stderr:
+                    detail += "\n" + stderr
+        elif body.get("detail"):
+            detail = str(body["detail"])
+    elif response.text.strip():
+        detail = response.text.strip()
+    return LabApiError(status, detail)
+
+
 class LabHelperOfflineError(LabApiError):
     """Raised when the Thin Helper Layer HTTP endpoint is offline or unreachable."""
 
@@ -298,8 +319,11 @@ class LabApiClient:
         *,
         json: Optional[Any] = None,
         params: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Any:
         headers: Dict[str, str] = {"Accept": "application/json"}
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
 
@@ -315,15 +339,7 @@ class LabApiClient:
             raise LabHelperOfflineError(self.base_url, str(exc)) from exc
 
         if response.status_code >= 400:
-            detail = response.reason_phrase or f"HTTP {response.status_code}"
-            try:
-                body = response.json()
-                if isinstance(body, dict) and body.get("detail"):
-                    detail = str(body["detail"])
-            except ValueError:
-                if response.text.strip():
-                    detail = response.text.strip()
-            raise LabApiError(response.status_code, detail)
+            raise response_error(response)
 
         if response.status_code == 204 or not response.content:
             return {}

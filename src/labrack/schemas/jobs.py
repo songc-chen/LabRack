@@ -15,7 +15,7 @@ class JobSubmitRequest(BaseModel):
 
     node_id: str = Field(min_length=1)
     qos: QosName = "normal"
-    gpu_count: int = Field(default=1, ge=0)
+    gpu_count: Optional[int] = Field(default=None, ge=0)
     cpus: Optional[int] = Field(default=None, ge=1)
     mem_gb: Optional[float] = Field(default=None, gt=0.0)
     min_vram_gb: Optional[float] = Field(default=None, gt=0.0)
@@ -54,6 +54,7 @@ class JobSubmitResponse(BaseModel):
     cpus: int
     mem_gb: float
     proportional_defaults_applied: bool = False
+    warning: Optional[str] = None
     reservation_name: Optional[str] = None
 
 

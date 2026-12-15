@@ -149,7 +149,7 @@ class PatrolService:
             if normalize_slurm_state(j.raw_state) in _ALLOCATED_STATES
         ]
         running_jobs = [
-            j for j in raw_jobs if normalize_slurm_state(j.raw_state) == "running"
+            j for j in raw_jobs if not j.lease_id and normalize_slurm_state(j.raw_state) == "running"
         ]
         gpu_job_map: Dict[int, RawSlurmJob] = {}
         for job in allocated_jobs:

@@ -519,6 +519,7 @@ export function App() {
                 isAuthenticated={isAuthenticated}
                 fleet={fleet}
                 refreshVersion={myJobsRefreshVersion}
+                ownerId={currentUser?.user_id}
                 onJobsChanged={handleJobsChanged}
                 onSelectJob={(nodeId, jobId) =>
                   setDrawerSelection({ kind: "job", nodeId, jobId })
@@ -617,6 +618,10 @@ export function App() {
           dict={dict}
           isAuthenticated={isAuthenticated}
           onJobSubmitted={handleJobsChanged}
+          onViewLease={() => {
+            setLaunchRequest(null);
+            navigate("/my-jobs");
+          }}
           onViewSubmittedJob={(nodeId, jobId) => {
             setLaunchRequest(null);
             navigate("/my-jobs");

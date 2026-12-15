@@ -624,7 +624,7 @@ class FleetService:
                     owners=res.owners, reason=res.reason,
                 )
             if job:
-                slot.state = "busy_dev" if job.qos == "dev" else "busy_batch"
+                slot.state = "busy_dev" if job.lease_id or job.qos == "dev" else "busy_batch"
                 slot.owner = self._identity.resolve(node_cfg.node_id, job.local_username)
                 slot.job_id = job.job_id
                 slot.qos = job.qos
@@ -924,7 +924,9 @@ class FleetService:
             remaining_minutes = max(0, raw.walltime_limit_minutes - raw.elapsed_minutes)
 
         badges: List[str] = []
-        if raw.qos == "dev":
+        if raw.lease_id:
+            badges.append("Interactive Lease")
+        elif raw.qos == "dev":
             badges.append("Interactive dev")
         elif raw.qos == "priority":
             badges.append("Admin priority")

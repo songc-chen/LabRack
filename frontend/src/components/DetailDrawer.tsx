@@ -18,6 +18,8 @@ import {
 import { releaseReservation, submitPriorityRequest } from "@/api/adminClient";
 import { fetchJobDetail } from "@/api/client";
 import { cancelJob } from "@/api/jobsClient";
+import { LeasePanel } from "@/components/LeasePanel";
+import { leaseCopy } from "@/i18n/leases";
 import { voluntaryYieldJob } from "@/api/swapsClient";
 import { CurrentUserContext, gpuStatePillMeta } from "@/components/WorkstationCard";
 import { Button } from "@/components/ui/button";
@@ -209,7 +211,7 @@ export function DetailDrawer({
     if (!drawerJob || !drawerNode || !currentUser) return null;
     if (drawerJob.owner.user_id === currentUser.user_id) return null;
     if (
-      drawerJob.qos === "dev" ||
+      drawerJob.qos === "dev" || drawerJob.badges.includes("Interactive Lease") ||
       Boolean(drawerJob.reservation_name) ||
       isCpuOnlyJob(drawerJob)
     ) {
@@ -221,7 +223,7 @@ export function DetailDrawer({
         (cand) =>
           cand.owner.user_id === currentUser.user_id &&
           cand.state === "pending" &&
-          cand.qos !== "dev" &&
+          cand.qos !== "dev" && !cand.badges.includes("Interactive Lease") &&
           !cand.reservation_name &&
           !isCpuOnlyJob(cand),
       )
@@ -273,6 +275,7 @@ export function DetailDrawer({
       (isAdmin ||
         reservation.owners.some((o) => o.user_id === currentUser.user_id)),
   );
+  const interactiveLease = job?.badges.includes("Interactive Lease");
   const isPendingJob = job?.state === "pending";
   const isRunningJob = job?.state === "running" || job?.state === "starting";
   const isActiveJob = Boolean(
@@ -300,8 +303,10 @@ export function DetailDrawer({
     headerPill = { label: meta.label, tone: meta.tone };
   } else if (selection.kind === "job" && job) {
     headerTitle = `Job #${job.job_id}`;
-    headerPill =
-      job.state === "running"
+    const lease = leaseCopy(dict);
+    headerPill = interactiveLease
+      ? (isRunningJob ? { label: lease.running, tone: "teal" } : { label: lease.queued, tone: "amber" })
+      : job.state === "running"
         ? job.qos === "dev"
           ? { label: dict.stateDev, tone: "teal" }
           : { label: dict.stateRunning, tone: "blue" }
@@ -494,7 +499,7 @@ export function DetailDrawer({
                     {dict.drawerQueueRank(job.queue_position)}
                   </Pill>
                 )}
-                {job.badges.map((badge) => (
+                {job.badges.filter((badge) => badge !== "Interactive Lease").map((badge) => (
                   <Pill key={badge} tone="blue">
                     {badge === "Yielded & re-queued"
                       ? dict.badgeYieldedRequeued
@@ -932,7 +937,9 @@ export function DetailDrawer({
                   <span>{dict.drawerActionsLockedNote}</span>
                 </div>
               ) : job ? (
-                isJobOwner ? (
+                isJobOwner && interactiveLease ? (
+                  <LeasePanel dict={dict} ownerId={currentUser?.user_id} job={job} onChanged={onRefresh} />
+                ) : isJobOwner ? (
                   <>
                     <div className="grid grid-cols-2 gap-2">
                       {/* Own PENDING transferable batch job: Step Back + Request Swap */}

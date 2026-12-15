@@ -5,6 +5,9 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
+
+from labrack.adapters.ports import SlurmSubmitError
 
 from labrack.api.deps import require_non_agent_user, require_user
 from labrack.schemas.jobs import (
@@ -17,6 +20,7 @@ from labrack.schemas.jobs import (
 )
 from labrack.services.auth import AuthContext
 from labrack.services.jobs import (
+    JobChoiceError,
     JobForbiddenError,
     JobNotFoundError,
     JobsService,
@@ -53,6 +57,22 @@ def _raise_http(exc: Exception) -> None:
     raise exc
 
 
+def submission_error_response(exc: JobChoiceError | SlurmSubmitError) -> JSONResponse:
+    command_failed = isinstance(exc, SlurmSubmitError)
+    status = 502 if command_failed else 422
+    return JSONResponse(
+        status_code=status,
+        content={
+            "status": status,
+            "error_code": "SLURM_COMMAND_FAILED" if command_failed else exc.error_code,
+            "detail": str(exc),
+            "command": "sbatch" if command_failed else None,
+            "exit_code": exc.exit_code if command_failed else None,
+            "raw_stderr": exc.raw_stderr if command_failed else None,
+        },
+    )
+
+
 @router.post("/jobs", response_model=JobSubmitResponse)
 def submit_job(
     payload: JobSubmitRequest,
@@ -66,6 +86,8 @@ def submit_job(
             payload,
             source=auth.scope,
         )
+    except (JobChoiceError, SlurmSubmitError) as exc:
+        return submission_error_response(exc)
     except (
         JobValidationError,
         JobForbiddenError,
@@ -130,6 +152,8 @@ def rerun_template(
             overrides=payload,
             source="web",
         )
+    except (JobChoiceError, SlurmSubmitError) as exc:
+        return submission_error_response(exc)
     except (
         JobValidationError,
         JobForbiddenError,

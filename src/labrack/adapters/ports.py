@@ -20,6 +20,15 @@ class AdapterError(RuntimeError):
     """Base error raised by external OS/Slurm/telemetry adapters."""
 
 
+class SlurmSubmitError(AdapterError):
+    """A failed scheduler command with private operator diagnostics."""
+
+    def __init__(self, exit_code: int, raw_stderr: str):
+        self.exit_code = exit_code
+        self.raw_stderr = raw_stderr
+        super().__init__(f"sbatch exited {exit_code}")
+
+
 class NodeUnreachableError(AdapterError):
     """Raised when a workstation's Slurm daemon or telemetry endpoint cannot be reached."""
 

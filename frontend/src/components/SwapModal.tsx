@@ -89,7 +89,7 @@ export function SwapModal({
           j.node_id === nodeId &&
           j.job_id !== requesterJob.job_id &&
           j.state === "running" &&
-          j.qos !== "dev" &&
+          j.qos !== "dev" && !j.badges.includes("Interactive Lease") &&
           !j.reservation_name &&
           !isCpuOnlyJob(j) &&
           j.owner.user_id !== requesterJob.owner.user_id &&
@@ -101,7 +101,7 @@ export function SwapModal({
             j.node_id === nodeId &&
             j.job_id !== requesterJob.job_id &&
             j.state === "pending" &&
-            j.qos !== "dev" &&
+            j.qos !== "dev" && !j.badges.includes("Interactive Lease") &&
             !j.reservation_name &&
             !isCpuOnlyJob(j) &&
             j.owner.user_id !== requesterJob.owner.user_id &&

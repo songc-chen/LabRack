@@ -68,7 +68,7 @@ else
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
-    if sbatch --qos=priority --time=00:01:00 --wrap="hostname" >/dev/null 2>&1; then
+    if sbatch --qos=priority --gpus=1 --time=00:01:00 --wrap="hostname" >/dev/null 2>&1; then
         fail "T1b: regular user unexpectedly allowed to self-submit --qos=priority"
     else
         pass "T1b: regular user rejected from self-submitting --qos=priority"
@@ -78,12 +78,12 @@ elif [ -n "${AS_USER}" ]; then
         fail "T1b: --as-user '${AS_USER}' does not exist"
     else
         if command -v runuser >/dev/null 2>&1; then
-            if runuser -u "${AS_USER}" -- sbatch --qos=priority --time=00:01:00 --wrap="hostname" >/dev/null 2>&1; then
+            if runuser -u "${AS_USER}" -- sbatch --qos=priority --gpus=1 --time=00:01:00 --wrap="hostname" >/dev/null 2>&1; then
                 fail "T1b: regular user '${AS_USER}' unexpectedly allowed to self-submit --qos=priority"
             else
                 pass "T1b: regular user '${AS_USER}' rejected from self-submitting --qos=priority"
             fi
-        elif su -s /bin/bash "${AS_USER}" -c 'sbatch --qos=priority --time=00:01:00 --wrap="hostname"' >/dev/null 2>&1; then
+        elif su -s /bin/bash "${AS_USER}" -c 'sbatch --qos=priority --gpus=1 --time=00:01:00 --wrap="hostname"' >/dev/null 2>&1; then
             fail "T1b: regular user '${AS_USER}' unexpectedly allowed to self-submit --qos=priority"
         else
             pass "T1b: regular user '${AS_USER}' rejected from self-submitting --qos=priority"
@@ -148,7 +148,7 @@ fi
 # ---------------------------------------------------------------------------
 # Test 5: proctrack/cgroup full process-tree cleanup on scancel
 # ---------------------------------------------------------------------------
-J_TREE="$(sbatch --parsable --qos=normal --cpus-per-task=1 --mem=1G --time=00:02:00 \
+J_TREE="$(sbatch --parsable -p cpu --qos=normal --cpus-per-task=1 --mem=1G --time=00:02:00 \
     --output="${TMP_DIR}/tree.out" \
     --wrap='sleep 300 & echo $!; wait')"
 CREATED_JOBS+=("${J_TREE}")
@@ -177,7 +177,7 @@ fi
 # ---------------------------------------------------------------------------
 HELD_JOBS=()
 for i in 1 2 3 4 5; do
-    HJ="$(sbatch --parsable --hold --qos=normal --cpus-per-task=1 --mem=512M --time=00:01:00 \
+    HJ="$(sbatch --parsable -p cpu --hold --qos=normal --cpus-per-task=1 --mem=512M --time=00:01:00 \
         --output=/dev/null --wrap='sleep 10' 2>/dev/null || true)"
     if [ -n "${HJ}" ]; then
         HELD_JOBS+=("${HJ}")
@@ -185,7 +185,7 @@ for i in 1 2 3 4 5; do
     fi
 done
 if [ "${#HELD_JOBS[@]}" -eq 5 ]; then
-    if SIXTH="$(sbatch --parsable --hold --qos=normal --cpus-per-task=1 --mem=512M --time=00:01:00 \
+    if SIXTH="$(sbatch --parsable -p cpu --hold --qos=normal --cpus-per-task=1 --mem=512M --time=00:01:00 \
         --output=/dev/null --wrap='sleep 10' 2>/dev/null)"; then
         CREATED_JOBS+=("${SIXTH}")
         fail "T6: 6th normal job was unexpectedly accepted (MaxSubmitJobsPerUser=5 not enforced)"
@@ -353,7 +353,7 @@ fi
 # ---------------------------------------------------------------------------
 SLURM_CFG="$(scontrol show config 2>/dev/null || true)"
 if grep -Eq 'JobAcctGatherType[[:space:]]*=[[:space:]]*jobacct_gather/cgroup' <<< "${SLURM_CFG}"; then
-    ACCT_JID="$(sbatch --parsable --qos=normal --cpus-per-task=1 --mem=512M --time=00:02:00 \
+    ACCT_JID="$(sbatch --parsable -p cpu --qos=normal --cpus-per-task=1 --mem=512M --time=00:02:00 \
         --output=/dev/null \
         --wrap='python3 -c "import time; b=bytearray(64*1024*1024); b[0]=1; b[-1]=1; t=time.time(); s=0
 while time.time()-t < 12: s += 1"' 2>/dev/null || true)"
@@ -385,7 +385,7 @@ fi
 # Test 13: cgroup swap isolation (memory overrun OOM-killed instead of thrashing swap)
 # ---------------------------------------------------------------------------
 if [ -r /etc/slurm/cgroup.conf ] && grep -Eq '^[[:space:]]*ConstrainSwapSpace=yes' /etc/slurm/cgroup.conf; then
-    OOM_OUT="$(srun --qos=normal --cpus-per-task=1 --mem=128M --time=00:01:00 \
+    OOM_OUT="$(srun -p cpu --qos=normal --cpus-per-task=1 --mem=128M --time=00:01:00 \
         python3 -c 'b = bytearray(400 * 1024 * 1024); b[-1] = 1; print("NO_OOM")' 2>&1 || true)"
     if printf '%s\n' "${OOM_OUT}" | grep -qx 'NO_OOM'; then
         fail "T13: 400 MB allocation inside 128 MB --mem cgroup unexpectedly completed (swap isolation not enforced)"

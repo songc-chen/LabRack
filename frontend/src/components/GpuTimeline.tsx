@@ -3,6 +3,7 @@ import { gpuStatePillMeta } from "@/components/WorkstationCard";
 import { Pill } from "@/components/ui/pill";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import type { Dictionary } from "@/i18n/dictionary";
+import { leaseCopy } from "@/i18n/leases";
 import { cn } from "@/lib/utils";
 import type {
   DrawerSelection,
@@ -175,7 +176,7 @@ export function GpuTimeline({
           Math.max(15, job.walltime_limit_minutes - job.elapsed_minutes);
         const clampedEnd = Math.min(horizonMinutes, Math.max(20, remaining));
         const widthPct = Math.max(7, (clampedEnd / horizonMinutes) * 100);
-        const kind = job.qos === "dev" ? "dev" : "batch";
+        const kind = job.qos === "dev" || job.badges.includes("Interactive Lease") ? "dev" : "batch";
 
         for (const gpuIdx of job.allocated_gpu_indices) {
           const list = segmentsByGpu.get(gpuIdx);
@@ -469,8 +470,8 @@ export function GpuTimeline({
                 </span>
               )}
               {job.badges.map((badge) => (
-                <Pill key={badge} tone="blue">
-                  {badge}
+                <Pill key={badge} tone={badge === "Interactive Lease" ? "amber" : "blue"}>
+                  {badge === "Interactive Lease" ? leaseCopy(dict).queued : badge}
                 </Pill>
               ))}
             </button>

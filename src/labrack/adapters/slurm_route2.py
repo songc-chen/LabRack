@@ -18,10 +18,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import httpx
 
+from labrack.adapters.lease_scheduler import LeaseCommand
 from labrack.adapters.ports import (
     AdapterError,
     NodePrivilegeError,
     NodeUnreachableError,
+    SlurmSubmitError,
 )
 from labrack.config import HelperConfig, NodeConfig
 from labrack.models import (
@@ -596,6 +598,50 @@ class Route2SlurmAdapter:
             self._client = httpx.Client(transport=transport, timeout=timeout)
             self._owns_client = True
 
+    def _lease_action(self, action: str, record: dict, minutes: int | None = None):
+        from labrack.adapters.lease import SchedulerFailure, cancel_not_sent, local_action
+
+        node = self._require_node(record["node_id"])
+        command = LeaseCommand(**{
+            key: record[key] for key in LeaseCommand.model_fields if key in record
+        })
+        checked = command.checked(self._config, node.node_id)
+        if not node.agent_url:
+            return local_action(action, checked, minutes)
+        payload = {"command": command.model_dump(), "minutes": minutes}
+        try:
+            data = self._post_agent(node, f"/slurm/lease/{action}", payload)
+        except NodeUnreachableError as exc:
+            # A read timeout, like a lost reply, cannot prove non-delivery.
+            if action == "cancel" and isinstance(
+                exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+            ):
+                raise cancel_not_sent() from exc
+            raise
+        if "failure" in data:
+            raise SchedulerFailure(**data["failure"])
+        if "result" not in data:
+            raise AdapterError("Missing lease operation result")
+        return data["result"]
+
+    def lease_submit(self, record: dict) -> dict:
+        return self._lease_action("submit", record)
+
+    def lease_observe(self, record: dict) -> dict | None:
+        return self._lease_action("observe", record)
+
+    def lease_activity(self, record: dict) -> dict | None:
+        return self._lease_action("activity", record)
+
+    def lease_cancel(self, record: dict) -> None:
+        self._lease_action("cancel", record)
+
+    def lease_update(self, record: dict, minutes: int) -> None:
+        self._lease_action("update", record, minutes)
+
+    def lease_contested(self, record: dict) -> bool:
+        return self._lease_action("contested", record) is not False
+
     def close(self) -> None:
         if self._owns_client:
             self._client.close()
@@ -1027,7 +1073,7 @@ class Route2SlurmAdapter:
                 self._bin_cmd(node_cfg, "squeue"),
                 "-h",
                 "-o",
-                "%i|%u|%P|%q|%T|%r|%C|%m|%l|%M|%V|%S|%y|%Q|%v",
+                "%i|%u|%P|%q|%T|%r|%C|%m|%l|%M|%V|%S|%y|%Q|%v|%b|%k",
             ],
         )
         if rc_sq != 0:
@@ -1505,16 +1551,13 @@ class Route2SlurmAdapter:
             err_text = stderr.strip()
             if err_text and _is_sudo_privilege_error(err_text):
                 logger.error(
-                    "sbatch privilege error on %s for user %s (exit %s): %s",
+                    "sbatch privilege error on %s for user %s (exit %s)",
                     submission.node_id,
                     user,
                     rc,
-                    err_text,
                 )
                 raise NodePrivilegeError(NODE_AGENT_PRIVILEGE_ERROR_MSG)
-            raise AdapterError(
-                f"sbatch failed on {submission.node_id}: {err_text or stdout.strip() or f'exit {rc}'}"
-            )
+            raise SlurmSubmitError(rc, stderr)
 
         stdout_lines = [ln.strip() for ln in stdout.strip().splitlines() if ln.strip()]
         if not stdout_lines:
@@ -2008,6 +2051,8 @@ class Route2SlurmAdapter:
             if len(parts) > 13 and parts[13].strip().lstrip("-").isdigit()
             else 1000
         )
+        tag = parts[16] if len(parts) == 17 else ""
+        lease_id = tag.removeprefix("labrack:lease:") if tag.startswith("labrack:lease:") else None
         reservation_name = _clean_nullable(parts[14]) if len(parts) > 14 else None
         gpu_count = 0 if partition == cpu_partition else 1
         if len(parts) > 15:
@@ -2020,6 +2065,7 @@ class Route2SlurmAdapter:
         estimated_start_at = start_dt if norm == "pending" else None
 
         return RawSlurmJob(
+            lease_id=lease_id or None,
             job_id=job_id,
             node_id=node_id,
             local_username=local_username,
@@ -2252,7 +2298,10 @@ class Route2SlurmAdapter:
                     mem_gb=actual_mem_gb,
                 )
 
+        comment = kv.get("Comment", "")
+        lease_id = comment.removeprefix("labrack:lease:") if comment.startswith("labrack:lease:") else None
         job = RawSlurmJob(
+            lease_id=lease_id or None,
             job_id=job_id,
             node_id=node_id,
             local_username=local_username,
@@ -2299,6 +2348,7 @@ class Route2SlurmAdapter:
         use_sc_mem = sc_present is None or "mem_gb" in sc_present
         return sq.model_copy(
             update={
+                "lease_id": sc.lease_id or sq.lease_id,
                 "gpu_count": sc.gpu_count if use_sc_gpu else sq.gpu_count,
                 "allocated_gpu_indices": sc.allocated_gpu_indices,
                 "allocated_cpu_cores": (

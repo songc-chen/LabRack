@@ -1,0 +1,115 @@
+-- Slurm 23.11 cli_filter/lua.
+-- Declare only verified site ceilings in minutes. Unknown limits do not warn.
+-- setup_pilot_node.sh renders these values from the pilot policy.
+local qos_limits = {}
+local default_qos = nil
+local partition_limits = {}
+local default_partition = nil
+local warned = false
+
+local function present(value)
+    return value ~= nil and value ~= "" and value ~= "unset"
+end
+
+local function gpu_count(value)
+    if not present(value) then return false end
+    -- Accept counts and typed counts, including comma-separated GPU types.
+    local positive = false
+    for item in tostring(value):gmatch("[^,]+") do
+        local count = item:match("^(%d+)$") or item:match("^[^:]+:(%d+)$")
+        if not count then return false end
+        positive = positive or tonumber(count) > 0
+    end
+    return positive
+end
+
+local function requests_gpu(options)
+    if gpu_count(options.gpus)
+        or gpu_count(options["gpus-per-node"])
+        or gpu_count(options["gpus-per-socket"])
+        or gpu_count(options["gpus-per-task"]) then
+        return true
+    end
+    local gres = tostring(options.gres or "")
+    for item in tostring(options["tres-per-task"] or ""):gmatch("[^,]+") do
+        local resource = item:match("^gres/(gpu.*)$")
+        if resource then gres = gres .. "," .. resource end
+    end
+    for item in gres:gmatch("[^,]+") do
+        if item == "gpu" then return true end
+        local count = item:match("^gpu:(%d+)$") or item:match("^gpu:[^:]+:(%d+)$")
+        if count and tonumber(count) > 0 then return true end
+        if not count and item:match("^gpu:[^:]+$") then return true end
+    end
+    return false
+end
+
+local function duration_minutes(value)
+    local raw = tostring(value)
+    local days, clock = raw:match("^(%d+)%-(.+)$")
+    local fields = {}
+    for field in (clock or raw):gmatch("[^:]+") do
+        if not field:match("^%d+$") then return nil end
+        fields[#fields + 1] = tonumber(field)
+    end
+    if #fields == 0 or #fields > 3 then return nil end
+    if days then
+        return tonumber(days) * 1440 + fields[1] * 60 + (fields[2] or 0)
+            + math.ceil((fields[3] or 0) / 60)
+    end
+    if #fields == 3 then
+        return fields[1] * 60 + fields[2] + math.ceil(fields[3] / 60)
+    end
+    return fields[1] + math.ceil((fields[2] or 0) / 60)
+end
+
+function slurm_cli_setup_defaults(options, early)
+    return slurm.SUCCESS
+end
+
+function slurm_cli_pre_submit(options, offset)
+    local kind = options.type
+    if kind ~= "sbatch" and kind ~= "srun" and kind ~= "salloc" then
+        return slurm.SUCCESS
+    end
+    -- Only srun can attach to an existing allocation. Slurm validates the job ID.
+    if kind == "srun" and tostring(options.jobid):match("^[1-9]%d*$") then
+        return slurm.SUCCESS
+    end
+    local command = kind .. " --gpus=1 --time=00:30:00"
+    if kind == "sbatch" then
+        command = command .. " train.sh"
+    elseif kind == "srun" then
+        command = command .. " --pty bash"
+    end
+    if not present(options.time) then
+        slurm.log_error("Set --time to your best estimate so Slurm can backfill shorter jobs. Example: " .. command)
+        return slurm.ERROR
+    end
+    local gpu = requests_gpu(options)
+    if options.partition == "cpu" and gpu then
+        slurm.log_error("The CPU partition cannot request GPUs. Choose -p cpu without GPU options or use the GPU partition.")
+        return slurm.ERROR
+    end
+    if options.partition ~= "cpu" and not gpu then
+        slurm.log_error("Select GPUs or use -p cpu for CPU-only work. Example: " .. command)
+        return slurm.ERROR
+    end
+    local qos = present(options.qos) and options.qos or default_qos
+    local limit = qos_limits[qos]
+    local partition = present(options.partition) and options.partition or default_partition
+    local partition_limit = partition_limits[partition]
+    limit = partition_limit and limit and math.min(limit, partition_limit)
+    local minutes = duration_minutes(options.time)
+    if not warned and minutes and limit and minutes * 10 >= limit * 9 and minutes <= limit then
+        slurm.log_info("This time limit is near the maximum. Finishing or releasing early returns resources immediately.")
+        warned = true
+    end
+    return slurm.SUCCESS
+end
+
+function slurm_cli_post_submit(offset, jobid, stepid)
+    return slurm.SUCCESS
+end
+
+return slurm.SUCCESS

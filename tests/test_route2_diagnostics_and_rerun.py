@@ -295,6 +295,7 @@ def test_jobs_api_returns_400_for_missing_path_and_503_sanitized_for_sudo_privil
             json={
                 "node_id": "node-2",
                 "gpu_count": 1,
+                "walltime_minutes": 30,
                 "work_dir": "/home/bob_lab/does_not_exist",
                 "script_path": "/home/bob_lab/proj/train.sh",
             },
@@ -308,6 +309,7 @@ def test_jobs_api_returns_400_for_missing_path_and_503_sanitized_for_sudo_privil
             json={
                 "node_id": "node-2",
                 "gpu_count": 1,
+                "walltime_minutes": 30,
                 "work_dir": "/home/bob_lab/proj",
                 "script_path": "/home/bob_lab/proj/train.sh",
             },
@@ -326,6 +328,7 @@ def test_jobs_api_returns_400_for_missing_path_and_503_sanitized_for_sudo_privil
             json={
                 "node_id": "node-2",
                 "gpu_count": 1,
+                "walltime_minutes": 30,
                 "work_dir": "/home/bob_lab/proj",
                 "script_path": "/home/bob_lab/proj/train.sh",
             },

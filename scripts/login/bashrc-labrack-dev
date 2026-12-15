@@ -1,0 +1,21 @@
+# Append to /etc/bash.bashrc. The profile guard also covers login shells.
+if [[ -r /etc/profile.d/labrack-dev.sh ]]; then
+    . /etc/profile.d/labrack-dev.sh
+fi
+
+# Only the first shell launched by the attached step owns the prompt.
+if [[ ${LABRACK_DEV_ATTACHED:-} == 1 && -n ${SLURM_JOB_ID:-} ]]; then
+    unset LABRACK_DEV_ATTACHED
+    if [[ $- == *i* && -t 0 && -t 1 && ${LABRACK_DEV_PROMPT:-} != off &&
+          -z ${SSH_ORIGINAL_COMMAND:-}${BASH_EXECUTION_STRING:-} ]]; then
+        # Wait until the user's .bashrc has set PS1. Keep existing prompt hooks.
+        _labrack_dev_prompt() {
+            local status=$?
+            if [[ ${PS1:-} != '[Dev] '* ]]; then
+                PS1="[Dev] ${PS1:-}"
+            fi
+            return "$status"
+        }
+        PROMPT_COMMAND+=(_labrack_dev_prompt)
+    fi
+fi

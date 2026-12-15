@@ -207,6 +207,7 @@ export interface Dictionary {
   launchWorkDirRequired: string;
   launchScriptRequired: string;
   launchSubmitFailed: string;
+  launchChooseResources: string;
   launchSubmitSuccess: (
     jobId: string,
     localUser: string,
@@ -627,6 +628,7 @@ const en: Dictionary = {
   launchScriptRequired:
     "Direct Web submission requires an existing local script path on this workstation.",
   launchSubmitFailed: "Job submission failed",
+  launchChooseResources: "Choose GPUs or CPU only, then choose a time limit.",
   launchSubmitSuccess: (jobId, localUser, cpus, memGb, isCpuOnly) =>
     isCpuOnly
       ? `Submitted CPU-only job #${jobId} as ${localUser} (${cpus} vCPU · ${memGb} GB RAM)`
@@ -1083,6 +1085,7 @@ const zh: Dictionary = {
   launchScriptRequired:
     "网页直接提交需要填写目标工作站上已有的本地脚本路径（script_path）。",
   launchSubmitFailed: "提交任务失败",
+  launchChooseResources: "请选择 GPU 数量或纯 CPU，再选择时限。",
   launchSubmitSuccess: (jobId, localUser, cpus, memGb, isCpuOnly) =>
     isCpuOnly
       ? `已提交纯 CPU 任务 #${jobId}（${localUser}，${cpus} vCPU · ${memGb} GB 内存）`

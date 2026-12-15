@@ -25,6 +25,7 @@ from labrack.api.routers.agent import router as agent_router
 from labrack.api.routers.fairshare import router as fairshare_router
 from labrack.api.routers.inbox import router as inbox_router
 from labrack.api.routers.jobs import router as jobs_router
+from labrack.api.routers.leases import router as leases_router
 from labrack.api.routers.swaps import router as swaps_router
 from labrack.config import HelperConfig
 from labrack.identity import IdentityResolver
@@ -41,6 +42,7 @@ from labrack.services.auth import AuthService
 from labrack.services.fairshare import FairshareService
 from labrack.services.fleet import FleetService
 from labrack.services.jobs import JobsService
+from labrack.services.leases import LeaseService
 from labrack.services.nice_reconciler import NiceReconciler
 from labrack.services.notifications import NotificationService
 from labrack.services.patrol import PatrolService
@@ -191,6 +193,7 @@ def create_app(
     app.state.fairshare_service = resolved_fairshare
     app.state.nice_reconciler = resolved_reconciler
     app.state.jobs_service = resolved_jobs
+    app.state.lease_service = LeaseService(config, resolved_store, slurm, clock)
     app.state.swap_service = resolved_swaps
     app.state.admin_service = resolved_admin
     app.state.fleet_service = fleet_service
@@ -286,6 +289,7 @@ def create_app(
         inbox_router,
         fairshare_router,
         jobs_router,
+        leases_router,
         swaps_router,
         admin_router,
         agent_router,

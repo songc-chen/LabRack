@@ -18,6 +18,7 @@ import {
   type JobTemplateView,
 } from "@/api/jobsClient";
 import { LaunchJobModal } from "@/components/LaunchJobModal";
+import { LeasePanel } from "@/components/LeasePanel";
 import { PairingCard } from "@/components/PairingCard";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -50,6 +51,7 @@ export interface JobHistoryEntry {
 }
 
 interface MyJobsPageProps {
+  ownerId?: string;
   dict: Dictionary;
   /** Populated by Ticket #04/#05 once authenticated browser session exists. */
   isAuthenticated?: boolean;
@@ -135,6 +137,7 @@ function statePillTone(job: PublicJobView): PillTone {
 export function MyJobsPage({
   dict,
   isAuthenticated = false,
+  ownerId,
   activeJobs,
   historyEntries,
   onRerun,
@@ -233,15 +236,16 @@ export function MyJobsPage({
     return map;
   }, [effectiveFleet]);
 
-  const displayedJobs = activeJobs ?? fetchedJobs;
+  const allJobs = activeJobs ?? fetchedJobs;
+  const displayedJobs = useMemo(() => allJobs.filter((job) => !job.badges.includes("Interactive Lease")), [allJobs]);
 
   const activeJobKeys = useMemo(() => {
     const keys = new Set<string>();
-    for (const job of displayedJobs) {
+    for (const job of allJobs) {
       keys.add(`${job.node_id}:${job.job_id}`);
     }
     return keys;
-  }, [displayedJobs]);
+  }, [allJobs]);
 
   // Exclude templates whose latest job is still active (RUNNING / PENDING) so
   // live jobs in My Jobs above are never duplicated into the History section.
@@ -332,6 +336,8 @@ export function MyJobsPage({
           <span className="text-[13px] font-medium text-tone-blue">{notice}</span>
         </div>
       )}
+
+      <LeasePanel dict={dict} ownerId={ownerId} refreshVersion={refreshVersion} onChanged={onJobsChanged} />
 
       {/* Top section: #JobID square card grid (Status, Time / Walltime, Actions, GPU resource bars) */}
       <section

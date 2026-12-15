@@ -1,4 +1,4 @@
-"""Tests for CLI node auto-detection, interactive `labrack dev` exit guard,
+"""Tests for CLI node auto-detection,
 `labrack request` subcommands, and unified `labrack` inbox/notification copy.
 """
 
@@ -6,10 +6,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
-import shlex
-import shutil
-import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -35,7 +31,6 @@ from labrack.services.notifications import NotificationService
 from labrack.services.patrol import PatrolService
 from labrack.store import OperationalStore
 from labrack.cli import (
-    build_dev_subshell_launcher,
     detect_local_node,
     main as lab_cli_main,
 )
@@ -44,44 +39,6 @@ from labrack.client import LabApiClient
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"
 INITIAL_NOW = datetime(2026, 12, 11, 9, 0, 0, tzinfo=timezone.utc)
-
-
-def _can_run_bash() -> bool:
-    if os.name != "nt":
-        return shutil.which("bash") is not None
-    if shutil.which("wsl") is None:
-        return False
-    probe = subprocess.run(
-        ["wsl", "bash", "-lc", "command -v bash"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=10,
-    )
-    return probe.returncode == 0
-
-
-requires_bash = pytest.mark.skipif(
-    not _can_run_bash(),
-    reason="bash (or wsl bash on Windows) is required to test interactive dev subshell",
-)
-
-
-def _run_bash_stdin(script_body: str, *, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
-    cmd = ["bash", "-s"] if os.name != "nt" else ["wsl", "bash", "-s"]
-    proc = subprocess.run(
-        cmd,
-        input=script_body.replace("\r\n", "\n").encode("utf-8"),
-        capture_output=True,
-        check=False,
-        timeout=timeout,
-    )
-    return subprocess.CompletedProcess(
-        args=proc.args,
-        returncode=proc.returncode,
-        stdout=proc.stdout.decode("utf-8", errors="replace"),
-        stderr=proc.stderr.decode("utf-8", errors="replace"),
-    )
 
 
 def _make_assertion(
@@ -197,85 +154,6 @@ def test_detect_local_node_matches_hostname_slurm_node_and_single_node_fallback(
     # Unmatched single-node fleet -> automatic fallback to sole node
     single_node = [{"node_id": "node-2", "hostname": "ubuntu", "slurm_node": "ubuntu"}]
     assert detect_local_node(single_node) == "node-2"
-
-
-# ---------------------------------------------------------------------------
-# 2. `labrack dev` visual boundary, bare `exit` guard, and `labrack exit`
-# ---------------------------------------------------------------------------
-
-
-def test_cli_exit_outside_dev_lease_is_safe_and_dev_launcher_has_no_export_f(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("LABRACK_DEV_LEASE", raising=False)
-
-    out = io.StringIO()
-    err = io.StringIO()
-    code = lab_cli_main(["exit"], stdout=out, stderr=err)
-    assert code == 0
-    assert err.getvalue() == ""
-    assert "Not inside an active labrack dev lease" in out.getvalue()
-
-    launcher = build_dev_subshell_launcher(1)
-    assert "[[ $- == *i* ]]" in launcher
-    assert "IGNOREEOF=1" in launcher
-    assert "[dev #${SLURM_JOB_ID:-dev} | 1 GPU]" in launcher
-    assert "builtin exit 0" in launcher
-    assert "command labrack" in launcher
-    assert "export -f" not in launcher
-
-
-@requires_bash
-def test_dev_subshell_interactive_prompt_exit_guard_and_child_script_isolation() -> None:
-    launcher = build_dev_subshell_launcher(1)
-    harness = f"""
-set -euo pipefail
-WORK_TMP="$(mktemp -d /tmp/labrack_dev_test.XXXXXX)"
-trap 'rm -rf "$WORK_TMP"' EXIT
-mkdir -p "$WORK_TMP/bin" "$WORK_TMP/home" "$WORK_TMP/tmp"
-cat <<'EOF' > "$WORK_TMP/bin/labrack"
-#!/usr/bin/env bash
-printf 'STUB_LABRACK:%s\\n' "$*"
-EOF
-chmod +x "$WORK_TMP/bin/labrack"
-
-export HOME="$WORK_TMP/home"
-export TMPDIR="$WORK_TMP/tmp"
-export PATH="$WORK_TMP/bin:/usr/bin:/bin"
-export SLURM_JOB_ID=26
-export PS1='user@host:~$ '
-
-set +e
-bash -c {shlex.quote(launcher)} <<'CMDS'
-printf 'PROMPT=%s\\n' "$PS1"
-printf 'EOF_VAL=%s\\n' "$IGNOREEOF"
-exit
-printf 'AFTER_BARE_EXIT=still_alive\\n'
-bash -c 'exit 42'
-printf 'CHILD_SCRIPT_RC=%d\\n' "$?"
-labrack status --mine
-labrack exit
-printf 'SHOULD_NOT_RUN=1\\n'
-CMDS
-rc=$?
-set -e
-printf 'SHELL_RC=%d\\n' "$rc"
-printf 'LEFTOVER_RC=%d\\n' "$(find "$WORK_TMP/tmp" -maxdepth 1 -name 'labrack-dev-rc.*' | wc -l)"
-"""
-    proc = _run_bash_stdin(harness)
-    combined_out = proc.stdout
-    combined_err = proc.stderr
-
-    assert proc.returncode == 0, combined_err
-    assert "PROMPT=[dev #26 | 1 GPU] " in combined_out
-    assert "EOF_VAL=1" in combined_out
-    assert "AFTER_BARE_EXIT=still_alive" in combined_out
-    assert "CHILD_SCRIPT_RC=42" in combined_out
-    assert "STUB_LABRACK:status --mine" in combined_out
-    assert "SHOULD_NOT_RUN=1" not in combined_out
-    assert "SHELL_RC=0" in combined_out
-    assert "LEFTOVER_RC=0" in combined_out
-    assert "labrack exit" in combined_err
 
 
 # ---------------------------------------------------------------------------
@@ -567,7 +445,7 @@ def test_cli_offline_helper_reports_actionable_diagnostics_and_slurm_fallback() 
 
     for argv in (
         ["status"],
-        ["run", "--local", "--gpus", "1", "--", "python", "train.py"],
+        ["run", "--local", "--time", "30m", "--gpus", "1", "--", "python", "train.py"],
     ):
         stdout = io.StringIO()
         stderr = io.StringIO()

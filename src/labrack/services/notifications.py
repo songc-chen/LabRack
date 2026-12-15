@@ -341,6 +341,8 @@ class NotificationService:
                     "Only the job owner or an administrator can cancel this job"
                 )
             try:
+                if job.lease_id:
+                    raise NotificationValidationError("Use lease release for interactive allocations")
                 self._slurm.cancel_job(node_id, job_id)
             except AdapterError as exc:
                 raise NotificationUpstreamError(str(exc)) from exc

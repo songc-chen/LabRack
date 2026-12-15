@@ -12,6 +12,7 @@ from labrack.adapters.ports import (
     NodePrivilegeError,
     NodeUnreachableError,
     SlurmAdapter,
+    SlurmSubmitError,
 )
 
 if TYPE_CHECKING:
@@ -92,6 +93,14 @@ def _utc_now() -> datetime:
 
 class JobValidationError(ValueError):
     """Raised when a job request violates node capacity, QOS, or path rules (HTTP 400)."""
+
+
+class JobChoiceError(JobValidationError):
+    """A new submission lacks an explicit duration or resource choice."""
+
+    def __init__(self, error_code: str, message: str):
+        super().__init__(message)
+        self.error_code = error_code
 
 
 class JobForbiddenError(PermissionError):
@@ -258,6 +267,22 @@ class JobsService:
                 f"User '{owner_user_id}' has no mapped local Linux account on workstation '{req.node_id}'."
             )
 
+        walltime_minutes = req.walltime_minutes
+        if walltime_minutes is None:
+            raise JobChoiceError(
+                "TIME_REQUIRED",
+                "Set --time to your best estimate so Slurm can backfill shorter jobs. "
+                "Example: sbatch --gpus=1 --time=00:30:00 train.sh",
+            )
+        if req.gpu_count is None:
+            if (req.partition or "").strip() != node.cpu_partition:
+                raise JobChoiceError(
+                    "GPU_CHOICE_REQUIRED",
+                    "Select GPUs or use -p cpu for CPU-only work. "
+                    "Example: sbatch --gpus=1 --time=00:30:00 train.sh",
+                )
+            req = req.model_copy(update={"gpu_count": 0})
+
         proportional_defaults_applied = req.cpus is None or req.mem_gb is None
         is_cpu_only = req.gpu_count == 0
         partition = (
@@ -337,15 +362,6 @@ class JobsService:
                 + ". Submit with qos='normal' and use Priority Request to ask for elevated priority or extended walltime."
             )
 
-        if req.walltime_minutes is None:
-            walltime_minutes = (
-                min(60, policy.dev_qos_max_walltime_minutes)
-                if req.qos == "dev"
-                else min(720, policy.normal_qos_max_walltime_minutes)
-            )
-        else:
-            walltime_minutes = req.walltime_minutes
-
         if req.qos == "dev":
             if req.gpu_count not in (0, 1):
                 raise JobValidationError(
@@ -383,6 +399,15 @@ class JobsService:
                 f"{node.cpu_partition_max_walltime_minutes // 60}h). "
                 f"Reduce --time to <= {node.cpu_partition_max_walltime_minutes}m."
             )
+
+        ceiling = getattr(policy, f"{req.qos}_qos_max_walltime_minutes")
+        if is_cpu_only:
+            ceiling = min(ceiling, node.cpu_partition_max_walltime_minutes)
+        warning = (
+            "This time limit is near the maximum. Finishing or releasing early returns resources immediately."
+            if walltime_minutes * 10 >= ceiling * 9
+            else None
+        )
 
         work_dir = req.work_dir.strip()
         if not work_dir:
@@ -468,6 +493,8 @@ class JobsService:
 
         try:
             raw_job = self._slurm.submit_job(submission)
+        except SlurmSubmitError:
+            raise
         except (NodeUnreachableError, NodePrivilegeError) as exc:
             logger.warning(
                 "Job submit unavailable: node_id=%s user_id=%s qos=%s partition=%s gpus=%d error=%s",
@@ -607,6 +634,7 @@ class JobsService:
             cpus=resolved_cpus,
             mem_gb=resolved_mem_gb,
             proportional_defaults_applied=proportional_defaults_applied,
+            warning=warning,
             reservation_name=reservation_name,
         )
 
@@ -631,6 +659,8 @@ class JobsService:
         owner = self._identity.resolve(node_id, raw_job.local_username)
         if owner.user_id != actor_user_id:
             raise JobForbiddenError("You can only cancel your own jobs")
+        if raw_job.lease_id:
+            raise JobValidationError("Use lease release for interactive allocations")
 
         normalized = normalize_slurm_state(raw_job.raw_state)
         if normalized in _TERMINAL_STATES:
@@ -1032,7 +1062,9 @@ class JobsService:
             )
 
         badges: List[str] = []
-        if raw.qos == "dev":
+        if raw.lease_id:
+            badges.append("Interactive Lease")
+        elif raw.qos == "dev":
             badges.append("Interactive dev")
         elif raw.qos == "priority":
             badges.append("Admin priority")

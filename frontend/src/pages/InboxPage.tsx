@@ -43,6 +43,9 @@ import type { Dictionary } from "@/i18n/dictionary";
 import { cn } from "@/lib/utils";
 import { formatMinutes } from "@/utils/format";
 
+import { LeasePanel } from "@/components/LeasePanel";
+import { leaseCopy, leaseEventTitle } from "@/i18n/leases";
+
 export interface InboxPageProps {
   dict: Dictionary;
   isAuthenticated?: boolean;
@@ -290,6 +293,7 @@ export function InboxPage({
   dict,
   isAuthenticated,
   authenticated,
+  user,
   onNavigate,
   onChanged,
   language,
@@ -578,15 +582,23 @@ export function InboxPage({
               const isUnread = msg.status === "unread";
               const isBusy = busyMessageId === msg.message_id;
               const payload = msg.action_payload ?? {};
+              const leaseId = typeof payload.lease_id === "string" ? payload.lease_id : null;
+              const eventData = payload.data;
+              const leaseActions = eventData && typeof eventData === "object" && "actions" in eventData ? eventData.actions : null;
+              const canReleaseLease = leaseId && Array.isArray(leaseActions) && leaseActions.includes("release");
+              const reviewLease = leaseId && payload.type === "lease.review_requested";
+              const leaseTitle = leaseId ? leaseEventTitle(dict, payload.type) : null;
+              const remaining = eventData && typeof eventData === "object" && "remaining_minutes" in eventData
+                && typeof eventData.remaining_minutes === "number" ? eventData.remaining_minutes : null;
               const availableActions = Array.isArray(payload.available_actions)
                 ? (payload.available_actions as string[])
                 : [];
               const canCancelJob =
                 msg.action_type === "cancel_job" ||
                 availableActions.includes("cancel_job");
-              const canSnooze =
-                msg.category === "idle_nudge" ||
-                availableActions.includes("snooze_idle");
+              const canSnooze = !leaseId && (
+                msg.category === "idle_nudge" || availableActions.includes("snooze_idle")
+              );
               const canReleaseRes =
                 msg.action_type === "release_reservation" ||
                 availableActions.includes("release_reservation");
@@ -709,10 +721,12 @@ export function InboxPage({
 
                   <div>
                     <h3 className="m-0 text-[14.5px] font-[650] text-foreground">
-                      {msg.title}
+                      {leaseTitle ?? msg.title}
                     </h3>
                     <p className="mt-1 mb-0 text-[13px] leading-[1.5] text-text-secondary">
-                      {msg.body}
+                      {leaseTitle && typeof payload.node_id === "string"
+                        ? `${payload.node_id}${remaining === null ? "" : ` · ${remaining} min`}`
+                        : msg.body}
                     </p>
                   </div>
 
@@ -799,6 +813,9 @@ export function InboxPage({
                       )}
                     </div>
                   )}
+
+                  {canReleaseLease && <LeasePanel dict={dict} ownerId={user?.user_id} leaseId={leaseId} onChanged={onChanged} />}
+                  {reviewLease && onNavigate && <Button type="button" size="sm" variant="secondary" onClick={() => onNavigate("/admin")}>{leaseCopy(dict).reviews}</Button>}
 
                   {/* Primary 1-to-1 decision actions (2 equal columns on <= 640px mobile) */}
                   <div className="flex flex-wrap items-center gap-2 pt-0.5">

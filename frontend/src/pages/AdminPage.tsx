@@ -27,6 +27,7 @@ import {
   type AuditLogEntryView,
 } from "@/api/adminClient";
 import { PairingCard } from "@/components/PairingCard";
+import { LeasePanel } from "@/components/LeasePanel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -483,6 +484,7 @@ export function AdminPage({
 
   return (
     <>
+      {dict && <LeasePanel dict={dict} review onChanged={onChanged} />}
       <section
         className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-hairline bg-surface p-6 shadow-[var(--shadow-card)]"
         aria-label={copy.title}

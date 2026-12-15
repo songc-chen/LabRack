@@ -445,6 +445,8 @@ def test_job_endpoints_require_auth_and_enforce_agent_scope(tmp_path):
             anon.post(
                 "/api/v1/jobs",
                 json={
+                    "walltime_minutes": 30,
+                    "gpu_count": 1,
                     "node_id": "node-1",
                     "work_dir": "/home/alice_w1/proj",
                     "script_path": "/home/alice_w1/proj/train.sh",
@@ -478,6 +480,7 @@ def test_job_endpoints_require_auth_and_enforce_agent_scope(tmp_path):
             "/api/v1/jobs",
             headers=headers,
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-1",
                 "qos": "normal",
                 "gpu_count": 1,
@@ -519,6 +522,7 @@ def test_proportional_per_gpu_cpu_and_ram_defaults(
         resp = web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
                 "node_id": node_id,
                 "qos": "normal",
                 "gpu_count": gpu_count,
@@ -551,6 +555,7 @@ def test_explicit_cpu_and_ram_overrides_honored_and_partial_defaults_applied(tmp
         both = web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 2,
@@ -573,6 +578,7 @@ def test_explicit_cpu_and_ram_overrides_honored_and_partial_defaults_applied(tmp
         partial = web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 2,
@@ -610,6 +616,7 @@ def test_immediate_over_capacity_vram_and_qos_bounds_rejections(tmp_path):
             app, clock, node_id="node-1", local_username="bob", nonce="bounds-bob"
         )
         base = {
+            "walltime_minutes": 30,
             "node_id": "node-1",
             "qos": "normal",
             "gpu_count": 1,
@@ -679,6 +686,7 @@ def test_immediate_over_capacity_vram_and_qos_bounds_rejections(tmp_path):
         r_unmapped = dave_web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 1,
@@ -698,6 +706,7 @@ def test_immediate_over_capacity_vram_and_qos_bounds_rejections(tmp_path):
             bob_web.post(
                 "/api/v1/jobs",
                 json={
+                    "walltime_minutes": 30,
                     "node_id": "node-2",
                     "qos": "normal",
                     "gpu_count": 1,
@@ -743,6 +752,7 @@ def test_allow_web_submit_false_blocks_web_agent_and_rerun_but_allows_cli(tmp_pa
         seed = web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-1",
                 "qos": "normal",
                 "gpu_count": 1,
@@ -757,6 +767,7 @@ def test_allow_web_submit_false_blocks_web_agent_and_rerun_but_allows_cli(tmp_pa
         config.policy.allow_web_submit = False
 
         payload = {
+            "walltime_minutes": 30,
             "node_id": "node-1",
             "qos": "normal",
             "gpu_count": 1,
@@ -792,6 +803,7 @@ def test_allow_web_submit_false_blocks_web_agent_and_rerun_but_allows_cli(tmp_pa
             "/api/v1/jobs",
             headers={"Authorization": f"Bearer {cli_tok}"},
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-1",
                 "qos": "normal",
                 "gpu_count": 1,
@@ -861,6 +873,8 @@ def test_path_validation_owner_private_history_rerun_and_zero_public_leakage(tmp
         r_bad_dir = alice_web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
+                "gpu_count": 1,
                 "node_id": "node-3",
                 "work_dir": "/home/alice/does_not_exist",
                 "script_path": "/home/alice/secret_exp/run_private.sh",
@@ -872,6 +886,8 @@ def test_path_validation_owner_private_history_rerun_and_zero_public_leakage(tmp
         r_bad_script = alice_web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
+                "gpu_count": 1,
                 "node_id": "node-3",
                 "work_dir": "/home/alice/secret_exp",
                 "script_path": "/home/alice/secret_exp/missing.sh",
@@ -882,7 +898,8 @@ def test_path_validation_owner_private_history_rerun_and_zero_public_leakage(tmp
         # Neither script_path nor command -> 400
         r_empty = alice_web.post(
             "/api/v1/jobs",
-            json={"node_id": "node-3", "work_dir": "/home/alice/secret_exp"},
+            json={"node_id": "node-3", "work_dir": "/home/alice/secret_exp",
+                  "gpu_count": 1, "walltime_minutes": 30},
         )
         assert r_empty.status_code == 400
 
@@ -890,6 +907,8 @@ def test_path_validation_owner_private_history_rerun_and_zero_public_leakage(tmp
         r_web_cmd_only = alice_web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
+                "gpu_count": 1,
                 "node_id": "node-3",
                 "work_dir": "/home/alice/secret_exp",
                 "command": "python train.py",
@@ -902,6 +921,7 @@ def test_path_validation_owner_private_history_rerun_and_zero_public_leakage(tmp
         r_ok = alice_web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 1,
@@ -1028,6 +1048,7 @@ def test_active_exclusive_reservation_auto_attachment_and_scope_rules(tmp_path):
         r1 = alice_web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 1,
@@ -1045,6 +1066,7 @@ def test_active_exclusive_reservation_auto_attachment_and_scope_rules(tmp_path):
         r2 = alice_web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 2,
@@ -1059,6 +1081,7 @@ def test_active_exclusive_reservation_auto_attachment_and_scope_rules(tmp_path):
         r3 = carol_web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 1,
@@ -1073,6 +1096,7 @@ def test_active_exclusive_reservation_auto_attachment_and_scope_rules(tmp_path):
         r4 = alice_web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-1",
                 "qos": "normal",
                 "gpu_count": 1,
@@ -1158,6 +1182,7 @@ def test_dual_route_parity_across_all_job_and_history_routes(tmp_path):
         sub_v1 = alice_web.post(
             "/api/v1/jobs",
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-1",
                 "qos": "normal",
                 "gpu_count": 1,
@@ -1168,6 +1193,7 @@ def test_dual_route_parity_across_all_job_and_history_routes(tmp_path):
         sub_api = alice_web.post(
             "/api/jobs",
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-1",
                 "qos": "normal",
                 "gpu_count": 1,
@@ -1254,98 +1280,6 @@ def test_cli_status_and_ls_output_and_json_mode(tmp_path, monkeypatch):
         store.close()
 
 
-def test_cli_dev_dry_run_bounds_reservation_auto_attach_and_route2_cross_node_ssh(
-    tmp_path, monkeypatch
-):
-    monkeypatch.delenv("LABGPU_TOKEN", raising=False)
-    monkeypatch.setenv("LABGPU_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("LABGPU_LOCAL_NODE", "node-1")
-    app, clock, store, _, _ = _make_harness(tmp_path)
-    try:
-        alice_tok = _mint_bearer_token(
-            app,
-            clock,
-            node_id="node-3",
-            local_username="alice",
-            scope="cli",
-            nonce="cli-dev-1",
-        )
-
-        # Dry-run on node-3 auto-attaches active Exclusive Reservation and previews Slurm defaults
-        # while omitting --cpus-per-task/--mem from srun so Slurm applies DefCpuPerGPU/DefMemPerGPU.
-        code_dry, out_dry, err_dry = _run_cli(
-            app,
-            ["dev", "--node", "node-3", "--time", "30m", "--dry-run"],
-            token=alice_tok,
-        )
-        assert code_dry == 0, err_dry
-        assert "24 vCPU, 46G RAM (reservation=deadline-sprint)" in out_dry
-        assert "--qos=dev" in out_dry
-        assert "--cpus-per-task=" not in out_dry
-        assert "--mem=" not in out_dry
-        assert "--time=00:30:00" in out_dry
-        assert "--reservation=deadline-sprint" in out_dry
-        assert "--pty bash" in out_dry
-
-        # Explicit --cpus and --mem override proportional defaults.
-        code_ovr, out_ovr, _ = _run_cli(
-            app,
-            ["dev", "--node", "node-1", "--cpus", "8", "--mem", "16", "--dry-run"],
-            token=alice_tok,
-        )
-        assert code_ovr == 0
-        assert "--cpus-per-task=8" in out_ovr
-        assert "--mem=16G" in out_ovr
-
-        # Bounds checks reject locally before calling subprocess_runner.
-        invoked: List[List[str]] = []
-
-        def fake_runner(argv: List[str]) -> int:
-            invoked.append(argv)
-            return 0
-
-        for bad_args in (
-            ["dev", "--node", "node-1", "--gpus", "2"],
-            ["dev", "--node", "node-1", "--time", "3h"],
-            ["dev", "--node", "node-1", "--min-vram", "40"],
-        ):
-            bad_code, _, bad_err = _run_cli(
-                app, bad_args, token=alice_tok, subprocess_runner=fake_runner
-            )
-            assert bad_code != 0
-            assert "Error:" in bad_err
-        assert invoked == []
-
-        # Route-2 cross-node `lab dev` (local=node-1, target=node-3, without --dry-run)
-        # MUST exit non-zero and print actionable `ssh node-3 'lab dev ...'` guidance.
-        cross_code, _, cross_err = _run_cli(
-            app,
-            ["dev", "--node", "node-3", "--time", "45m"],
-            token=alice_tok,
-            subprocess_runner=fake_runner,
-        )
-        assert cross_code != 0
-        assert "ssh node-3 'lab dev --node node-3 --gpus 1 --time 45m'" in cross_err
-        assert invoked == []
-
-        # Same-node `lab dev` (local=node-1, target auto-detected as node-1) executes srun
-        # omitting --cpus-per-task and --mem so Slurm applies native partition defaults.
-        same_code, _, same_err = _run_cli(
-            app,
-            ["dev", "--time", "1h"],
-            token=alice_tok,
-            subprocess_runner=fake_runner,
-        )
-        assert same_code == 0, same_err
-        assert len(invoked) == 1
-        assert invoked[0][0] == "srun"
-        assert not any(tok.startswith("--cpus-per-task=") for tok in invoked[0])
-        assert not any(tok.startswith("--mem=") for tok in invoked[0])
-        assert "--pty" in invoked[0]
-    finally:
-        store.close()
-
-
 def test_cli_run_api_submit_local_sbatch_and_cancel(tmp_path, monkeypatch):
     monkeypatch.delenv("LABGPU_TOKEN", raising=False)
     monkeypatch.setenv("LABGPU_CONFIG_DIR", str(tmp_path / "cfg"))
@@ -1411,6 +1345,8 @@ def test_cli_run_api_submit_local_sbatch_and_cancel(tmp_path, monkeypatch):
                 "/home/alice/proj",
                 "--gpus",
                 "8",
+                "--time",
+                "30m",
                 "--",
                 "python",
                 "train.py",
@@ -1466,6 +1402,8 @@ def test_cli_run_api_submit_local_sbatch_and_cancel(tmp_path, monkeypatch):
                 "/home/alice/proj",
                 "--gpus",
                 "1",
+                "--time",
+                "30m",
                 "--local",
                 "--",
                 "python",

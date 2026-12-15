@@ -32,6 +32,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from labrack.adapters.auth_peercred import compute_peercred_hmac
+from labrack.adapters.lease_scheduler import LeaseCommand
 from labrack.adapters.ports import AdapterError
 from labrack.adapters.telemetry_pynvml import PynvmlTelemetryAdapter
 from labrack.config import HelperConfig, NodeConfig, load_config
@@ -548,6 +549,11 @@ class ValidatePathResponse(BaseModel):
     stderr: str = ""
 
 
+class LeaseActionRequest(BaseModel):
+    command: LeaseCommand
+    minutes: Optional[int] = Field(default=None, strict=True, ge=1, le=10080)
+
+
 class ScancelRequest(BaseModel):
     job_id: str
 
@@ -674,6 +680,26 @@ def create_node_agent_app(
         version="0.1.0",
     )
 
+    @app.post("/slurm/lease/{action}", dependencies=[Depends(require_agent_bearer)])
+    def slurm_lease(action: str, request: LeaseActionRequest) -> dict:
+        from labrack.adapters.lease import SchedulerFailure, local_action
+
+        if action not in {"submit", "observe", "activity", "cancel", "update", "contested"}:
+            raise HTTPException(status_code=404, detail="Unknown lease action")
+        if (action == "update") != (request.minutes is not None):
+            raise HTTPException(status_code=422, detail="Invalid lease update")
+        ensure_nonroot_sudo_user(request.command.local_username)
+        try:
+            record = request.command.checked(config, node_id)
+            return {"result": local_action(action, record, request.minutes)}
+        except SchedulerFailure as exc:
+            return {"failure": {
+                "command": exc.command, "exit_code": exc.exit_code,
+                "raw_stderr": exc.raw_stderr, "error_code": exc.error_code, "status": exc.status,
+            }}
+        except AdapterError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     @app.get("/health")
     def health() -> Dict[str, str]:
         return {"status": "ok", "node_id": node_id}
@@ -710,7 +736,7 @@ def create_node_agent_app(
                 bin_path("squeue"),
                 "-h",
                 "-o",
-                "%i|%u|%P|%q|%T|%r|%C|%m|%l|%M|%V|%S|%y|%Q|%v",
+                "%i|%u|%P|%q|%T|%r|%C|%m|%l|%M|%V|%S|%y|%Q|%v|%b|%k",
             ]
         )
 
@@ -916,14 +942,13 @@ def create_node_agent_app(
         res = run_argv(argv)
         if res.returncode != 0:
             logger.warning(
-                "Agent sbatch failed: node_id=%s local_user=%s partition=%s qos=%s gpus=%d rc=%d stderr=%s",
+                "Agent sbatch failed: node_id=%s local_user=%s partition=%s qos=%s gpus=%d rc=%d",
                 node_id,
                 user,
                 partition,
                 qos,
                 sub.gpu_count,
                 res.returncode,
-                res.stderr.strip(),
             )
         else:
             submitted_id = res.stdout.strip().split(";", 1)[0]

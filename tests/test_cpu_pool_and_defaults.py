@@ -267,6 +267,7 @@ def test_cpu_only_submission_routing_defaults_dev_qos_and_ceiling(tmp_path: Path
             "/api/v1/jobs",
             headers=headers,
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 0,
@@ -306,6 +307,7 @@ def test_cpu_only_submission_routing_defaults_dev_qos_and_ceiling(tmp_path: Path
             "/api/v1/jobs",
             headers=headers,
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 0,
@@ -322,6 +324,7 @@ def test_cpu_only_submission_routing_defaults_dev_qos_and_ceiling(tmp_path: Path
             "/api/v1/jobs",
             headers=headers,
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 0,
@@ -568,7 +571,7 @@ def test_cli_cpu_only_run_and_dev_dry_run_use_cpu_partition_and_gpus_flag() -> N
     # 1. lab run --gpus 0 --dry-run routes to cpu partition and omits --gpus
     out1, err1 = io.StringIO(), io.StringIO()
     rc1 = lab_cli_main(
-        ["run", "--node", "node-3", "--gpus", "0", "--cpus", "8", "--dry-run", "--", "python", "prep.py"],
+        ["run", "--node", "node-3", "--time", "30m", "--gpus", "0", "--cpus", "8", "--dry-run", "--", "python", "prep.py"],
         client_factory=_make_client,
         stdout=out1,
         stderr=err1,
@@ -578,23 +581,23 @@ def test_cli_cpu_only_run_and_dev_dry_run_use_cpu_partition_and_gpus_flag() -> N
     assert "--gpus" not in out1.getvalue()
     assert "--gres" not in out1.getvalue()
 
-    # 2. lab dev --gpus 0 --dry-run routes to cpu partition and omits --gpus
+    # 2. Preview a CPU-only lease with explicit duration
     out2, err2 = io.StringIO(), io.StringIO()
     rc2 = lab_cli_main(
-        ["dev", "--node", "node-3", "--gpus", "0", "--cpus", "4", "--dry-run"],
+        ["dev", "--node", "node-3", "--gpus", "0", "--cpus", "4", "--time", "30m", "--dry-run"],
         client_factory=_make_client,
         stdout=out2,
         stderr=err2,
     )
     assert rc2 == 0, err2.getvalue()
-    assert "--partition=cpu" in out2.getvalue()
+    assert '"cpu_only": true' in out2.getvalue()
     assert "--gpus" not in out2.getvalue()
 
     # 3. lab run --gpus 2 --dry-run uses --gpus=2, previews ~80% elastic defaults,
     # and omits --cpus-per-task/--mem so Slurm applies DefCpuPerGPU/DefMemPerGPU natively
     out3, err3 = io.StringIO(), io.StringIO()
     rc3 = lab_cli_main(
-        ["run", "--node", "node-3", "--gpus", "2", "--dry-run", "--", "python", "train.py"],
+        ["run", "--node", "node-3", "--time", "30m", "--gpus", "2", "--dry-run", "--", "python", "train.py"],
         client_factory=_make_client,
         stdout=out3,
         stderr=err3,
@@ -619,6 +622,7 @@ def test_rerun_cross_pool_reroutes_partition_and_explicit_partition_mismatch_rej
             "/api/v1/jobs",
             headers=headers,
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 1,
@@ -634,6 +638,7 @@ def test_rerun_cross_pool_reroutes_partition_and_explicit_partition_mismatch_rej
             "/api/v1/jobs",
             headers=headers,
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 0,
@@ -651,6 +656,7 @@ def test_rerun_cross_pool_reroutes_partition_and_explicit_partition_mismatch_rej
             "/api/v1/jobs",
             headers=headers,
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 2,
@@ -680,6 +686,7 @@ def test_rerun_cross_pool_reroutes_partition_and_explicit_partition_mismatch_rej
             "/api/v1/jobs",
             headers=headers,
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "qos": "normal",
                 "gpu_count": 0,

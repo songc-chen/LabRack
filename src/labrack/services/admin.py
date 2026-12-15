@@ -110,6 +110,8 @@ class AdminService:
                 "You can only request priority or walltime extensions for your own jobs."
             )
 
+        if raw_job.lease_id:
+            raise AdminValidationError("Use the lease review or adjustment workflow")
         normalized_state = normalize_slurm_state(raw_job.raw_state)
         if normalized_state in _TERMINAL_STATES:
             raise AdminValidationError(
@@ -463,6 +465,8 @@ class AdminService:
         if not record.job_id:
             raise AdminValidationError("Priority/walltime request is missing job_id.")
         raw_job = self._fetch_job_or_404(record.node_id, record.job_id)
+        if raw_job.lease_id:
+            raise AdminValidationError("Use the lease review or adjustment workflow")
         normalized_state = normalize_slurm_state(raw_job.raw_state)
         if normalized_state in _TERMINAL_STATES:
             raise AdminConflictError(
@@ -1032,7 +1036,14 @@ class AdminService:
             )
 
         try:
-            self._slurm.cancel_job(node.node_id, job_id)
+            if raw_job.lease_id:
+                from labrack.services.leases import LeaseService
+
+                LeaseService(self._config, self._store, self._slurm, self._clock).emergency_cancel(
+                    raw_job.lease_id, node.node_id, job_id
+                )
+            else:
+                self._slurm.cancel_job(node.node_id, job_id)
         except NodeUnreachableError as exc:
             raise AdminUnavailableError(str(exc)) from exc
         except AdapterError as exc:
@@ -1098,6 +1109,8 @@ class AdminService:
         entries = [
             AuditLogEntryView(
                 audit_id=r.audit_id,
+                historical="reservation" in r.action,
+                kind="reservation" if "reservation" in r.action else None,
                 actor_user_id=r.actor_user_id,
                 action=r.action,
                 node_id=r.node_id,
@@ -1183,7 +1196,9 @@ class AdminService:
             remaining_minutes = max(0, raw.walltime_limit_minutes - raw.elapsed_minutes)
 
         badges: List[str] = []
-        if raw.qos == "dev":
+        if raw.lease_id:
+            badges.append("Interactive Lease")
+        elif raw.qos == "dev":
             badges.append("Interactive dev")
         elif raw.qos == "priority":
             badges.append("Admin priority")

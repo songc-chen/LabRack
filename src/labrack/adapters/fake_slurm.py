@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from labrack.adapters.ports import AdapterError, NodeUnreachableError
@@ -150,6 +150,13 @@ class FakeSlurmAdapter:
         if target_job is None:
             raise AdapterError(f"Job {job_id} not found on {node_id}")
 
+        if target_job.lease_id:
+            if target_job.raw_state != "PENDING":
+                raise AdapterError("Only a pending lease can start")
+            if target_job.estimated_start_at and target_job.estimated_start_at > self._clock():
+                raise AdapterError("Lease is not yet eligible")
+            if allocated_gpu_indices is not None and len(set(allocated_gpu_indices)) != target_job.gpu_count:
+                raise AdapterError("Lease requires a full GPU grant")
         target_job.raw_state = "RUNNING"
         target_job.raw_reason = "None"
         if target_job.started_at is None:
@@ -398,6 +405,89 @@ class FakeSlurmAdapter:
         self._jobs.setdefault(submission.node_id, []).append(job)
         self._base_priorities[(submission.node_id, job_id)] = base_priority
         return job.model_copy(deep=True)
+
+    def lease_submit(self, record: dict) -> dict:
+        node = record["node_id"]
+        owner = record["local_username"]
+        if record["tag"] != f"labrack:lease:{record['lease_id']}":
+            raise AdapterError("Invalid allocation tag")
+        if any(
+            j.lease_id and j.local_username == owner and j.raw_state not in _TERMINAL_STATES
+            for j in self.list_jobs(node)
+        ):
+            raise AdapterError("Another allocation already exists")
+        eligibility = datetime.fromisoformat(record["earliest_start"])
+        job = self.submit_job(RawJobSubmission(
+            node_id=node, local_username=owner, qos=record["qos"],
+            partition=record.get("partition") or ("main" if record["gpu_count"] else "cpu"),
+            gpu_count=record["gpu_count"], cpus=record.get("cpus"), mem_gb=record.get("mem_gb"),
+            walltime_limit_minutes=record["duration_minutes"], work_dir="/",
+        ))
+        stored = next(j for j in self._jobs[node] if j.job_id == job.job_id)
+        stored.lease_id = record["lease_id"]
+        stored.estimated_start_at = eligibility
+        return self._lease_snapshot(stored)
+
+    @staticmethod
+    def _lease_snapshot(job: RawSlurmJob) -> dict:
+        return {
+            "node_id": job.node_id, "job_id": job.job_id, "lease_id": job.lease_id,
+            "local_username": job.local_username, "tag": f"labrack:lease:{job.lease_id}",
+            "submitted_at": job.submitted_at.astimezone(timezone.utc).isoformat(),
+            "started_at": job.started_at.astimezone(timezone.utc).isoformat() if job.started_at else None,
+            "state": job.raw_state, "wait_reason": job.raw_reason,
+            "duration_minutes": job.walltime_limit_minutes,
+        }
+
+    def lease_observe(self, record: dict) -> Optional[dict]:
+        node = record["node_id"]
+        self._ensure_reachable(node)
+        matches = [
+            j for j in self._jobs.get(node, [])
+            if j.lease_id == record["lease_id"] or j.job_id == record.get("job_id")
+        ]
+        if not matches:
+            matches = [j for j in self._completed_jobs.get(node, []) if j.lease_id == record["lease_id"]]
+        if not matches:
+            return None
+        job = matches[0]
+        if (
+            len(matches) != 1 or job.lease_id != record["lease_id"]
+            or record["tag"] != f"labrack:lease:{job.lease_id}"
+            or job.node_id != node or job.local_username != record["local_username"]
+            or (record.get("job_id") and record["job_id"] != job.job_id)
+            or (record.get("submitted_at") and datetime.fromisoformat(record["submitted_at"]) != job.submitted_at)
+        ):
+            raise AdapterError("Lease allocation binding changed")
+        if job.raw_state == "RUNNING" and job.started_at:
+            if job.started_at + timedelta(minutes=job.walltime_limit_minutes) <= self._clock():
+                job.raw_state = "TIMEOUT"
+        return self._lease_snapshot(job)
+
+    def _require_active_lease(self, record: dict, states: set[str]) -> None:
+        if not record.get("job_id") or not record.get("submitted_at"):
+            raise AdapterError("Incomplete allocation binding")
+        observation = self.lease_observe(record)
+        if not observation or observation["state"] not in states:
+            raise AdapterError("Lease is no longer active")
+
+    def lease_cancel(self, record: dict) -> None:
+        self._require_active_lease(record, {"PENDING", "RUNNING"})
+        self.cancel_job(record["node_id"], record["job_id"])
+
+    def lease_update(self, record: dict, minutes: int) -> None:
+        self._require_active_lease(record, {"RUNNING"})
+        self.update_job_walltime(record["node_id"], record["job_id"], minutes)
+
+    def lease_contested(self, record: dict) -> bool:
+        node = self.get_node(record["node_id"])
+        if not node.allocation_data_known or node.allocation_conflict:
+            return True
+        return any(
+            j.job_id != record["job_id"] and j.raw_state == "PENDING"
+            and j.raw_reason not in {"JobHeldUser", "JobHeldAdmin", "DependencyNeverSatisfied"}
+            for j in self.list_jobs(record["node_id"])
+        )
 
     def list_reservations(
         self,

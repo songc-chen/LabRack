@@ -1,0 +1,8 @@
+#!/bin/sh
+# Render only the approved campus origin. PAM captures this fragment without
+# a terminal and sshd decides whether to display the assembled MOTD.
+case '@CAMPUS_ORIGIN@' in
+    http://*|https://*)
+        printf 'LabRack dashboard: %s\nPair your browser: run labrack auth web and open the link it prints.\n' '@CAMPUS_ORIGIN@'
+        ;;
+esac

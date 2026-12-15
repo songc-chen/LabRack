@@ -79,6 +79,7 @@ class AdminInboxResponse(BaseModel):
 
     generated_at: datetime
     requests: List[AdminRequestView] = Field(default_factory=list)
+    lease_reviews: list[dict] = Field(default_factory=list)
     pending_count: int = 0
     drain_previews: List[AdminDrainPreview] = Field(default_factory=list)
 
@@ -134,6 +135,9 @@ class ReservationReleaseResponse(BaseModel):
 
 
 class AuditLogEntryView(BaseModel):
+    historical: bool = False
+    actions: list[str] = Field(default_factory=list)
+    kind: Optional[str] = None
     """Single immutable audit log entry."""
 
     audit_id: str

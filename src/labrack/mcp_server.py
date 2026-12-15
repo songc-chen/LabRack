@@ -19,6 +19,7 @@ from labrack.client import (
     DEFAULT_API_URL,
     LabApiClient,
     LabApiError,
+    response_error,
     load_cli_config,
     load_token,
 )
@@ -57,15 +58,7 @@ def _run_coro(coro: Any) -> Any:
 
 def _parse_response(response: httpx.Response) -> Dict[str, Any]:
     if response.status_code >= 400:
-        detail = response.reason_phrase or f"HTTP {response.status_code}"
-        try:
-            body = response.json()
-            if isinstance(body, dict) and body.get("detail"):
-                detail = str(body["detail"])
-        except ValueError:
-            if response.text.strip():
-                detail = response.text.strip()
-        raise LabApiError(response.status_code, detail)
+        raise response_error(response)
 
     if response.status_code == 204 or not response.content:
         return {}
@@ -221,7 +214,7 @@ def _submit_job(
     *,
     command: Optional[str] = None,
     script_path: Optional[str] = None,
-    gpu_count: int = 1,
+    gpu_count: Optional[int] = None,
     qos: str = "normal",
     cpus: Optional[int] = None,
     mem_gb: Optional[float] = None,
@@ -235,13 +228,17 @@ def _submit_job(
     transport: Optional[AgentTransport] = None,
     app: Optional[Any] = None,
 ) -> Dict[str, Any]:
+    if walltime_minutes is None:
+        raise LabApiError(422, "Choose walltime_minutes before submitting a job.")
+    if gpu_count is None and not partition:
+        raise LabApiError(422, "Choose gpu_count or the CPU partition before submitting a job.")
     payload: Dict[str, Any] = {
         "node_id": node_id,
         "work_dir": work_dir,
-        "gpu_count": gpu_count,
         "qos": qos,
     }
     optional_fields = {
+        "gpu_count": gpu_count,
         "command": command,
         "script_path": script_path,
         "cpus": cpus,
@@ -336,7 +333,7 @@ def submit_job(
     *,
     command: Optional[str] = None,
     script_path: Optional[str] = None,
-    gpu_count: int = 1,
+    gpu_count: Optional[int] = None,
     qos: str = "normal",
     cpus: Optional[int] = None,
     mem_gb: Optional[float] = None,
@@ -439,7 +436,7 @@ def serve(
         work_dir: str,
         command: Optional[str] = None,
         script_path: Optional[str] = None,
-        gpu_count: int = 1,
+        gpu_count: Optional[int] = None,
         qos: str = "normal",
         cpus: Optional[int] = None,
         mem_gb: Optional[float] = None,

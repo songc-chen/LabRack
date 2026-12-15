@@ -554,6 +554,7 @@ def test_agent_job_submission_enforces_identical_quotas_defaults_vram_and_reserv
         "/api/v1/agent/jobs",
         headers=bob_headers,
         json={
+            "walltime_minutes": 30,
             "node_id": "node-3",
             "gpu_count": 1,
             "qos": "normal",
@@ -577,6 +578,7 @@ def test_agent_job_submission_enforces_identical_quotas_defaults_vram_and_reserv
         "/api/v1/agent/jobs",
         headers=bob_headers,
         json={
+            "walltime_minutes": 30,
             "node_id": "node-3",
             "gpu_count": 1,
             "qos": "normal",
@@ -592,6 +594,7 @@ def test_agent_job_submission_enforces_identical_quotas_defaults_vram_and_reserv
         "/api/v1/agent/jobs",
         headers=carol_headers,
         json={
+            "walltime_minutes": 30,
             "node_id": "node-3",
             "gpu_count": 1,
             "qos": "normal",
@@ -608,6 +611,7 @@ def test_agent_job_submission_enforces_identical_quotas_defaults_vram_and_reserv
         "/api/v1/agent/jobs",
         headers=bob_headers,
         json={
+            "walltime_minutes": 30,
             "node_id": "node-2",
             "gpu_count": 2,
             "cpus": 16,
@@ -628,6 +632,7 @@ def test_agent_job_submission_enforces_identical_quotas_defaults_vram_and_reserv
         "/api/v1/agent/jobs",
         headers=bob_headers,
         json={
+            "walltime_minutes": 30,
             "node_id": "node-1",
             "gpu_count": 1,
             "min_vram_gb": 48.0,
@@ -688,6 +693,7 @@ def test_agent_job_submission_enforces_identical_quotas_defaults_vram_and_reserv
             "/api/v1/agent/jobs",
             headers=bob_headers,
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-1",
                 "gpu_count": 1,
                 "qos": restricted_qos,
@@ -702,6 +708,7 @@ def test_agent_job_submission_enforces_identical_quotas_defaults_vram_and_reserv
         "/api/v1/agent/jobs",
         headers=bob_headers,
         json={
+            "walltime_minutes": 30,
             "node_id": "node-1",
             "gpu_count": 1,
             "qos": "normal",
@@ -715,6 +722,7 @@ def test_agent_job_submission_enforces_identical_quotas_defaults_vram_and_reserv
         "/api/v1/agent/jobs",
         headers=bob_headers,
         json={
+            "walltime_minutes": 30,
             "node_id": "node-99",
             "gpu_count": 1,
             "qos": "normal",
@@ -753,6 +761,7 @@ def test_agent_allow_web_submit_false_and_unmapped_node_account_rejected_403() -
         "/api/v1/agent/jobs",
         headers=headers,
         json={
+            "walltime_minutes": 30,
             "node_id": "node-3",
             "gpu_count": 1,
             "qos": "normal",
@@ -792,6 +801,7 @@ def test_agent_allow_web_submit_false_and_unmapped_node_account_rejected_403() -
         "/api/v1/agent/jobs",
         headers={"Authorization": f"Bearer {dave_tok['token']}"},
         json={
+            "walltime_minutes": 30,
             "node_id": "node-3",
             "gpu_count": 1,
             "qos": "normal",
@@ -846,6 +856,7 @@ def test_agent_scope_rejected_403_on_privileged_and_cross_user_endpoints_even_fo
         "/api/v1/jobs",
         headers=cli_headers,
         json={
+            "walltime_minutes": 30,
             "node_id": "node-3",
             "gpu_count": 1,
             "qos": "normal",
@@ -1058,6 +1069,7 @@ def test_agent_explain_plain_language_fairshare_zero_leak_404_and_503() -> None:
             "/api/v1/agent/jobs",
             headers=alice_headers,
             json={
+                "walltime_minutes": 30,
                 "node_id": "node-3",
                 "gpu_count": 1,
                 "work_dir": "/home/alice/secret_exp",
@@ -1124,6 +1136,7 @@ def test_agent_dual_route_parity() -> None:
         "/api/agent/jobs",
         headers=headers,
         json={
+            "walltime_minutes": 30,
             "node_id": "node-1",
             "gpu_count": 1,
             "qos": "normal",
@@ -1139,6 +1152,7 @@ def test_agent_dual_route_parity() -> None:
         "/api/v1/agent/jobs",
         headers=headers,
         json={
+            "walltime_minutes": 30,
             "node_id": "node-1",
             "gpu_count": 1,
             "qos": "normal",
@@ -1226,6 +1240,7 @@ def test_mcp_server_imports_without_mcp_package_and_delegates_over_asgi_transpor
         "node-1",
         "/home/bob/proj",
         command="python mcp_train.py",
+        walltime_minutes=30,
         gpu_count=1,
         qos="normal",
         base_url="http://testserver",
@@ -1327,6 +1342,7 @@ def test_mcp_serve_registers_four_tools_via_fake_fastmcp_and_invokes_them(
         node_id="node-3",
         work_dir="/home/alice/secret_exp",
         command="python run_via_mcp.py",
+        walltime_minutes=30,
         gpu_count=1,
     )
     created_id = sub["job"]["job_id"]
@@ -1425,6 +1441,8 @@ def test_core_cli_web_and_fairshare_operate_100pct_without_mcp_or_llm_services(
     rc_run = lab_cli_main(
         [
             "run",
+            "--time",
+            "30m",
             "--node",
             "node-1",
             "--gpus",

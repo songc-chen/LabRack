@@ -10,16 +10,17 @@
 #
 # Usage:
 #   # Preview generated configs without modifying the host:
-#   bash scripts/setup_pilot_node.sh --dry-run --gpu-type rtx6000d --reserve-cores 4 --reserve-mem-mb 25600
+#   bash scripts/setup_pilot_node.sh --dry-run --reserve-cores 4 --reserve-mem-mb 25600
 #
 #   # Preview on a host/CI runner without physical NVIDIA GPUs:
-#   bash scripts/setup_pilot_node.sh --dry-run --gpu-count 4 --gpu-type rtx6000d
+#   bash scripts/setup_pilot_node.sh --dry-run --gpu-count 4
 #
 #   # Apply on a workstation with source-compiled Slurm 23.11 (Ubuntu 20.04 / 22.04):
-#   sudo bash scripts/setup_pilot_node.sh --skip-slurm-apt --gpu-type rtx6000ada --reserve-cores 2 --reserve-mem-mb 32768
+#   sudo bash scripts/setup_pilot_node.sh --skip-slurm-apt --reserve-cores 2 --reserve-mem-mb 32768
 #
 #   # Apply on an Ubuntu 24.04 workstation (requires sudo):
-#   sudo bash scripts/setup_pilot_node.sh --gpu-type rtx6000d --reserve-cores 4 --reserve-mem-mb 25600
+#   sudo bash scripts/setup_pilot_node.sh --reserve-cores 4 --reserve-mem-mb 25600
+#   # Note: --gpu-type is only used for static gres.conf fallback when gpu_nvml.so is absent.
 #
 # Rollback:
 #   sudo systemctl stop slurmd slurmctld slurmdbd munge
@@ -50,10 +51,12 @@ UDEV_RULE_SRC="${SCRIPT_DIR}/udev/99-labrack-permissions.rules"
 PROLOG_SRC="${SCRIPT_DIR}/slurm/prolog_gpu_acl.sh"
 EPILOG_SRC="${SCRIPT_DIR}/slurm/epilog_gpu_acl.sh"
 HEADROOM_SRC="${SCRIPT_DIR}/systemd/user-.slice.d/lab-headroom.conf"
+CLI_FILTER_SRC="${SCRIPT_DIR}/../config/slurm/cli_filter.lua.example"
 
 DRY_RUN=0
 SKIP_SLURM_APT=0
 GPU_TYPE="gpu"
+GPU_TYPE_SET=0
 GPU_COUNT_OVERRIDE=""
 RESERVE_CORES=4
 RESERVE_MEM_MB=25600
@@ -71,6 +74,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --gpu-type)
             GPU_TYPE="$2"
+            GPU_TYPE_SET=1
             shift 2
             ;;
         --gpu-count)
@@ -87,6 +91,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --partition)
             PARTITION_NAME="$2"
+            if [[ ! "${PARTITION_NAME}" =~ ^[a-zA-Z0-9_.-]+$ || "${PARTITION_NAME}" == cpu ]]; then
+                echo "Error: --partition expects a distinct GPU partition name." >&2
+                exit 2
+            fi
             shift 2
             ;;
         -h|--help)
@@ -148,6 +156,25 @@ else
     GPU_FILE_SPEC="/dev/nvidia[0-${GPU_MAX_IDX}]"
 fi
 
+USE_NVML_AUTODETECT=0
+for nvml_so in "${SLURM_GPU_NVML_SO:-}" /usr/lib/slurm/gpu_nvml.so /usr/lib/x86_64-linux-gnu/slurm-wlm/gpu_nvml.so /usr/local/lib/slurm/gpu_nvml.so /usr/lib64/slurm/gpu_nvml.so; do
+    if [ -n "${nvml_so}" ] && [ -f "${nvml_so}" ]; then
+        USE_NVML_AUTODETECT=1
+        break
+    fi
+done
+
+if [ "${USE_NVML_AUTODETECT}" -eq 1 ]; then
+    if [ "${GPU_TYPE_SET}" -eq 1 ]; then
+        echo "Warning: ignoring --gpu-type '${GPU_TYPE}' because gpu_nvml.so is present (AutoDetect=nvml uses untyped Gres=gpu:${GPU_COUNT} to avoid NVML model-name mismatch)." >&2
+    fi
+    SLURM_NODE_GRES="gpu:${GPU_COUNT}"
+    GRES_MODE_DESC="AutoDetect=nvml"
+else
+    SLURM_NODE_GRES="gpu:${GPU_TYPE}:${GPU_COUNT}"
+    GRES_MODE_DESC="${GPU_FILE_SPEC}"
+fi
+
 if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
     CGROUP_PLUGIN="cgroup/v2"
 else
@@ -186,7 +213,7 @@ echo "    Hostname:      ${HOSTNAME_SHORT} (ClusterName=${CLUSTER_NAME})"
 echo "    CPU Topology:  Sockets=${SOCKETS}, CoresPerSocket=${CORES_PER_SOCKET}, ThreadsPerCore=${THREADS_PER_CORE}"
 echo "    Reserved OS:   CoreSpecCount=${RESERVE_CORES} physical cores, MemSpecLimit=${RESERVE_MEM_MB} MB"
 echo "    RealMemory:    ${REAL_MEM_MB} MB (Allocatable: ${ALLOC_CPUS} CPUs, ${ALLOC_MEM_MB} MB)"
-echo "    GPUs:          ${GPU_COUNT}x (${GPU_TYPE}, ${GPU_FILE_SPEC})"
+echo "    GPUs:          ${GPU_COUNT}x (${SLURM_NODE_GRES}, ${GRES_MODE_DESC})"
 echo "    Slurm Defaults: DefCpuPerGPU=${DEF_CPU_PER_GPU}, DefMemPerGPU=${DEF_MEM_PER_GPU_MB}M, DefMemPerCPU=${DEF_MEM_PER_CPU_MB}M"
 echo "    CPU Pool Cap:  Partition=cpu QOS=cpu_pool GrpTRES=cpu=${CPU_PART_MAX_CPUS},mem=${CPU_PART_MAX_MEM_MB}M,gres/gpu=0 (MaxTime=1-00:00:00, Flags=DenyOnLimit)"
 echo "    CgroupPlugin:  ${CGROUP_PLUGIN}"
@@ -212,6 +239,7 @@ TaskPlugin=task/cgroup,task/affinity
 ReturnToService=2
 
 # Per-job dynamic GPU ACL grant/revoke (paired with udev 0660 root:gpu-monitor)
+CliFilterPlugins=cli_filter/lua
 Prolog=/etc/slurm/prolog_gpu_acl.sh
 Epilog=/etc/slurm/epilog_gpu_acl.sh
 
@@ -246,7 +274,7 @@ JobCompType=jobcomp/none
 PrivateData=none
 
 DefMemPerCPU=${DEF_MEM_PER_CPU_MB}
-NodeName=${HOSTNAME_SHORT} NodeAddr=127.0.0.1 Sockets=${SOCKETS} CoresPerSocket=${CORES_PER_SOCKET} ThreadsPerCore=${THREADS_PER_CORE} CoreSpecCount=${RESERVE_CORES} RealMemory=${REAL_MEM_MB} MemSpecLimit=${RESERVE_MEM_MB} Gres=gpu:${GPU_TYPE}:${GPU_COUNT} State=UNKNOWN
+NodeName=${HOSTNAME_SHORT} NodeAddr=127.0.0.1 Sockets=${SOCKETS} CoresPerSocket=${CORES_PER_SOCKET} ThreadsPerCore=${THREADS_PER_CORE} CoreSpecCount=${RESERVE_CORES} RealMemory=${REAL_MEM_MB} MemSpecLimit=${RESERVE_MEM_MB} Gres=${SLURM_NODE_GRES} State=UNKNOWN
 PartitionName=${PARTITION_NAME} Nodes=${HOSTNAME_SHORT} Default=YES MaxTime=7-00:00:00 State=UP OverSubscribe=NO DefCpuPerGPU=${DEF_CPU_PER_GPU} DefMemPerGPU=${DEF_MEM_PER_GPU_MB}
 PartitionName=cpu Nodes=${HOSTNAME_SHORT} Default=NO MaxTime=1-00:00:00 State=UP OverSubscribe=NO DefMemPerCPU=${DEF_MEM_PER_CPU_MB} MaxCPUsPerNode=${CPU_PART_MAX_CPUS} QOS=cpu_pool
 EOF
@@ -262,13 +290,23 @@ AllowedSwapSpace=0
 EOF
 )"
 
-GRES_CONF_CONTENT="$(cat <<EOF
+if [ "${USE_NVML_AUTODETECT}" -eq 1 ]; then
+    GRES_CONF_CONTENT="AutoDetect=nvml"
+else
+    GRES_CONF_CONTENT="$(cat <<EOF
 NodeName=${HOSTNAME_SHORT} Name=gpu Type=${GPU_TYPE} File=${GPU_FILE_SPEC}
 EOF
 )"
+fi
 
 UDEV_RULE_CONTENT="$(cat "${UDEV_RULE_SRC}")"
 PROLOG_CONTENT="$(cat "${PROLOG_SRC}")"
+CLI_FILTER_CONTENT="$(sed \
+    -e 's/^local qos_limits = {}$/local qos_limits = {dev = 120, normal = 4320, long = 10080, priority = 10080}/' \
+    -e 's/^local default_qos = nil$/local default_qos = "normal"/' \
+    -e "s/^local partition_limits = {}$/local partition_limits = {['${PARTITION_NAME}'] = 10080, cpu = 1440}/" \
+    -e "s/^local default_partition = nil$/local default_partition = '${PARTITION_NAME}'/" \
+    "${CLI_FILTER_SRC}")"
 EPILOG_CONTENT="$(cat "${EPILOG_SRC}")"
 HEADROOM_CONTENT="$(cat "${HEADROOM_SRC}")"
 if [ "${CGROUP_PLUGIN}" = "cgroup/v1" ]; then
@@ -308,6 +346,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "--- [DRY-RUN] /etc/slurm/slurm.conf ---"
     echo "${SLURM_CONF_CONTENT}"
     echo ""
+    echo "--- [DRY-RUN] /etc/slurm/cli_filter.lua ---"
+    echo "${CLI_FILTER_CONTENT}"
+
     echo "--- [DRY-RUN] /etc/slurm/cgroup.conf ---"
     echo "${CGROUP_CONF_CONTENT}"
     echo ""
@@ -373,10 +414,21 @@ if [ "${SKIP_SLURM_APT}" -eq 1 ]; then
 else
     echo "==> Installing official Ubuntu Slurm, MUNGE, MariaDB, and acl packages..."
     DEBIAN_FRONTEND=noninteractive apt-get install -y \
-        slurm-wlm slurmctld slurmd slurmdbd slurm-client munge mariadb-server acl
+        slurm-wlm slurmctld slurmd slurmdbd slurm-client slurm-wlm-basic-plugins munge mariadb-server acl
 
     echo "==> Pinning Slurm & MUNGE packages via apt-mark hold..."
     apt-mark hold slurm-wlm slurmctld slurmd slurmdbd slurm-client munge
+fi
+
+# Require the plugin from the selected installation before writing slurm.conf.
+if [ "${SKIP_SLURM_APT}" -eq 1 ]; then
+    CLI_FILTER_PLUGIN=/usr/lib/slurm/cli_filter_lua.so
+else
+    CLI_FILTER_PLUGIN="$(dpkg-query -L slurm-wlm-basic-plugins | grep '/cli_filter_lua\.so$' || true)"
+fi
+if [ ! -f "${CLI_FILTER_PLUGIN}" ]; then
+    echo "Error: ${CLI_FILTER_PLUGIN} is missing. Install the matching Slurm plugin or build Slurm with Lua." >&2
+    exit 1
 fi
 
 # 3. Provision gpu-monitor group and non-root labrack service account
@@ -425,6 +477,9 @@ FLUSH PRIVILEGES;
 SQL
 
 # 6. Write Slurm configs and Prolog/Epilog GPU ACL scripts
+printf '%s\n' "${CLI_FILTER_CONTENT}" > /etc/slurm/cli_filter.lua
+chown root:root /etc/slurm/cli_filter.lua
+chmod 644 /etc/slurm/cli_filter.lua
 printf '%s\n' "${SLURM_CONF_CONTENT}" > /etc/slurm/slurm.conf
 printf '%s\n' "${CGROUP_CONF_CONTENT}" > /etc/slurm/cgroup.conf
 printf '%s\n' "${GRES_CONF_CONTENT}" > /etc/slurm/gres.conf

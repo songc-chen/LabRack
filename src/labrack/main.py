@@ -93,7 +93,9 @@ def run_background_tick(app: FastAPI) -> Dict[str, bool]:
     outcomes: Dict[str, bool] = {}
     failed_steps: list[str] = []
 
+    leases = getattr(app.state, "lease_service", None)
     for step_name, fn in (
+        *([("leases", leases.tick)] if leases else []),
         ("fairshare", lambda: app.state.fairshare_service.record_slice()),
         ("nice_reconciler", lambda: app.state.nice_reconciler.reconcile_all()),
         ("patrol", lambda: app.state.patrol_service.run_tick()),

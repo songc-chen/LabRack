@@ -1,3 +1,8 @@
-# Sanitized Slurm gres.conf Example (explicit device nodes; avoids Ubuntu APT NVML build dependency)
-# Example for a 4-GPU workstation:
-NodeName=<HOSTNAME> Name=gpu Type=<GPU_TYPE> File=/dev/nvidia[0-3]
+# Sanitized Slurm gres.conf Example
+# Preferred when Slurm is built with gpu_nvml.so: aligns Slurm GPU IDX with NVML PCI order
+# (prevents /dev/nvidia* minor-number vs PCI-bus inversion on multi-GPU hosts).
+# Pair with untyped `Gres=gpu:<count>` (or an NVML-matching type) in slurm.conf.
+AutoDetect=nvml
+
+# Fallback only when gpu_nvml.so is unavailable (static device nodes for a 4-GPU workstation):
+# NodeName=<HOSTNAME> Name=gpu Type=<GPU_TYPE> File=/dev/nvidia[0-3]

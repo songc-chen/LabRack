@@ -4,10 +4,26 @@ const API_BASE = "/api/v1";
 
 export class JobsApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  constructor(
+    status: number,
+    message: string,
+    readonly code?: string,
+    readonly command?: string,
+    readonly exitCode?: number,
+    readonly rawStderr?: string,
+  ) {
     super(message);
     this.status = status;
   }
+}
+
+export function formatJobError(error: unknown, fallback: string): string {
+  if (error instanceof JobsApiError && error.code) {
+    const summary = [String(error.status), error.code, error.command].filter(Boolean).join(" ");
+    const result = error.exitCode === undefined ? summary : `${summary} (exit ${error.exitCode})`;
+    return error.rawStderr === undefined ? `${result}\n${error.message}` : `${result}\n${error.rawStderr}`;
+  }
+  return error instanceof Error ? error.message : fallback;
 }
 
 export interface JobSubmitPayload {
@@ -17,7 +33,7 @@ export interface JobSubmitPayload {
   cpus?: number | null;
   mem_gb?: number | null;
   min_vram_gb?: number | null;
-  walltime_minutes?: number | null;
+  walltime_minutes: number;
   work_dir: string;
   script_path?: string | null;
   command?: string | null;
@@ -33,6 +49,7 @@ export interface JobSubmitResponse {
   cpus: number;
   mem_gb: number;
   proportional_defaults_applied: boolean;
+  warning?: string | null;
   reservation_name: string | null;
 }
 
@@ -115,7 +132,7 @@ export interface JobRerunPayload {
   partition?: string | null;
 }
 
-async function requestJobsJson<T>(
+export async function requestJobsJson<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
@@ -130,14 +147,18 @@ async function requestJobsJson<T>(
     headers,
   });
   if (!response.ok) {
-    let detail = response.statusText;
-    try {
-      const body = (await response.json()) as { detail?: string };
-      if (body.detail) detail = body.detail;
-    } catch {
-      // Ignore non-JSON error bodies.
-    }
-    throw new JobsApiError(response.status, detail);
+    const body = await response.json().catch(() => null);
+    const detail = body?.detail && typeof body.detail === "object" ? body.detail : body;
+    const privateDiagnostics = response.status !== 401 && response.status !== 403;
+    throw new JobsApiError(
+      response.status,
+      typeof body?.detail === "string" ? body.detail :
+        typeof detail?.message === "string" ? detail.message : response.statusText,
+      typeof detail?.error_code === "string" ? detail.error_code : undefined,
+      privateDiagnostics && typeof detail?.command === "string" ? detail.command : undefined,
+      privateDiagnostics && typeof detail?.exit_code === "number" ? detail.exit_code : undefined,
+      privateDiagnostics && typeof detail?.raw_stderr === "string" ? detail.raw_stderr : undefined,
+    );
   }
   return (await response.json()) as T;
 }
