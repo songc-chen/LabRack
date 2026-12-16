@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+cd /
+umask 077
+exec /usr/bin/env -i PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 \
+    UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=never \
+    /usr/bin/python3 -I -S -B /usr/local/lib/labrack-update/pinned_fleet.py "$@"

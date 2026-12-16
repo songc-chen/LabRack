@@ -36,6 +36,7 @@ local function requests_gpu(options)
         if resource then gres = gres .. "," .. resource end
     end
     for item in gres:gmatch("[^,]+") do
+        item = item:gsub("^gres/", "")
         if item == "gpu" then return true end
         local count = item:match("^gpu:(%d+)$") or item:match("^gpu:[^:]+:(%d+)$")
         if count and tonumber(count) > 0 then return true end
@@ -83,16 +84,16 @@ function slurm_cli_pre_submit(options, offset)
         command = command .. " --pty bash"
     end
     if not present(options.time) then
-        slurm.log_error("Set --time to your best estimate so Slurm can backfill shorter jobs. Example: " .. command)
+        slurm.log_error("Set --time to your best estimate so Slurm can backfill shorter jobs. See LabRack User Guide section 5, Using Standard Slurm Directly. Example: " .. command)
         return slurm.ERROR
     end
     local gpu = requests_gpu(options)
     if options.partition == "cpu" and gpu then
-        slurm.log_error("The CPU partition cannot request GPUs. Choose -p cpu without GPU options or use the GPU partition.")
+        slurm.log_error("The CPU partition cannot request GPUs. Choose -p cpu without GPU options or use the GPU partition. See LabRack User Guide section 5, Resource Sizing & Hyperthreading (SMT) Tips.")
         return slurm.ERROR
     end
     if options.partition ~= "cpu" and not gpu then
-        slurm.log_error("Select GPUs or use -p cpu for CPU-only work. Example: " .. command)
+        slurm.log_error("Select GPUs or use -p cpu for CPU-only work. See LabRack User Guide section 5, Using Standard Slurm Directly. Example: " .. command)
         return slurm.ERROR
     end
     local qos = present(options.qos) and options.qos or default_qos

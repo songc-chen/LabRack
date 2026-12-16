@@ -48,6 +48,7 @@ from labrack.services.notifications import NotificationService
 from labrack.services.patrol import PatrolService
 from labrack.services.swaps import SwapService
 from labrack.store import OperationalStore
+from labrack.update_relay import register_update_relay
 
 ClockFn = Callable[[], datetime]
 
@@ -86,6 +87,8 @@ def create_app(
             "intranet GPU workstations."
         ),
     )
+
+    register_update_relay(app, config)
 
     if cors_origins:
         app.add_middleware(

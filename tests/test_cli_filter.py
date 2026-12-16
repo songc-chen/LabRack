@@ -51,6 +51,8 @@ def test_new_allocations_require_time_and_resource_choice(load_filter, kind):
     {"gpus-per-socket": "1"},
     {"gres": "scratch:2,gpu:2"},
     {"gres": "gpu:a100:1"},
+    {"gres": "gres/gpu:1"},
+    {"gres": "gres/gpu:a100:1"},
     {"tres-per-task": "gres/gpu:1"},
 ])
 def test_gpu_equivalents_and_cpu_conflict(load_filter, options):

@@ -38,6 +38,7 @@ from labrack.adapters.telemetry_pynvml import PynvmlTelemetryAdapter
 from labrack.config import HelperConfig, NodeConfig, load_config
 from labrack.logging_setup import configure_logging, ensure_logging_configured
 from labrack.models import QosName, RawJobSubmission, RawNodeTelemetry
+from labrack.update_relay import agent_update
 
 logger = logging.getLogger(__name__)
 
@@ -678,6 +679,14 @@ def create_node_agent_app(
     app = FastAPI(
         title=f"Lab GPU Node Agent ({node_id})",
         version="0.1.0",
+    )
+
+    app.add_api_route(
+        "/internal/update",
+        agent_update,
+        methods=["GET"],
+        dependencies=[Depends(require_agent_bearer)],
+        include_in_schema=False,
     )
 
     @app.post("/slurm/lease/{action}", dependencies=[Depends(require_agent_bearer)])
