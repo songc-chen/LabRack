@@ -87,7 +87,19 @@ class _AssetRedirect(HTTPRedirectHandler):
 
 
 def _download(url, target):
-    client = build_opener(ProxyHandler({}), _AssetRedirect())
+    proxy = os.environ.get("LABRACK_UPDATE_PROXY", "")
+    if proxy:
+        try:
+            p = urlsplit(proxy)
+            valid = (p.scheme == "http" and p.hostname and p.port and
+                     p.username is None and p.password is None and
+                     not p.path and not p.query and not p.fragment and
+                     not any(c.isspace() for c in proxy))
+        except ValueError:
+            valid = False
+        _require(valid, "Invalid update proxy; expected http://HOST:PORT")
+    client = build_opener(ProxyHandler({"https": proxy} if proxy else {}), _AssetRedirect())
+    print(f"Downloading {target.name}", flush=True)
     remaining = 65536 if target.name.startswith("release.json") else 512 * 1024**2
     with client.open(url, timeout=60) as response, target.open("xb") as out:
         _require(response.status == 200, "Unexpected release response")

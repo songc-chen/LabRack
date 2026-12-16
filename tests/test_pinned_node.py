@@ -197,3 +197,48 @@ def test_asset_redirect_allowlist():
                 valid.replace(".com/", ".com@evil/"), "file:///tmp/asset"):
         with pytest.raises(ValueError, match="redirect"):
             redirect(url)
+
+@pytest.mark.parametrize("proxy", ["https://localhost:8080", "http://user:pass@localhost:8080", "http://localhost:8080/path", "http://localhost", "http://localhost:8080?x=1"])
+def test_invalid_update_proxy_fails_closed(monkeypatch, tmp_path, proxy):
+    node = load_script("pinned_node")
+    monkeypatch.setenv("LABRACK_UPDATE_PROXY", proxy)
+    with pytest.raises(ValueError, match="Invalid update proxy"):
+        node._download("https://github.com/file", tmp_path / "release.json")
+
+
+def test_update_proxy_uses_connect(monkeypatch, tmp_path):
+    import socketserver
+    import threading
+
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    requests = []
+    class Proxy(socketserver.StreamRequestHandler):
+        def handle(self):
+            requests.append(self.rfile.readline())
+            self.wfile.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+    with socketserver.TCPServer(("127.0.0.1", 0), Proxy) as server:
+        thread = threading.Thread(target=server.handle_request, daemon=True)
+        thread.start()
+        monkeypatch.setenv("LABRACK_UPDATE_PROXY", f"http://127.0.0.1:{server.server_address[1]}")
+        node = load_script("pinned_node")
+        with pytest.raises(Exception):
+            node._download("https://github.com/file", tmp_path / "release.json")
+        thread.join(timeout=5)
+    assert len(requests) == 1 and requests[0].startswith(b"CONNECT github.com:443 HTTP/1.")
+
+def test_default_download_ignores_ambient_proxy(monkeypatch, tmp_path):
+    node = load_script("pinned_node")
+    monkeypatch.delenv("LABRACK_UPDATE_PROXY", raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://invalid.example:1")
+    observed = []
+    def fake_handler(proxies):
+        observed.append(proxies)
+        return object()
+    def stop(*args):
+        raise RuntimeError("captured")
+    monkeypatch.setattr(node, "ProxyHandler", fake_handler)
+    monkeypatch.setattr(node, "build_opener", stop)
+    with pytest.raises(RuntimeError, match="captured"):
+        node._download("https://github.com/file", tmp_path / "release.json")
+    assert observed == [{}]
