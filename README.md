@@ -1,5 +1,5 @@
 <p align="center">
-  <strong>English</strong> &nbsp;|&nbsp; <a href="./README.zh-CN.md">简体中文</a>
+  <strong>English</strong> &nbsp;|&nbsp; <a href="./README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="./docs/index.md">User guide</a>
 </p>
 
 <p align="center">
@@ -28,15 +28,15 @@ First-time setup on a workstation (reuses your existing Linux SSH account):
 
 ```bash
 labrack auth set-url http://<helper-host>:8000
-labrack auth token --save
+labrack auth token --label my-workstation --save
 ```
 
-These commands describe the terminal-bound release. Disconnecting can end a debug session. The planned persistent version requires explicit time and GPU count (0 for CPU only) on creation. Use `lab dev` to reconnect and `lab dev release` to free the allocation on that version. See the [version guide](docs/USER_GUIDE.md).
+With persistent leases enabled, reconnect with `lab dev` and release resources with `lab dev release`. For `sbatch` and `srun`, see [native Slurm examples](docs/index.md#native-slurm).
 
 | Task | `labrack` CLI | Native Slurm |
 | --- | --- | --- |
 | Check available resources | `labrack status` | `sinfo && squeue` |
-| Interactive debug session | `labrack dev --gpus 1 --time 30m` *(exit with `labrack exit`)* | `srun --gres=gpu:1 --time=00:30:00 --pty bash` |
+| Interactive job | `labrack dev --gpus 1 --time 30m` | `srun --gres=gpu:1 --time=00:30:00 --pty bash` |
 | GPU batch job | `labrack run --gpus 2 --time 12h -- python train.py` | `sbatch --gres=gpu:2 --time=12:00:00 train.sh` |
 | CPU-only batch job | `labrack run --gpus 0 --cpus 4 --mem 16 --time 2h -- python prep.py` | `sbatch -p cpu -c 4 --mem=16G --time=02:00:00 prep.sh` |
 | Cancel a job | `labrack cancel <job_id>` | `scancel <job_id>` |

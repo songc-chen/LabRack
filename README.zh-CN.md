@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="./README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong>
+  <a href="./README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;·&nbsp; <a href="./docs/zh-CN.md">用户指南</a>
 </p>
 
 <p align="center">
@@ -28,15 +28,15 @@
 
 ```bash
 labrack auth set-url http://<helper-host>:8000
-labrack auth token --save
+labrack auth token --label my-workstation --save
 ```
 
-下表适用于交互任务绑定终端的旧版，断线可能结束调试。计划中的持久租约版本要求创建时明确指定时长和 GPU 数量（纯 CPU 选 0），用 `lab dev` 重连，用 `lab dev release` 释放资源。详见[版本说明](docs/USER_GUIDE.md)。
+已启用持久租约时，用 `lab dev` 重连，用 `lab dev release` 释放资源。使用 `sbatch` 或 `srun` 时，请参阅[原生 Slurm 示例](docs/zh-CN.md#native-slurm)。
 
 | 场景 | `labrack` CLI | 原生 Slurm |
 | --- | --- | --- |
 | 查看空闲资源 | `labrack status` | `sinfo && squeue` |
-| 申请交互调试 | `labrack dev --gpus 1 --time 30m` *（退出输入 `labrack exit`）* | `srun --gres=gpu:1 --time=00:30:00 --pty bash` |
+| 申请交互式作业 | `labrack dev --gpus 1 --time 30m` | `srun --gres=gpu:1 --time=00:30:00 --pty bash` |
 | 提交 GPU 批处理任务 | `labrack run --gpus 2 --time 12h -- python train.py` | `sbatch --gres=gpu:2 --time=12:00:00 train.sh` |
 | 提交纯 CPU 批处理任务 | `labrack run --gpus 0 --cpus 4 --mem 16 --time 2h -- python prep.py` | `sbatch -p cpu -c 4 --mem=16G --time=02:00:00 prep.sh` |
 | 取消任务 | `labrack cancel <job_id>` | `scancel <job_id>` |
