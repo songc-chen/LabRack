@@ -5,7 +5,9 @@ local qos_limits = {}
 local default_qos = nil
 local partition_limits = {}
 local default_partition = nil
+local main_shared_ram = false
 local warned = false
+local valid_qos = { dev = true, normal = true, long = true, priority = true }
 
 local function present(value)
     return value ~= nil and value ~= "" and value ~= "unset"
@@ -23,26 +25,51 @@ local function gpu_count(value)
     return positive
 end
 
-local function requests_gpu(options)
-    if gpu_count(options.gpus)
-        or gpu_count(options["gpus-per-node"])
-        or gpu_count(options["gpus-per-socket"])
-        or gpu_count(options["gpus-per-task"]) then
-        return true
+local function count_gpus_value(value)
+    if not present(value) then return 0 end
+    local total = 0
+    for item in tostring(value):gmatch("[^,]+") do
+        local count = item:match("^(%d+)$") or item:match("^[^:]+:(%d+)$")
+        if count then total = total + tonumber(count) end
     end
+    return total
+end
+
+local function requested_gpu_count(options)
+    local n = count_gpus_value(options.gpus)
+    if n > 0 then return n end
+    n = count_gpus_value(options["gpus-per-node"])
+    if n > 0 then return n end
+    n = count_gpus_value(options["gpus-per-socket"])
+    if n > 0 then return n end
+    n = count_gpus_value(options["gpus-per-task"])
+    if n > 0 then return n end
     local gres = tostring(options.gres or "")
     for item in tostring(options["tres-per-task"] or ""):gmatch("[^,]+") do
         local resource = item:match("^gres/(gpu.*)$")
         if resource then gres = gres .. "," .. resource end
     end
+    local gtotal = 0
     for item in gres:gmatch("[^,]+") do
         item = item:gsub("^gres/", "")
-        if item == "gpu" then return true end
-        local count = item:match("^gpu:(%d+)$") or item:match("^gpu:[^:]+:(%d+)$")
-        if count and tonumber(count) > 0 then return true end
-        if not count and item:match("^gpu:[^:]+$") then return true end
+        if item == "gpu" then
+            gtotal = gtotal + 1
+        else
+            local count = item:match("^gpu:(%d+)$") or item:match("^gpu:[^:]+:(%d+)$")
+            if count then
+                gtotal = gtotal + tonumber(count)
+            elseif item:match("^gpu:[^:]+$") then
+                gtotal = gtotal + 1
+            end
+        end
     end
-    return false
+    return gtotal
+end
+
+local function has_explicit_mem_option(options)
+    return present(options.mem)
+        or present(options["mem-per-cpu"])
+        or present(options["mem-per-gpu"])
 end
 
 local function duration_minutes(value)
@@ -74,7 +101,17 @@ function slurm_cli_pre_submit(options, offset)
         return slurm.SUCCESS
     end
     -- Only srun can attach to an existing allocation. Slurm validates the job ID.
+    -- In-job srun steps exempt Slurm-inherited zero memory while rejecting explicit user --mem*.
     if kind == "srun" and tostring(options.jobid):match("^[1-9]%d*$") then
+        if main_shared_ram and options.partition ~= "cpu" then
+            local explicit_mem = (present(options.mem) and tostring(options.mem) ~= "0")
+                or present(options["mem-per-cpu"])
+                or present(options["mem-per-gpu"])
+            if explicit_mem then
+                slurm.log_error("[LabRack] GPU jobs share host RAM; remove --mem, --mem-per-cpu, and --mem-per-gpu from in-job srun steps.")
+                return slurm.ERROR
+            end
+        end
         return slurm.SUCCESS
     end
     local command = kind .. " --gpus=1 --time=00:30:00"
@@ -87,7 +124,8 @@ function slurm_cli_pre_submit(options, offset)
         slurm.log_error("Set --time to your best estimate so Slurm can backfill shorter jobs. See LabRack User Guide section 5: 'Using Standard Slurm Directly'. Example: " .. command)
         return slurm.ERROR
     end
-    local gpu = requests_gpu(options)
+    local gpus = requested_gpu_count(options)
+    local gpu = gpus > 0
     if options.partition == "cpu" and gpu then
         slurm.log_error("The CPU partition cannot request GPUs. Choose -p cpu without GPU options or use the GPU partition. See LabRack User Guide section 5: 'Resource Sizing & Hyperthreading (SMT) Tips'.")
         return slurm.ERROR
@@ -96,12 +134,41 @@ function slurm_cli_pre_submit(options, offset)
         slurm.log_error("Select GPUs or use -p cpu for CPU-only work. See LabRack User Guide section 5: 'Using Standard Slurm Directly'. Example: " .. command)
         return slurm.ERROR
     end
-    local qos = present(options.qos) and options.qos or default_qos
+    if main_shared_ram and options.partition ~= "cpu" and has_explicit_mem_option(options) then
+        slurm.log_error("[LabRack] GPU jobs on the shared-RAM partition do not take explicit memory flags; remove --mem, --mem-per-cpu, and --mem-per-gpu (including --mem=0).")
+        return slurm.ERROR
+    end
+    -- Workload-specific QOS guidance (prevents opaque 'Invalid qos specification').
+    local raw_qos = present(options.qos) and tostring(options.qos) or nil
+    local minutes = duration_minutes(options.time)
+    if raw_qos and not valid_qos[raw_qos] then
+        slurm.log_error("[LabRack] Invalid QOS '" .. raw_qos .. "'. Valid QOS options are: dev, normal, long, priority.")
+        return slurm.ERROR
+    end
+    if kind == "sbatch" then
+        if raw_qos == "priority" or raw_qos == "long" or (minutes and minutes > 4320) then
+            slurm.log_error(
+                "[LabRack] Batch QOS 'priority' and 'long' require admin approval (no direct submission).\n"
+                .. "Submit on 'normal' first (up to 72h) to enter the queue, then request priority or a walltime extension (up to 7d) in the LabRack Web UI or CLI."
+            )
+            return slurm.ERROR
+        end
+    else
+        -- Interactive salloc / standalone srun (keep native blocking & exit-release intact)
+        if raw_qos == "priority" or gpus > 1 or (minutes and minutes > 120) then
+            slurm.log_error(
+                "[LabRack] Interactive allocations above 1 GPU, over 2h, or on QOS 'priority' require admin approval. "
+                .. "Request via: lab dev --gpus " .. tostring(gpus) .. " --time " .. tostring(options.time)
+                .. ' --reason "<why>"'
+            )
+            return slurm.ERROR
+        end
+    end
+    local qos = raw_qos or default_qos
     local limit = qos_limits[qos]
     local partition = present(options.partition) and options.partition or default_partition
     local partition_limit = partition_limits[partition]
     limit = partition_limit and limit and math.min(limit, partition_limit)
-    local minutes = duration_minutes(options.time)
     if not warned and minutes and limit and minutes * 10 >= limit * 9 and minutes <= limit then
         slurm.log_info("This time limit is near the maximum. Finishing or releasing early returns resources immediately.")
         warned = true

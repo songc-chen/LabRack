@@ -141,9 +141,6 @@ export function GpuLiveCard({
               : pillMeta.label}
         </span>
         {gpu.job_id && <span className="font-mono">#{gpu.job_id}</span>}
-        {!gpu.job_id && gpu.reservation_name && (
-          <span className="font-mono">{gpu.reservation_name}</span>
-        )}
       </div>
 
       <div className="flex flex-col gap-[9px]">

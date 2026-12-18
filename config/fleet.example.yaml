@@ -30,11 +30,9 @@ policy:
   normal_qos_max_walltime_minutes: 4320
   long_qos_max_walltime_minutes: 10080
   priority_qos_max_walltime_minutes: 10080
-  max_exclusive_reservation_days: 7
   max_submit_jobs_per_user: 5
   fairshare_half_life_hours: 72
   idle_squatting_window_minutes: 30
-  unused_reservation_nudge_hours: 6
   # allow_web_submit: true
   # cookie_secure: false
 
@@ -50,7 +48,6 @@ nodes:
     total_cpus: 48
     total_mem_gb: 451
     slurm_version: "23.11"
-    reservation_scope: "partial_or_whole_node"
     partition: "main"
     # Route-2 per-node agent wiring (set in private config only):
     # agent_url: "http://10.0.0.11:8420"
@@ -69,7 +66,6 @@ nodes:
     total_mem_gb: 515
     threads_per_core: 2
     slurm_version: "23.11"
-    reservation_scope: "partial_or_whole_node"
     partition: "main"
     # agent_url: "http://10.0.0.12:8420"
     # agent_token_env: LABRACK_AGENT_TOKEN_NODE2
@@ -86,7 +82,6 @@ nodes:
     total_cpus: 128
     total_mem_gb: 257
     slurm_version: "23.11"
-    reservation_scope: "partial_or_whole_node"
     partition: "main"
     # agent_url: "http://10.0.0.13:8420"
     # agent_token_env: LABRACK_AGENT_TOKEN_NODE3

@@ -45,7 +45,7 @@ def get_optional_auth(
     return None
 
 
-def require_user(
+def require_authenticated(
     request: Request,
     auth_service: AuthService = Depends(get_auth_service),
 ) -> AuthContext:
@@ -75,11 +75,18 @@ def require_user(
     raise HTTPException(status_code=401, detail="Authentication required")
 
 
+def require_user(auth: AuthContext = Depends(require_authenticated)) -> AuthContext:
+    """Keep proposal-only credentials out of all existing user and admin routes."""
+    if auth.scope == "admin_agent":
+        raise HTTPException(status_code=403, detail="Use the administrator proposal API")
+    return auth
+
+
 def require_non_agent_user(
     auth: AuthContext = Depends(require_user),
 ) -> AuthContext:
     """Require an authenticated human caller (`web` or `cli` scope; rejects `agent`)."""
-    if auth.scope == "agent":
+    if auth.scope not in {"web", "cli"}:
         raise HTTPException(
             status_code=403,
             detail="Agent-scoped tokens are not permitted on this endpoint",

@@ -19,6 +19,7 @@ NotificationCategory = Literal[
     "admin_request",
     "admin_decision",
     "emergency_termination",
+    "memory_pressure",
 ]
 
 

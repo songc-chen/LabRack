@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, Optional
 
 import httpx
 
+from labrack.adapters.ilink_clawbot import redact_secrets
 from labrack.adapters.ports import NotificationDeliveryError
 from labrack.config import HelperConfig
 from labrack.identity import IdentityResolver
@@ -40,7 +41,8 @@ def _validate_single_target(target: Optional[str], *, field_name: str) -> str:
         not cleaned
         or lowered in _DISALLOWED_RECIPIENT_TOKENS
         or lowered.startswith("@")
-        or any(sep in cleaned for sep in (",", ";"))
+        or any(sep in cleaned for sep in (",", ";", "|"))
+        or any(ch.isspace() for ch in cleaned)
     ):
         raise ValueError(
             f"Broadcast or multi-recipient target is disallowed for {field_name}: {target!r}"
@@ -154,14 +156,18 @@ class Route2PrivateNotifier:
             token_data = token_resp.json()
         except (httpx.HTTPError, ValueError) as exc:
             raise NotificationDeliveryError(
-                f"Failed acquiring WeCom access token: {exc}"
+                redact_secrets(f"Failed acquiring WeCom access token: {exc}", [secret])
             ) from exc
 
         if token_data.get("errcode", 0) != 0 or not token_data.get("access_token"):
             raise NotificationDeliveryError(
-                f"WeCom gettoken error: {token_data.get('errmsg', 'unknown')}"
+                redact_secrets(
+                    f"WeCom gettoken error: {token_data.get('errmsg', 'unknown')}",
+                    [secret],
+                )
             )
 
+        access_token = str(token_data["access_token"])
         agent_id: Any = (
             int(cfg.wecom_agent_id)
             if str(cfg.wecom_agent_id).isdigit()
@@ -177,19 +183,29 @@ class Route2PrivateNotifier:
         try:
             send_resp = self._client.post(
                 "https://qyapi.weixin.qq.com/cgi-bin/message/send",
-                params={"access_token": token_data["access_token"]},
+                params={"access_token": access_token},
                 json=payload,
             )
             send_resp.raise_for_status()
             send_data = send_resp.json()
         except (httpx.HTTPError, ValueError) as exc:
             raise NotificationDeliveryError(
-                f"Failed sending WeCom private message: {exc}"
+                redact_secrets(
+                    f"Failed sending WeCom private message: {exc}",
+                    [secret, access_token],
+                )
             ) from exc
 
         if send_data.get("errcode", 0) != 0:
             raise NotificationDeliveryError(
-                f"WeCom message/send error: {send_data.get('errmsg', 'unknown')}"
+                redact_secrets(
+                    f"WeCom message/send error: {send_data.get('errmsg', 'unknown')}",
+                    [secret, access_token],
+                )
+            )
+        if send_data.get("invaliduser") or send_data.get("unlicenseduser"):
+            raise NotificationDeliveryError(
+                "WeCom message/send rejected recipient (invaliduser/unlicenseduser)"
             )
 
     def _send_wxpusher(
@@ -223,7 +239,9 @@ class Route2PrivateNotifier:
             data = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
             raise NotificationDeliveryError(
-                f"Failed sending WxPusher private message: {exc}"
+                redact_secrets(
+                    f"Failed sending WxPusher private message: {exc}", [app_token]
+                )
             ) from exc
 
         if data.get("code") not in (None, 1000) and not data.get("success", False):

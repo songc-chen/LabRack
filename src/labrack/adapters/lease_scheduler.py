@@ -23,7 +23,8 @@ class LeaseCommand(BaseModel):
     qos: Literal["dev", "priority"]
     cpus: int | None = Field(default=None, ge=1)
     mem_gb: float | None = Field(default=None, gt=0)
-    jupyter: bool = True
+    jupyter: bool = False
+    shared_ram_mode: bool = False
 
     def checked(self, config: HelperConfig, node_id: str) -> dict:
         node = config.get_node(node_id)

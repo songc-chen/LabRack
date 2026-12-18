@@ -25,7 +25,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.services.fairshare import FairshareService
 from labrack.services.nice_reconciler import NiceReconciler
@@ -83,7 +82,6 @@ def _make_harness(
     tmp_path: Path,
     *,
     jobs: Sequence[RawSlurmJob] = (),
-    reservations: Sequence[RawSlurmReservation] = (),
     extra_users: Sequence[UserIdentityConfig] = (),
     swap_expiry_minutes: int = 30,
 ):
@@ -129,7 +127,6 @@ def _make_harness(
     slurm = FakeSlurmAdapter(
         nodes=nodes,
         jobs=list(jobs),
-        reservations=list(reservations),
         max_submit_jobs_per_user=10,
         allow_all_paths=True,
         clock=clock,
@@ -499,18 +496,6 @@ def test_voluntary_yield_and_undo_reorders_queue_with_audit_and_blocks_non_owner
 
 
 def test_voluntary_yield_rejects_non_normal_reservation_and_running_jobs(tmp_path):
-    res = RawSlurmReservation(
-        reservation_name="sprint-1",
-        node_id="node-3",
-        local_usernames=["alice"],
-        gpu_count=1,
-        gpu_indices=[0],
-        whole_node=False,
-        start_time=INITIAL_NOW - timedelta(hours=1),
-        end_time=INITIAL_NOW + timedelta(hours=5),
-        flags=["IGNORE_JOBS"],
-        reason="Sprint",
-    )
     jobs = [
         _pending_job("401", "alice", qos="dev"),
         _pending_job("402", "alice", qos="long"),
@@ -518,7 +503,7 @@ def test_voluntary_yield_rejects_non_normal_reservation_and_running_jobs(tmp_pat
         _pending_job("404", "alice", qos="normal", reservation_name="sprint-1"),
         _pending_job("405", "alice", qos="normal", raw_state="RUNNING"),
     ]
-    app, clock, store, _, _, _ = _make_harness(tmp_path, jobs=jobs, reservations=[res])
+    app, clock, store, _, _, _ = _make_harness(tmp_path, jobs=jobs)
     try:
         alice = _mint_web_client(app, clock, node_id="node-3", local_username="alice", nonce="vy-g")
         # dev and Exclusive Reservation remain strictly rejected (400)
@@ -1022,18 +1007,6 @@ def test_race_condition_pre_apply_revalidation_aborts_safely(tmp_path, mutation_
 
 
 def test_swaps_reject_non_transferable_jobs_cross_node_and_invalid_ordering(tmp_path):
-    res = RawSlurmReservation(
-        reservation_name="res-node3",
-        node_id="node-3",
-        local_usernames=["alice"],
-        gpu_count=1,
-        gpu_indices=[0],
-        whole_node=False,
-        start_time=INITIAL_NOW - timedelta(hours=1),
-        end_time=INITIAL_NOW + timedelta(hours=5),
-        flags=["IGNORE_JOBS"],
-        reason="Sprint",
-    )
     jobs = [
         # node-3 jobs in descending priority order:
         _pending_job("1102", "alice", qos="dev", priority=2000, submitted_offset_minutes=90),
@@ -1048,7 +1021,7 @@ def test_swaps_reject_non_transferable_jobs_cross_node_and_invalid_ordering(tmp_
         # node-1 job for cross-node check:
         _pending_job("2101", "alice_w1", node_id="node-1", qos="normal", priority=1000, submitted_offset_minutes=60),
     ]
-    app, clock, store, _, _, _ = _make_harness(tmp_path, jobs=jobs, reservations=[res])
+    app, clock, store, _, _, _ = _make_harness(tmp_path, jobs=jobs)
     try:
         alice = _mint_web_client(app, clock, node_id="node-3", local_username="alice", nonce="grd-a")
         bob = _mint_web_client(app, clock, node_id="node-3", local_username="bob", nonce="grd-b")

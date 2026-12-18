@@ -300,57 +300,15 @@ def test_cli_request_priority_long_and_reservation_end_to_end(
         assert json.loads(output)["requested_qos"] is None
         assert json.loads(output)["requested_walltime_minutes"] == 1500
 
-        # 3. `labrack request reservation --node node-3 --gpus 2 --hours 24 --collaborators alice,carol ...`
-        start_iso = (INITIAL_NOW + timedelta(hours=2)).isoformat()
-        c3, out3, err3 = _run_cli(
-            app,
-            [
-                "request",
-                "reservation",
-                "--node",
-                "node-3",
-                "--gpus",
-                "2",
-                "--hours",
-                "24",
-                "--start",
-                start_iso,
-                "--collaborators",
-                "alice,carol",
-                "--reason",
-                "CVPR final evaluation sprint",
-                "--json",
-            ],
-            token=bob_cli,
-        )
-        assert c3 == 0, err3
-        res_data = json.loads(out3)
-        assert res_data["kind"] == "reservation"
-        assert res_data["node_id"] == "node-3"
-        assert res_data["gpu_count"] == 2
-        assert res_data["duration_hours"] == 24
-        assert set(res_data["collaborators"]) == {"bob", "alice", "carol"}
+        # 3. `labrack request reservation` is retired (argparse rejects unknown subcommand)
+        with pytest.raises(SystemExit):
+            _run_cli(
+                app,
+                ["request", "reservation", "--node", "node-3", "--hours", "4", "--reason", "Retired"],
+                token=bob_cli,
+            )
 
-        # 4. `--whole-node` reservation human-readable output
-        c4, out4, err4 = _run_cli(
-            app,
-            [
-                "request",
-                "reservation",
-                "--node",
-                "node-2",
-                "--whole-node",
-                "--hours",
-                "12",
-                "--reason",
-                "Benchmarking full workstation",
-            ],
-            token=bob_cli,
-        )
-        assert c4 == 0, err4
-        assert "whole node, 12h" in out4
-
-        # 5. Agent tokens cannot submit admin requests (403)
+        # 4. Agent tokens cannot submit admin requests (403)
         c5, _, err5 = _run_cli(
             app,
             ["request", "priority", "501", "--reason", "Agent trying priority"],

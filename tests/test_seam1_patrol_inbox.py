@@ -24,7 +24,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.services.auth import SESSION_COOKIE_NAME
 from labrack.services.notifications import (
@@ -54,20 +53,15 @@ class MutableClock:
 
 
 class SpyFakeSlurmAdapter(FakeSlurmAdapter):
-    """FakeSlurmAdapter recording cancel_job / delete_reservation calls for invariants."""
+    """FakeSlurmAdapter recording cancel_job calls for invariants."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.cancel_calls: List[tuple[str, str]] = []
-        self.delete_reservation_calls: List[tuple[str, str]] = []
 
     def cancel_job(self, node_id: str, job_id: str) -> None:
         self.cancel_calls.append((node_id, job_id))
         super().cancel_job(node_id, job_id)
-
-    def delete_reservation(self, node_id: str, reservation_name: str) -> None:
-        self.delete_reservation_calls.append((node_id, reservation_name))
-        super().delete_reservation(node_id, reservation_name)
 
 
 def _gpu(
@@ -107,7 +101,6 @@ def _build_m2_harness(
     extra_users: Optional[List[UserIdentityConfig]] = None,
     offline_notifier: bool = False,
     jobs: Optional[List[RawSlurmJob]] = None,
-    reservations: Optional[List[RawSlurmReservation]] = None,
     node_1_gpus: Optional[List[RawGpuTelemetry]] = None,
     node_2_gpus: Optional[List[RawGpuTelemetry]] = None,
     node_3_gpus: Optional[List[RawGpuTelemetry]] = None,
@@ -165,7 +158,6 @@ def _build_m2_harness(
             ),
         ],
         jobs=all_jobs,
-        reservations=list(reservations or []),
         clock=clock,
     )
 
@@ -782,97 +774,6 @@ def test_expiring_walltime_respects_half_cap_for_short_dev_job_and_deduplicates(
 
 
 # ---------------------------------------------------------------------------
-# 4. Extended Unused Exclusive Reservation (Timer Paused While Draining)
-# ---------------------------------------------------------------------------
-
-
-def test_unused_reservation_timer_pauses_while_draining_and_nudges_collaborators_1_to_1(
-    tmp_path,
-):
-    draining_non_res_job = RawSlurmJob(
-        job_id="399",
-        node_id="node-3",
-        local_username="carol_c",
-        qos="normal",
-        raw_state="RUNNING",
-        gpu_count=1,
-        allocated_gpu_indices=[2],  # Overlapping reserved GPU 2 while draining!
-        cpus=30,
-        mem_gb=58.0,
-        walltime_limit_minutes=1440,
-        elapsed_minutes=60,
-        submitted_at=INITIAL_NOW - timedelta(hours=2),
-        started_at=INITIAL_NOW - timedelta(hours=1),
-        reservation_name=None,
-    )
-    reservation = RawSlurmReservation(
-        reservation_name="sprint-gpu2",
-        node_id="node-3",
-        local_usernames=["alice", "bob"],
-        gpu_count=1,
-        gpu_indices=[2],
-        whole_node=False,
-        start_time=INITIAL_NOW - timedelta(minutes=30),
-        end_time=INITIAL_NOW + timedelta(days=2),
-        flags=["IGNORE_JOBS"],
-        reason="Joint ablation sprint",
-    )
-    h = _build_m2_harness(
-        tmp_path,
-        jobs=[draining_non_res_job],
-        reservations=[reservation],
-        node_3_gpus=[
-            _gpu(0),
-            _gpu(1),
-            _gpu(2, compute_pct=75.0, vram_used_gb=32.0, power_watts=400.0, active_pids=[777]),
-            _gpu(3),
-        ],
-    )
-    try:
-        # Draining non-reservation job runs for 4h: timer must NOT accumulate during drain.
-        for _ in range(4):
-            assert h["patrol"].run_tick().notifications_sent == 0
-            h["clock"].advance(hours=1)
-            _refresh_fresh_telemetry(h)
-
-        # At t=4h, draining job finishes; GPU 2 is now clear.
-        h["slurm"]._jobs["node-3"][0].raw_state = "COMPLETED"
-        _refresh_fresh_telemetry(
-            h,
-            **{
-                "node-3": [_gpu(0), _gpu(1), _gpu(2), _gpu(3)],
-            },
-        )
-        # First clear tick at t=4h starts the 6h unused timer.
-        assert h["patrol"].run_tick().notifications_sent == 0
-
-        # At t=9h59m (5h59m continuous clear time, even though reservation started 10h29m ago): no alert!
-        h["clock"].advance(hours=5, minutes=59)
-        _refresh_fresh_telemetry(h)
-        assert h["patrol"].run_tick().notifications_sent == 0
-
-        # At t=10h00m (6h00m continuous clear time): nudges alice and bob 1-to-1 with release_reservation.
-        h["clock"].advance(minutes=1)
-        _refresh_fresh_telemetry(h)
-        res = h["patrol"].run_tick()
-        assert res.alerts_by_category == {"unused_reservation": 2}
-        assert len(h["notifier"].messages_for("alice")) == 1
-        assert len(h["notifier"].messages_for("bob")) == 1
-        assert h["notifier"].messages_for("carol") == []
-        for owner_id in ("alice", "bob"):
-            card = h["notifier"].messages_for(owner_id)[0]
-            assert card.action_type == "release_reservation"
-            assert card.action_payload["reservation_name"] == "sprint-gpu2"
-
-        # Repeated tick at t=11h deduplicates cleanly.
-        h["clock"].advance(hours=1)
-        _refresh_fresh_telemetry(h)
-        assert h["patrol"].run_tick().notifications_sent == 0
-    finally:
-        h["store"].close()
-
-
-# ---------------------------------------------------------------------------
 # 5. Stale / Unreachable / Offline Node Isolation
 # ---------------------------------------------------------------------------
 
@@ -1043,22 +944,9 @@ def test_inbox_http_api_dual_route_parity_isolation_agent_rejection_and_actions(
         submitted_at=INITIAL_NOW - timedelta(hours=2),
         started_at=INITIAL_NOW - timedelta(hours=1),
     )
-    alice_res = RawSlurmReservation(
-        reservation_name="alice-sprint",
-        node_id="node-3",
-        local_usernames=["alice"],
-        gpu_count=1,
-        gpu_indices=[2],
-        whole_node=False,
-        start_time=INITIAL_NOW - timedelta(hours=8),
-        end_time=INITIAL_NOW + timedelta(days=1),
-        flags=["IGNORE_JOBS"],
-        reason="Sprint",
-    )
     h = _build_m2_harness(
         tmp_path,
         jobs=[bob_job],
-        reservations=[alice_res],
         node_3_gpus=[
             _gpu(0, suspected_low_compute_minutes=35, vram_used_gb=12.0, power_watts=40.0, active_pids=[701]),
             _gpu(1),
@@ -1082,12 +970,16 @@ def test_inbox_http_api_dual_route_parity_isolation_agent_rejection_and_actions(
             h["client"], h["clock"], node_id="node-3", local_username="bob", scope="agent", nonce="n-b-agt"
         )
 
-        # Tick patrol to generate bob's idle_nudge and start alice's unused-reservation timer,
-        # then advance 6h so alice gets an unused_reservation card too.
+        # Tick patrol to generate bob's idle_nudge, and seed an owner-private card for alice.
         h["patrol"].run_tick()
-        h["clock"].advance(hours=6)
-        _refresh_fresh_telemetry(h)
-        h["patrol"].run_tick()
+        h["notifications"].send_private_notification(
+            recipient_user_id="alice",
+            category="unused_reservation",
+            title="Historical reservation notice",
+            body="Legacy card",
+            action_type="release_reservation",
+            action_payload={"node_id": "node-3", "reservation_name": "alice-sprint"},
+        )
 
         # Dual-route parity for GET /inbox.
         bob_v1 = h["client"].get("/api/v1/inbox", headers=_auth_headers(bob_cli))
@@ -1160,22 +1052,18 @@ def test_inbox_http_api_dual_route_parity_isolation_agent_rejection_and_actions(
         )
         assert replay_act.status_code == 409
 
-        # Execute release_reservation action on Alice's card -> deletes reservation, logs audit, marks acted.
+        # Legacy release_reservation action on a historical card returns 400 (retired).
         act_alice = h["client"].post(
             f"/api/inbox/{alice_msg_id}/action",
             headers=_auth_headers(alice_cli),
             json={"action": "release_reservation", "confirm": True},
         )
-        assert act_alice.status_code == 200, act_alice.text
-        assert act_alice.json()["status"] == "acted"
-        assert act_alice.json()["action_executed"] == "release_reservation"
-        assert h["slurm"].list_reservations("node-3") == []
+        assert act_alice.status_code == 400
 
-        # Verify immutable audit log entries for both actions.
+        # Verify immutable audit log entry for cancel_job.
         audits = h["store"].list_audit_log()
         audit_pairs = {(a.actor_user_id, a.action, a.target_id) for a in audits}
         assert ("bob", "cancel_job", "310") in audit_pairs
-        assert ("alice", "release_reservation", "alice-sprint") in audit_pairs
 
         # Dismiss a newly sent card -> hidden by default, visible with ?include_dismissed=true.
         extra_card = h["notifications"].send_private_notification(
@@ -1434,5 +1322,87 @@ def test_idle_squatting_after_snooze_and_activity_recovery_requires_full_window(
         h["clock"].advance(minutes=1)
         _refresh_fresh_telemetry(h)
         assert h["patrol"].run_tick().notifications_sent == 0
+    finally:
+        h["store"].close()
+
+
+def test_notification_isolation_rejects_pipe_multi_targets_cross_user_and_redacts_secrets(
+    tmp_path, monkeypatch
+):
+    import httpx
+    from labrack.adapters.notifier_channels import Route2PrivateNotifier
+    from labrack.adapters.ports import NotificationDeliveryError
+    from labrack.models import NotificationMessage
+
+    h = _build_m2_harness(tmp_path)
+    try:
+        alice_tok = _mint_bearer_token(
+            h["client"], h["clock"], node_id="node-1", local_username="alice_w1", scope="cli", nonce="n-iso-a"
+        )
+        bob_tok = _mint_bearer_token(
+            h["client"], h["clock"], node_id="node-3", local_username="bob", scope="cli", nonce="n-iso-b"
+        )
+
+        # Pipe-separated, whitespace, comma, and semicolon multi-targets rejected (400).
+        for bad_target in ("alice|bob", "alice bob", "alice,bob", "alice;bob"):
+            resp = h["client"].put(
+                "/api/v1/me/notifications",
+                headers=_auth_headers(alice_tok),
+                json={"wecom_user_id": bad_target, "enabled_channels": ["inbox", "wecom"]},
+            )
+            assert resp.status_code == 400, f"Expected 400 for {bad_target!r}"
+
+        # Alice binds her own valid wecom_user_id -> Bob cannot hijack Alice's target (400).
+        ok = h["client"].put(
+            "/api/v1/me/notifications",
+            headers=_auth_headers(alice_tok),
+            json={"wecom_user_id": "alice_only_uid", "enabled_channels": ["inbox", "wecom"]},
+        )
+        assert ok.status_code == 200
+        hijack = h["client"].put(
+            "/api/v1/me/notifications",
+            headers=_auth_headers(bob_tok),
+            json={"wecom_user_id": "alice_only_uid", "enabled_channels": ["inbox", "wecom"]},
+        )
+        assert hijack.status_code == 400
+
+        # Route2PrivateNotifier rejects pipe target before outbound I/O and redacts secrets on HTTP error.
+        h["config"].notifications.wecom_corp_id = "ww_dummy"
+        h["config"].notifications.wecom_agent_id = "1000002"
+        h["config"].notifications.wecom_secret_env = "TEST_WECOM_SECRET_ISO"
+        monkeypatch.setenv("TEST_WECOM_SECRET_ISO", "super_secret_corp_key")
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/gettoken"):
+                return httpx.Response(
+                    500,
+                    request=request,
+                    text="upstream failure",
+                )
+            return httpx.Response(200, request=request, json={"errcode": 0})
+
+        notifier = Route2PrivateNotifier(
+            h["config"],
+            store=h["store"],
+            transport=httpx.MockTransport(_handler),
+        )
+        try:
+            with pytest.raises(NotificationDeliveryError) as exc_info:
+                notifier.send(
+                    NotificationMessage(
+                        message_id="m_redact",
+                        recipient_user_id="alice",
+                        channel="wecom",
+                        category="walltime_warning",
+                        title="Test",
+                        body="Body",
+                        status="unread",
+                        created_at=h["clock"].current,
+                    )
+                )
+            assert "super_secret_corp_key" not in str(exc_info.value)
+            assert "[REDACTED]" in str(exc_info.value)
+        finally:
+            notifier.close()
     finally:
         h["store"].close()

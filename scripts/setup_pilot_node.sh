@@ -26,7 +26,7 @@
 #   sudo systemctl stop slurmd slurmctld slurmdbd munge
 #   sudo systemctl disable labrack-gpu-perms.service 2>/dev/null || true
 #   sudo rm -f /etc/udev/rules.d/99-labrack-permissions.rules /etc/modprobe.d/nvidia-labrack.conf /etc/systemd/system/labrack-gpu-perms.service /etc/systemd/system/user-.slice.d/lab-headroom.conf
-#   sudo rm -f /etc/slurm/prolog_gpu_acl.sh /etc/slurm/epilog_gpu_acl.sh /usr/local/bin/labrack /usr/local/bin/lab
+#   sudo rm -f /etc/slurm/prolog_gpu_acl.sh /etc/slurm/epilog_gpu_acl.sh /usr/local/bin/labrack /usr/local/bin/lab /usr/local/bin/labrack-mcp
 #   sudo dpkg-statoverride --remove /usr/bin/nvidia-modprobe 2>/dev/null || true
 #   sudo chmod 4755 /usr/bin/nvidia-modprobe 2>/dev/null || true
 #   sudo chown root:root /dev/nvidia[0-9]* 2>/dev/null || true
@@ -51,7 +51,10 @@ UDEV_RULE_SRC="${SCRIPT_DIR}/udev/99-labrack-permissions.rules"
 PROLOG_SRC="${SCRIPT_DIR}/slurm/prolog_gpu_acl.sh"
 EPILOG_SRC="${SCRIPT_DIR}/slurm/epilog_gpu_acl.sh"
 HEADROOM_SRC="${SCRIPT_DIR}/systemd/user-.slice.d/lab-headroom.conf"
+SCOPE_DROPIN_SRC="${SCRIPT_DIR}/systemd/slurmstepd.scope.d/lab-memory-pool.conf"
 CLI_FILTER_SRC="${SCRIPT_DIR}/../config/slurm/cli_filter.lua.example"
+JOB_SUBMIT_SRC="${SCRIPT_DIR}/../config/slurm/job_submit.lua.example"
+ALLOCATE_SRC="${SCRIPT_DIR}/labrack_allocate.c"
 
 DRY_RUN=0
 SKIP_SLURM_APT=0
@@ -240,6 +243,7 @@ ReturnToService=2
 
 # Per-job dynamic GPU ACL grant/revoke (paired with udev 0660 root:gpu-monitor)
 CliFilterPlugins=cli_filter/lua
+JobSubmitPlugins=lua
 Prolog=/etc/slurm/prolog_gpu_acl.sh
 Epilog=/etc/slurm/epilog_gpu_acl.sh
 
@@ -273,10 +277,9 @@ JobAcctGatherFrequency=task=10
 JobCompType=jobcomp/none
 PrivateData=none
 
-DefMemPerCPU=${DEF_MEM_PER_CPU_MB}
 NodeName=${HOSTNAME_SHORT} NodeAddr=127.0.0.1 Sockets=${SOCKETS} CoresPerSocket=${CORES_PER_SOCKET} ThreadsPerCore=${THREADS_PER_CORE} CoreSpecCount=${RESERVE_CORES} RealMemory=${REAL_MEM_MB} MemSpecLimit=${RESERVE_MEM_MB} Gres=${SLURM_NODE_GRES} State=UNKNOWN
-PartitionName=${PARTITION_NAME} Nodes=${HOSTNAME_SHORT} Default=YES MaxTime=7-00:00:00 State=UP OverSubscribe=NO DefCpuPerGPU=${DEF_CPU_PER_GPU} DefMemPerGPU=${DEF_MEM_PER_GPU_MB}
-PartitionName=cpu Nodes=${HOSTNAME_SHORT} Default=NO MaxTime=1-00:00:00 State=UP OverSubscribe=NO DefMemPerCPU=${DEF_MEM_PER_CPU_MB} MaxCPUsPerNode=${CPU_PART_MAX_CPUS} QOS=cpu_pool
+PartitionName=${PARTITION_NAME} Nodes=${HOSTNAME_SHORT} Default=YES MaxTime=7-00:00:00 State=UP OverSubscribe=NO SelectTypeParameters=CR_Core DefCpuPerGPU=${DEF_CPU_PER_GPU} QOS=main_gpu_only
+PartitionName=cpu Nodes=${HOSTNAME_SHORT} Default=NO MaxTime=1-00:00:00 State=UP OverSubscribe=NO SelectTypeParameters=CR_Core_Memory DefMemPerCPU=${DEF_MEM_PER_CPU_MB} MaxCPUsPerNode=${CPU_PART_MAX_CPUS} QOS=cpu_pool
 EOF
 )"
 
@@ -286,7 +289,9 @@ ConstrainCores=yes
 ConstrainRAMSpace=yes
 ConstrainDevices=yes
 ConstrainSwapSpace=yes
-AllowedSwapSpace=0
+AllowedRAMSpace=100
+AllowedSwapSpace=5
+MaxRAMPercent=100
 EOF
 )"
 
@@ -306,7 +311,11 @@ CLI_FILTER_CONTENT="$(sed \
     -e 's/^local default_qos = nil$/local default_qos = "normal"/' \
     -e "s/^local partition_limits = {}$/local partition_limits = {['${PARTITION_NAME}'] = 10080, cpu = 1440}/" \
     -e "s/^local default_partition = nil$/local default_partition = '${PARTITION_NAME}'/" \
+    -e 's/^local main_shared_ram = false$/local main_shared_ram = true/' \
     "${CLI_FILTER_SRC}")"
+JOB_SUBMIT_CONTENT="$(sed \
+    -e "s/^local GPU_PARTITION = \"main\"$/local GPU_PARTITION = \"${PARTITION_NAME}\"/" \
+    "${JOB_SUBMIT_SRC}")"
 EPILOG_CONTENT="$(cat "${EPILOG_SRC}")"
 HEADROOM_CONTENT="$(cat "${HEADROOM_SRC}")"
 if [ "${CGROUP_PLUGIN}" = "cgroup/v1" ]; then
@@ -375,7 +384,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo ""
     echo "--- [DRY-RUN] QOS & Service Account Plan ---"
     echo "    GPU Hardening: /etc/modprobe.d/nvidia-labrack.conf (NVreg_DeviceFileMode=0660) + strip setuid on /usr/bin/nvidia-modprobe (dpkg-statoverride 0755) + enable labrack-gpu-perms.service"
-    echo "    CLI Symlinks:  /usr/local/bin/labrack -> /opt/labrack/.venv/bin/labrack, /usr/local/bin/lab -> /opt/labrack/.venv/bin/lab"
+    echo "    CLI Symlinks:  /usr/local/bin/labrack -> /opt/labrack/.venv/bin/labrack, /usr/local/bin/lab -> /opt/labrack/.venv/bin/lab, /usr/local/bin/labrack-mcp -> /opt/labrack/.venv/bin/labrack-mcp"
     echo "    Groups/Users: group 'gpu-monitor', service user 'labrack' (in gpu-monitor)"
     echo "    Slurm QOS:    dev (Prio=2000, 2h), normal (Prio=1000, 72h, MaxSubmit=5),"
     echo "                  long (Prio=1000, 7d, MaxSubmit=5, admin-only), priority (Prio=5000, 7d, admin-only),"
@@ -420,14 +429,20 @@ else
     apt-mark hold slurm-wlm slurmctld slurmd slurmdbd slurm-client munge
 fi
 
-# Require the plugin from the selected installation before writing slurm.conf.
+# Require both Lua plugins from the selected installation before writing slurm.conf.
 if [ "${SKIP_SLURM_APT}" -eq 1 ]; then
     CLI_FILTER_PLUGIN=/usr/lib/slurm/cli_filter_lua.so
+    JOB_SUBMIT_PLUGIN=/usr/lib/slurm/job_submit_lua.so
 else
     CLI_FILTER_PLUGIN="$(dpkg-query -L slurm-wlm-basic-plugins | grep '/cli_filter_lua\.so$' || true)"
+    JOB_SUBMIT_PLUGIN="$(dpkg-query -L slurm-wlm-basic-plugins | grep '/job_submit_lua\.so$' || true)"
 fi
 if [ ! -f "${CLI_FILTER_PLUGIN}" ]; then
     echo "Error: ${CLI_FILTER_PLUGIN} is missing. Install the matching Slurm plugin or build Slurm with Lua." >&2
+    exit 1
+fi
+if [ ! -f "${JOB_SUBMIT_PLUGIN}" ]; then
+    echo "Error: ${JOB_SUBMIT_PLUGIN} is missing. Install the matching Slurm plugin or build Slurm with Lua." >&2
     exit 1
 fi
 
@@ -476,10 +491,30 @@ GRANT ALL PRIVILEGES ON slurm_acct_db.* TO 'slurm'@'localhost';
 FLUSH PRIVILEGES;
 SQL
 
-# 6. Write Slurm configs and Prolog/Epilog GPU ACL scripts
+# 6. Write Slurm configs, Lua plugins, systemd memory-pool drop-in, and labrack-allocate helper
 printf '%s\n' "${CLI_FILTER_CONTENT}" > /etc/slurm/cli_filter.lua
 chown root:root /etc/slurm/cli_filter.lua
 chmod 644 /etc/slurm/cli_filter.lua
+printf '%s\n' "${JOB_SUBMIT_CONTENT}" > /etc/slurm/job_submit.lua
+chown root:root /etc/slurm/job_submit.lua
+chmod 644 /etc/slurm/job_submit.lua
+if [ -f "${SCOPE_DROPIN_SRC}" ]; then
+    mkdir -p /etc/systemd/system/slurmstepd.scope.d
+    install -m 0644 "${SCOPE_DROPIN_SRC}" /etc/systemd/system/slurmstepd.scope.d/lab-memory-pool.conf
+    systemctl daemon-reload
+fi
+if [ -f "${ALLOCATE_SRC}" ] && command -v gcc >/dev/null 2>&1; then
+    echo "==> Building /usr/local/bin/labrack-allocate against local Slurm headers..."
+    TMP_ALLOC="/usr/local/bin/labrack-allocate.new"
+    if gcc -O2 -Wall -Wextra -I/usr/include "${ALLOCATE_SRC}" -lslurm -o "${TMP_ALLOC}" && "${TMP_ALLOC}" --version; then
+        mv -f "${TMP_ALLOC}" /usr/local/bin/labrack-allocate
+        chmod 0755 /usr/local/bin/labrack-allocate
+    else
+        rm -f "${TMP_ALLOC}"
+        echo "Error: failed to build/verify labrack-allocate (previous binary retained if present)." >&2
+        exit 1
+    fi
+fi
 printf '%s\n' "${SLURM_CONF_CONTENT}" > /etc/slurm/slurm.conf
 printf '%s\n' "${CGROUP_CONF_CONTENT}" > /etc/slurm/cgroup.conf
 printf '%s\n' "${GRES_CONF_CONTENT}" > /etc/slurm/gres.conf
@@ -553,10 +588,11 @@ chmod 644 /etc/systemd/system/user-.slice.d/lab-headroom.conf
 systemctl daemon-reload
 systemctl enable --now labrack-gpu-perms.service
 
-# Expose labrack / lab CLIs on default non-login PATH (/usr/local/bin)
+# Expose labrack / lab / labrack-mcp CLIs on default non-login PATH (/usr/local/bin)
 mkdir -p /usr/local/bin
 ln -sf /opt/labrack/.venv/bin/labrack /usr/local/bin/labrack
 ln -sf /opt/labrack/.venv/bin/lab /usr/local/bin/lab
+ln -sf /opt/labrack/.venv/bin/labrack-mcp /usr/local/bin/labrack-mcp
 
 # 8. Start slurmdbd -> initialize cluster, 4-tier QOS, Operator account, and local human users -> start slurmctld & slurmd
 echo "==> Starting slurmdbd..."
@@ -601,6 +637,11 @@ sacctmgr -i modify qos priority set \
     Priority=5000 \
     MaxWall=7-00:00:00
 
+# main_gpu_only: Partition QOS attached to PartitionName=main rejecting 0-GPU bypass
+sacctmgr -i add qos main_gpu_only || true
+sacctmgr -i modify qos main_gpu_only set \
+    Flags=DenyOnLimit
+
 # cpu_pool: Partition QOS attached to PartitionName=cpu enforcing asymmetric 45% CPU/RAM ceiling
 # Flags=DenyOnLimit rejects GPU requests on `-p cpu` immediately at submission time instead of queuing forever.
 sacctmgr -i add qos cpu_pool || true
@@ -636,8 +677,9 @@ for _ in $(seq 1 15); do
     sleep 1
 done
 
-echo "==> Applying MaxTRESPerJob=gres/gpu=1 to dev QOS and gres/gpu=0 ceiling to cpu_pool QOS..."
+echo "==> Applying MaxTRESPerJob=gres/gpu=1 to dev QOS, MinTRESPerJob=gres/gpu=1 to main_gpu_only QOS, and gres/gpu=0 ceiling to cpu_pool QOS..."
 sacctmgr -i modify qos dev set MaxTRESPerJob=gres/gpu=1
+sacctmgr -i modify qos main_gpu_only set MinTRESPerJob=gres/gpu=1 Flags=DenyOnLimit
 sacctmgr -i modify qos cpu_pool set GrpTRES=cpu=${CPU_PART_MAX_CPUS},mem=${CPU_PART_MAX_MEM_MB}M,gres/gpu=0 Flags=DenyOnLimit
 
 echo "==> Starting slurmd..."

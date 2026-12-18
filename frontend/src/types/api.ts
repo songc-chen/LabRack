@@ -58,7 +58,6 @@ export interface ObservedGpuUsage {
 export interface GpuReservationRef {
   job_id: string | null;
   qos: JobQos | null;
-  reservation_name: string | null;
   reserved_until: string | null;
   owners: JobOwnerRef[];
   reason: string | null;
@@ -82,6 +81,12 @@ export interface HostResourceBreakdown {
   allocatable_mem_gb: number;
   total_cpus: number;
   total_mem_gb: number;
+  gpu_shared_ram_mode?: boolean;
+  shared_pool_mem_live_gb?: number | null;
+  shared_pool_mem_high_gb?: number | null;
+  shared_pool_mem_max_gb?: number | null;
+  shared_pool_swap_used_gb?: number | null;
+  shared_pool_swap_max_gb?: number | null;
 }
 
 export interface GpuSlotView {
@@ -92,27 +97,12 @@ export interface GpuSlotView {
   owner: JobOwnerRef | null;
   job_id: string | null;
   qos: JobQos | null;
-  reservation_name: string | null;
   observed_usage: ObservedGpuUsage | null;
   reservation: GpuReservationRef | null;
   enforceable_limit: EnforceableResourceLimit | null;
   attention_flag: AttentionFlag;
   attention_label: string | null;
   sampled_at: string | null;
-}
-
-export interface ReservationView {
-  reservation_name: string;
-  node_id: string;
-  owners: JobOwnerRef[];
-  gpu_count: number;
-  gpu_indices: number[];
-  whole_node: boolean;
-  start_time: string;
-  end_time: string;
-  remaining_minutes: number;
-  non_preemptive: boolean;
-  reason: string | null;
 }
 
 export interface PublicJobView {
@@ -127,6 +117,8 @@ export interface PublicJobView {
   allocated_gpu_indices: number[];
   allocated_cpu_cores: number[];
   mem_observed_used_gb: number | null;
+  mem_limit_gb?: number | null;
+  mem_swap_used_gb?: number | null;
   requested_cpus: number;
   requested_mem_gb: number;
   enforceable_limit: EnforceableResourceLimit | null;
@@ -173,7 +165,6 @@ export interface NodeStatusView {
   gpu_count: number;
   gpu_vram_gb: number;
   slurm_version: string;
-  reservation_scope: "partial_or_whole_node" | "whole_node_only";
   health: NodeHealth;
   health_note: string | null;
   telemetry_sampled_at: string | null;
@@ -193,6 +184,7 @@ export interface NodeStatusView {
   allocatable_mem_gb: number;
   os_reserved_mem_gb: number;
   mem_observed_used_gb: number | null;
+  gpu_shared_ram_mode?: boolean;
   default_cpus_per_gpu: number;
   default_mem_gb_per_gpu: number;
   default_mem_gb_per_cpu: number;
@@ -202,8 +194,6 @@ export interface NodeStatusView {
   cpu_partition_max_walltime_minutes: number;
   host_resources: HostResourceBreakdown;
   gpus: GpuSlotView[];
-  active_reservations: ReservationView[];
-  upcoming_reservations: ReservationView[];
   running_jobs: PublicJobView[];
   queue: PublicJobView[];
   debug_command_presets: DebugCommandPreset[];
@@ -267,8 +257,7 @@ export interface GpuSparkSample {
 /** Stable identifier for keeping the slide-over drawer open across 5s refreshes. */
 export type DrawerSelection =
   | { kind: "gpu"; nodeId: string; gpuIndex: number }
-  | { kind: "job"; nodeId: string; jobId: string }
-  | { kind: "reservation"; nodeId: string; reservationName: string };
+  | { kind: "job"; nodeId: string; jobId: string };
 
 export type AuthKind = "session" | "bearer";
 export type AuthScope = "web" | "cli" | "agent";
@@ -393,7 +382,6 @@ export interface JobSubmitPayload {
   script_path?: string | null;
   command?: string | null;
   args?: string | null;
-  reservation_name?: string | null;
   partition?: string | null;
 }
 
@@ -404,7 +392,6 @@ export interface JobSubmitResponse {
   cpus: number;
   mem_gb: number;
   proportional_defaults_applied: boolean;
-  reservation_name: string | null;
 }
 
 export interface JobCancelResponse {
@@ -482,7 +469,6 @@ export interface JobRerunPayload {
   work_dir?: string;
   script_path?: string | null;
   command?: string | null;
-  reservation_name?: string;
   partition?: string | null;
 }
 
@@ -665,16 +651,6 @@ export interface PriorityRequestPayload {
   reason: string;
 }
 
-export interface ReservationRequestPayload {
-  node_id: string;
-  gpu_count: number;
-  whole_node: boolean;
-  collaborators: string[];
-  start_time?: string | null;
-  duration_hours: number;
-  reason: string;
-}
-
 export interface AdminRequestView {
   request_id: string;
   kind: AdminRequestKind;
@@ -708,8 +684,6 @@ export interface AdminDrainPreview {
   running_jobs: PublicJobView[];
   estimated_drain_finish_at: string | null;
   estimated_drain_minutes: number;
-  active_reservations: ReservationView[];
-  upcoming_reservations: ReservationView[];
 }
 
 export interface AdminInboxResponse {
@@ -745,15 +719,10 @@ export interface EmergencyTerminateResponse {
   notified_user_id: string | null;
 }
 
-export interface ReservationReleaseResponse {
-  released: boolean;
-  node_id: string;
-  reservation_name: string;
-  audit_id: string;
-  acted_notification_ids: string[];
-}
-
 export interface AuditLogEntryView {
+  historical?: boolean;
+  actions?: string[];
+  kind?: string | null;
   audit_id: string;
   actor_user_id: string;
   action: string;

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, ArrowLeft, CalendarClock, Plus, Shield } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Plus } from "lucide-react";
 import { GpuLiveCard } from "@/components/GpuLiveCard";
 import { GpuTimeline } from "@/components/GpuTimeline";
 import { HostResourcesCard } from "@/components/HostResourcesCard";
@@ -16,7 +16,7 @@ import type {
   FleetStatusResponse,
   NodeStatusView,
 } from "@/types/api";
-import { cleanNodeTitle, formatShortDateTime } from "@/utils/format";
+import { cleanNodeTitle } from "@/utils/format";
 
 interface NodeDetailPageProps {
   nodeId: string;
@@ -26,7 +26,6 @@ interface NodeDetailPageProps {
   isAuthenticated?: boolean;
   onBack: () => void;
   onOpenLaunch: (node: NodeStatusView) => void;
-  onOpenReservation?: (node: NodeStatusView) => void;
   onSelect: (selection: DrawerSelection) => void;
 }
 
@@ -35,10 +34,8 @@ export function NodeDetailPage({
   fleet,
   sparklines,
   dict,
-  isAuthenticated = false,
   onBack,
   onOpenLaunch,
-  onOpenReservation,
   onSelect,
 }: NodeDetailPageProps) {
   const [hoveredJobId, setHoveredJobId] = useState<string | null>(null);
@@ -109,17 +106,6 @@ export function NodeDetailPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {isAuthenticated && onOpenReservation && (
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={() => onOpenReservation(node)}
-            >
-              <Shield size={15} />
-              <span>{dict.requestReservation}</span>
-            </Button>
-          )}
           <Button
             type="button"
             disabled={!isOnline}
@@ -187,70 +173,6 @@ export function NodeDetailPage({
         dict={dict}
         onSelect={onSelect}
       />
-
-      {node.upcoming_reservations && node.upcoming_reservations.length > 0 && (
-        <section
-          className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-hairline bg-surface p-6 shadow-[var(--shadow-card)]"
-          aria-label={dict.upcomingReservationsTitle}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <CalendarClock size={16} className="text-tone-purple" aria-hidden="true" />
-              <h3 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
-                {dict.upcomingReservationsTitle}
-              </h3>
-            </div>
-            <Pill tone="purple" className="tabular-nums">
-              {node.upcoming_reservations.length}
-            </Pill>
-          </div>
-          <div className="flex flex-col gap-2">
-            {node.upcoming_reservations.map((res) => (
-              <button
-                key={res.reservation_name}
-                type="button"
-                className="flex w-full flex-wrap items-center justify-between gap-2.5 rounded-[var(--radius-md)] border border-hairline bg-surface-subtle px-3.5 py-[11px] text-left transition-colors duration-150 hover:border-strong"
-                onClick={() =>
-                  onSelect({
-                    kind: "reservation",
-                    nodeId: node.node_id,
-                    reservationName: res.reservation_name,
-                  })
-                }
-              >
-                <div className="flex flex-col gap-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Pill tone="purple" className="font-mono">
-                      {res.reservation_name}
-                    </Pill>
-                    <span className="text-[13px] font-semibold text-foreground">
-                      {res.owners.map((o) => o.display_name).join(", ")}
-                    </span>
-                    <Pill tone="gray" className="tabular-nums">
-                      {res.whole_node
-                        ? dict.drawerWholeNodeScope
-                        : `${res.gpu_count} GPU`}
-                    </Pill>
-                  </div>
-                  {res.reason && (
-                    <span className="text-[12.5px] text-text-secondary">
-                      {res.reason}
-                    </span>
-                  )}
-                </div>
-                <div className="text-right text-[12px] text-text-tertiary tabular-nums">
-                  <div>
-                    {dict.startsAt}: {formatShortDateTime(res.start_time)}
-                  </div>
-                  <div>
-                    {dict.drawerEndsLabel}: {formatShortDateTime(res.end_time)}
-                  </div>
-                </div>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
     </>
   );
 }

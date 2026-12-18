@@ -77,9 +77,6 @@ export interface Dictionary {
   // Node detail page
   backToOverview: string;
   launchJob: string;
-  requestReservation: string;
-  upcomingReservationsTitle: string;
-  upcomingReservationBadge: (count: number) => string;
   startsAt: string;
   liveGpusTitle: string;
   hostResourcesTitle: string;
@@ -97,6 +94,16 @@ export interface Dictionary {
     freeGb: number,
     osReservedGb: number,
   ) => string;
+  hostSharedPoolTitle: string;
+  hostSharedPoolSummary: (
+    liveGb: number | null,
+    highGb: number | null,
+    maxGb: number,
+  ) => string;
+  hostSharedPoolUnavailable: string;
+  hostSharedPoolStale: string;
+  hostSharedPoolOtherLabel: string;
+  hostSharedPoolThrottleMarker: (highGb: number) => string;
   hostCpuOnlyPoolSummary: (
     usedCpus: number,
     maxCpus: number | null,
@@ -115,7 +122,6 @@ export interface Dictionary {
   hostFreeLabel: string;
   hostNoActiveJobs: string;
   hostPendingCoreAffinity: (jobId: string, cores: number) => string;
-  hostWholeNodeReservationPill: string;
   hostCpuQueueTitle: (count: number) => string;
   hostLegendShowMore: (count: number) => string;
   hostLegendShowLess: string;
@@ -145,6 +151,7 @@ export interface Dictionary {
   timelineNow: string;
   timelineEmpty: string;
   timelineUnscheduledTitle: string;
+  timelineOffScreenTitle: string;
   sparklineCaption: (count: number) => string;
   sparklineUnavailable: string;
   vramLabel: string;
@@ -195,6 +202,7 @@ export interface Dictionary {
   launchHideQuotas: string;
   launchCpuCoresOptional: string;
   launchHostRamOptional: string;
+  launchSharedRamNotice: string;
   launchWorkDirLabel: string;
   launchWorkDirHint: (nodeId: string) => string;
   launchScriptPathLabel: string;
@@ -227,33 +235,6 @@ export interface Dictionary {
   copy: string;
   copied: string;
 
-  // Reservation Request Modal
-  resModalTitle: string;
-  resModalAria: (nodeName: string) => string;
-  resWorkstationLabel: string;
-  resWholeNodeLockedTitle: (nodeId: string, slurmVersion: string) => string;
-  resWholeNodeLockedBody: string;
-  resScopeLabel: string;
-  resScopePartial: string;
-  resScopeWhole: (gpus: number) => string;
-  resGpuCountLabel: string;
-  resWholeNodeCount: (gpus: number) => string;
-  resDurationLabel: (maxHours: number, maxDays: number) => string;
-  resCollaboratorsLabel: string;
-  resStartTimeLabel: string;
-  resReasonLabel: string;
-  resReasonPlaceholder: string;
-  resNonPreemptiveNote: string;
-  resErrCollaborators: string;
-  resErrDuration: (maxHours: number, maxDays: number) => string;
-  resErrReason: string;
-  resErrStartTime: string;
-  resErrSubmitFailed: string;
-  resSubmittedMsg: (requestId: string) => string;
-  resCancelBtn: string;
-  resSubmitBtn: string;
-  resSubmittingBtn: string;
-
   // Detail Drawer
   drawerObservedTitle: string;
   drawerObservedNote: string;
@@ -272,6 +253,7 @@ export interface Dictionary {
   drawerCpuCoresPending: string;
   drawerMemLimit: string;
   drawerObservedMemLabel: string;
+  drawerSwapUsedLabel: string;
   drawerObservedMemUnavailable: string;
   drawerPartitionLabel: string;
   drawerCpuOnlyBadge: string;
@@ -307,7 +289,6 @@ export interface Dictionary {
   drawerCancelAction: string;
   drawerConfirmAction: string;
   drawerConfirmCancelJob: string;
-  drawerConfirmReleaseRes: string;
   drawerOnlyOwnerNote: string;
   drawerSwapNotTransferable: string;
   drawerActionWorking: string;
@@ -319,10 +300,8 @@ export interface Dictionary {
   drawerEstimatedStart: string;
   drawerNotEstimated: string;
   drawerElapsedWalltime: string;
-  drawerReservationWindow: string;
   drawerNonPreemptive: string;
   drawerWholeNodeScope: string;
-  drawerPartialNodeScope: string;
   drawerOwners: string;
   drawerReason: string;
   drawerAttentionExternal: string;
@@ -355,6 +334,9 @@ export interface Dictionary {
   mintTokenAgent: string;
   mintTokenCreate: string;
   mintTokenOnceNote: string;
+  mcpGuideTitle: string;
+  mcpGuideSummary: string;
+  mcpGuideRevokeHint: string;
   adminPlaceholderTitle: string;
   adminPlaceholderDesc: string;
   adminRestrictedDesc: string;
@@ -482,9 +464,6 @@ const en: Dictionary = {
 
   backToOverview: "Overview",
   launchJob: "Launch Job",
-  requestReservation: "Request Exclusive Reservation",
-  upcomingReservationsTitle: "Upcoming Scheduled Reservations",
-  upcomingReservationBadge: (n) => (n === 1 ? "1 upcoming res" : `${n} upcoming res`),
   startsAt: "Starts",
   liveGpusTitle: "Live GPUs",
   hostResourcesTitle: "CPU & Memory",
@@ -498,6 +477,16 @@ const en: Dictionary = {
     osResGb > 0
       ? `Allocated ${allocGb} / ${allocatableGb} GB · ${freeGb} GB free (+ ${osResGb} GB OS)`
       : `Allocated ${allocGb} / ${allocatableGb} GB · ${freeGb} GB free`,
+  hostSharedPoolTitle: "Shared Host RAM Pool",
+  hostSharedPoolSummary: (liveGb, highGb, maxGb) =>
+    liveGb !== null
+      ? `Shared pool ${liveGb.toFixed(1)} / ${Math.round(maxGb)} GB${highGb !== null ? ` (throttle ${Math.round(highGb)} GB)` : ""}`
+      : `Shared pool — / ${Math.round(maxGb)} GB`,
+  hostSharedPoolUnavailable: "Shared RAM pool telemetry unavailable",
+  hostSharedPoolStale: "Shared RAM pool telemetry stale",
+  hostSharedPoolOtherLabel: "Other",
+  hostSharedPoolThrottleMarker: (highGb) =>
+    `Pool throttle threshold (memory.high): ${Math.round(highGb)} GB`,
   hostCpuOnlyPoolSummary: (usedCpus, maxCpus, usedMemGb, maxMemGb) => {
     const parts: string[] = [];
     if (maxCpus !== null) parts.push(`${usedCpus} / ${maxCpus} cores`);
@@ -522,7 +511,6 @@ const en: Dictionary = {
   hostNoActiveJobs: "No active jobs on this workstation.",
   hostPendingCoreAffinity: (jobId, cores) =>
     `#${jobId} (${cores} cores): core affinity mapping pending from Slurm`,
-  hostWholeNodeReservationPill: "Whole-node reservation",
   hostCpuQueueTitle: (count) => `CPU Queue (${count})`,
   hostLegendShowMore: (count) => `+${count} more`,
   hostLegendShowLess: "Show less",
@@ -555,6 +543,7 @@ const en: Dictionary = {
   timelineNow: "Now",
   timelineEmpty: "All GPUs are currently free across this window.",
   timelineUnscheduledTitle: "Unscheduled",
+  timelineOffScreenTitle: "Not on timeline",
   sparklineCaption: (n) => `Last ${n} poll${n === 1 ? "" : "s"}`,
   sparklineUnavailable: "Live trend unavailable",
   vramLabel: "VRAM",
@@ -610,6 +599,8 @@ const en: Dictionary = {
   launchHideQuotas: "Use default CPU / RAM",
   launchCpuCoresOptional: "CPU Cores",
   launchHostRamOptional: "Host RAM (GB)",
+  launchSharedRamNotice:
+    "GPU jobs on this workstation share host RAM (no per-job RAM request needed).",
   launchWorkDirLabel: "Working Directory",
   launchWorkDirHint: (nodeId) => `Existing directory path on ${nodeId}.`,
   launchScriptPathLabel: "Existing Local Script Path",
@@ -647,41 +638,6 @@ const en: Dictionary = {
   copy: "Copy",
   copied: "Copied",
 
-  resModalTitle: "Request Exclusive Reservation",
-  resModalAria: (name) => `Request Exclusive Reservation — ${name}`,
-  resWorkstationLabel: "Workstation",
-  resWholeNodeLockedTitle: (nodeId, slurmVersion) =>
-    `${nodeId} (Slurm ${slurmVersion}) requires whole-node reservations`,
-  resWholeNodeLockedBody:
-    "Whole-node mode is locked automatically for this host. For single-GPU urgent deadlines, submit a normal job and request Priority QOS instead.",
-  resScopeLabel: "Reservation Scope",
-  resScopePartial: "Partial GPU",
-  resScopeWhole: (gpus) => `Whole Node (${gpus} GPUs)`,
-  resGpuCountLabel: "GPU Count",
-  resWholeNodeCount: (gpus) => `${gpus} / ${gpus} GPU (Whole node)`,
-  resDurationLabel: (maxHours, maxDays) =>
-    `Duration (hours, max ${maxHours}h / ${maxDays}d)`,
-  resCollaboratorsLabel:
-    "Collaborators (1–3 canonical user IDs, comma-separated)",
-  resStartTimeLabel:
-    "Scheduled Start Time (optional; leave blank to start on approval)",
-  resReasonLabel: "Purpose & Reason (required)",
-  resReasonPlaceholder: "e.g. Paper camera-ready ablation sprint",
-  resNonPreemptiveNote:
-    "Non-preemptive guarantee: Slurm reservations always use Flags=IGNORE_JOBS and never kill running jobs.",
-  resErrCollaborators:
-    "Collaborators must be between 1 and 3 canonical user IDs (including you).",
-  resErrDuration: (maxHours, maxDays) =>
-    `Duration must be between 1 and ${maxHours} hours (${maxDays} days max; permanent reservations are not permitted).`,
-  resErrReason: "Provide a clear reason for this Exclusive Reservation.",
-  resErrStartTime: "Invalid scheduled start time.",
-  resErrSubmitFailed: "Failed to submit reservation request",
-  resSubmittedMsg: (requestId) =>
-    `Submitted request ${requestId} for admin approval.`,
-  resCancelBtn: "Cancel",
-  resSubmitBtn: "Submit Request",
-  resSubmittingBtn: "Submitting…",
-
   drawerObservedTitle: "Observed Usage",
   drawerObservedNote: "Point-in-time telemetry — never treated as free capacity.",
   drawerReservedTitle: "Resource Reservations",
@@ -699,13 +655,14 @@ const en: Dictionary = {
   drawerCpuCoresPending: "Mapping pending from Slurm",
   drawerMemLimit: "Host RAM Limit",
   drawerObservedMemLabel: "Observed Memory",
+  drawerSwapUsedLabel: "Swap Used",
   drawerObservedMemUnavailable: "— (unavailable)",
   drawerPartitionLabel: "Partition",
   drawerCpuOnlyBadge: "CPU-only",
   drawerSubmitOnNodeCta: "Submit job on this workstation",
   drawerSampledAt: "Sampled",
   drawerMemCtrl: "Mem Ctrl",
-  drawerNoActiveReservation: "No active job or Exclusive Reservation.",
+  drawerNoActiveReservation: "No active scheduled job on this GPU.",
   drawerNotEnforcedYet: "Enforced by cgroups once the job starts.",
   drawerQuickDebugTitle: "Quick Interactive Lease",
   drawerUseLabCmd: "lab CLI",
@@ -734,10 +691,9 @@ const en: Dictionary = {
   drawerCancelAction: "Keep",
   drawerConfirmAction: "Confirm",
   drawerConfirmCancelJob: "Confirm cancelling this job?",
-  drawerConfirmReleaseRes: "Confirm releasing this Exclusive Reservation early?",
-  drawerOnlyOwnerNote: "Actions unlock for your own jobs or reservations.",
+  drawerOnlyOwnerNote: "Actions unlock for your own jobs.",
   drawerSwapNotTransferable:
-    "Step Back and Peer Swap apply to queued non-reservation batch jobs (normal, long, priority); dev leases and reservations cannot swap.",
+    "Step Back and Peer Swap apply to queued batch jobs (normal, long, priority); interactive leases cannot swap.",
   drawerActionWorking: "Working…",
   drawerRawSlurmTitle: "Raw Slurm Diagnostics",
   drawerLoadingDiagnostics: "Loading diagnostics…",
@@ -747,10 +703,8 @@ const en: Dictionary = {
   drawerEstimatedStart: "Estimated start",
   drawerNotEstimated: "Not yet scheduled (EST_START N/A)",
   drawerElapsedWalltime: "Elapsed / Walltime",
-  drawerReservationWindow: "Reservation window",
   drawerNonPreemptive: "Non-preemptive (active jobs finish naturally)",
   drawerWholeNodeScope: "Whole workstation",
-  drawerPartialNodeScope: "Partial GPU reservation",
   drawerOwners: "Collaborators",
   drawerReason: "Purpose",
   drawerAttentionExternal:
@@ -799,9 +753,14 @@ const en: Dictionary = {
   mintTokenAgent: "Agent",
   mintTokenCreate: "Create token",
   mintTokenOnceNote: "Copy now — this plaintext token is never shown again.",
+  mcpGuideTitle: "Connect AI Agent (MCP)",
+  mcpGuideSummary:
+    "Run this command on a lab node to mint an isolated MCP credential and print copy-paste configs for Codex, Cursor, Claude Code, Antigravity, etc.",
+  mcpGuideRevokeHint:
+    "Agent tokens appear in the list below for one-click revocation, or run `lab mcp revoke` on the node.",
   adminPlaceholderTitle: "Admin Workspace",
   adminPlaceholderDesc:
-    "Exclusive Reservation approvals, priority requests, drain controls, and immutable audit logs appear here.",
+    "Interactive Lease approvals, priority requests, drain controls, and immutable audit logs appear here.",
   adminRestrictedDesc:
     "Administrator allowlist access is required to view this workspace.",
   myJobsSectionTitle: "My Jobs",
@@ -843,7 +802,7 @@ const en: Dictionary = {
   inboxSectionTitle: "Inbox",
   inboxPrivacyNote: "Strictly 1-to-1 private cards — never public group @ mentions.",
   inboxEmptyLocked:
-    "Peer Queue Swaps, Walltime reminders, gentle idle nudges, and Exclusive Reservation decisions will appear here once paired.",
+    "Peer Queue Swaps, Walltime reminders, gentle idle nudges, and Interactive Lease decisions will appear here once paired.",
   swapAgree: "Agree",
   swapNotNow: "Not now",
   swapComparisonYours: "Your / Target Job",
@@ -942,9 +901,6 @@ const zh: Dictionary = {
 
   backToOverview: "资源总览",
   launchJob: "发起任务",
-  requestReservation: "申请独占预留",
-  upcomingReservationsTitle: "已排程的未来独占预留",
-  upcomingReservationBadge: (n) => `${n} 个待生效预留`,
   startsAt: "开始于",
   liveGpusTitle: "实时 GPU 状态",
   hostResourcesTitle: "CPU 与内存分配",
@@ -958,6 +914,16 @@ const zh: Dictionary = {
     osResGb > 0
       ? `已分配 ${allocGb} / ${allocatableGb} GB · 空闲 ${freeGb} GB（+${osResGb} GB OS 预留）`
       : `已分配 ${allocGb} / ${allocatableGb} GB · 空闲 ${freeGb} GB`,
+  hostSharedPoolTitle: "共享主机内存池",
+  hostSharedPoolSummary: (liveGb, highGb, maxGb) =>
+    liveGb !== null
+      ? `共享内存池 ${liveGb.toFixed(1)} / ${Math.round(maxGb)} GB${highGb !== null ? `（软限 ${Math.round(highGb)} GB）` : ""}`
+      : `共享内存池 — / ${Math.round(maxGb)} GB`,
+  hostSharedPoolUnavailable: "共享内存池遥测不可用",
+  hostSharedPoolStale: "共享内存池遥测已过期",
+  hostSharedPoolOtherLabel: "其他",
+  hostSharedPoolThrottleMarker: (highGb) =>
+    `共享池限流阈值（memory.high）：${Math.round(highGb)} GB`,
   hostCpuOnlyPoolSummary: (usedCpus, maxCpus, usedMemGb, maxMemGb) => {
     const parts: string[] = [];
     if (maxCpus !== null) parts.push(`${usedCpus} / ${maxCpus} 核`);
@@ -982,7 +948,6 @@ const zh: Dictionary = {
   hostNoActiveJobs: "当前工作站没有运行中的任务。",
   hostPendingCoreAffinity: (jobId, cores) =>
     `#${jobId}（${cores} 核）：核心绑核映射等待 Slurm 上报`,
-  hostWholeNodeReservationPill: "整机独占预留",
   hostCpuQueueTitle: (count) => `CPU 队列 (${count})`,
   hostLegendShowMore: (count) => `展开其余 ${count} 个`,
   hostLegendShowLess: "收起",
@@ -1013,6 +978,7 @@ const zh: Dictionary = {
   timelineNow: "现在",
   timelineEmpty: "该时间窗口内全部 GPU 均为空闲。",
   timelineUnscheduledTitle: "暂未排定时间",
+  timelineOffScreenTitle: "未在时间轴上显示",
   sparklineCaption: (n) => `近 ${n} 次采样`,
   sparklineUnavailable: "暂无实时趋势",
   vramLabel: "显存",
@@ -1068,6 +1034,8 @@ const zh: Dictionary = {
   launchHideQuotas: "使用默认 CPU / 内存",
   launchCpuCoresOptional: "CPU 核数",
   launchHostRamOptional: "主机内存 (GB)",
+  launchSharedRamNotice:
+    "此工作站的 GPU 作业共享主机内存（无需填写内存申请）。",
   launchWorkDirLabel: "工作目录",
   launchWorkDirHint: (nodeId) => `请填写 ${nodeId} 上已存在的本地目录路径。`,
   launchScriptPathLabel: "本地脚本路径",
@@ -1105,38 +1073,6 @@ const zh: Dictionary = {
   copy: "复制",
   copied: "已复制",
 
-  resModalTitle: "申请独占预留",
-  resModalAria: (name) => `申请独占预留 — ${name}`,
-  resWorkstationLabel: "目标工作站",
-  resWholeNodeLockedTitle: (nodeId, slurmVersion) =>
-    `${nodeId}（Slurm ${slurmVersion}）仅支持整机预留`,
-  resWholeNodeLockedBody:
-    "已自动锁定为整机独占（全部 GPU）。若只需单卡加急实验，建议改为提交常规任务并申请 Priority QOS。",
-  resScopeLabel: "预留范围",
-  resScopePartial: "按卡部分预留",
-  resScopeWhole: (gpus) => `整机 (${gpus} GPU)`,
-  resGpuCountLabel: "GPU 数量",
-  resWholeNodeCount: (gpus) => `${gpus} / ${gpus} GPU（整机）`,
-  resDurationLabel: (maxHours, maxDays) =>
-    `时长（小时，上限 ${maxHours}h / ${maxDays} 天）`,
-  resCollaboratorsLabel: "协作成员 user_id（1–3 人，逗号或空格分隔）",
-  resStartTimeLabel: "计划开始时间（可选，留空则在审批通过时立即生效）",
-  resReasonLabel: "申请用途与原因（必填）",
-  resReasonPlaceholder: "例如：CVPR 截稿前消融实验冲刺",
-  resNonPreemptiveNote:
-    "非抢占规则：Slurm 独占预留始终附带 IGNORE_JOBS，绝不强杀正在运行的任务；闲置超过 6 小时将发送一对一释放提醒。",
-  resErrCollaborators: "协作成员人数必须为 1 至 3 人（包含申请人本人）。",
-  resErrDuration: (maxHours, maxDays) =>
-    `独占预留时长必须为 1 至 ${maxHours} 小时（最长 ${maxDays} 天，不允许永久预留）。`,
-  resErrReason: "请填写申请独占预留的实验原因或截止时间说明。",
-  resErrStartTime: "开始时间格式无效。",
-  resErrSubmitFailed: "提交独占预留申请失败",
-  resSubmittedMsg: (requestId) =>
-    `已提交申请 ${requestId}，等待管理员审批。`,
-  resCancelBtn: "取消",
-  resSubmitBtn: "提交预留申请",
-  resSubmittingBtn: "提交中…",
-
   drawerObservedTitle: "观测使用量",
   drawerObservedNote: "瞬时观测数据，绝不作为空闲可分配容量。",
   drawerReservedTitle: "调度预留与归属",
@@ -1154,13 +1090,14 @@ const zh: Dictionary = {
   drawerCpuCoresPending: "等待 Slurm 上报核号",
   drawerMemLimit: "主机内存上限",
   drawerObservedMemLabel: "实测内存",
+  drawerSwapUsedLabel: "已用 Swap",
   drawerObservedMemUnavailable: "—（暂不可读）",
   drawerPartitionLabel: "分区",
   drawerCpuOnlyBadge: "纯 CPU",
   drawerSubmitOnNodeCta: "在此工作站提交任务",
   drawerSampledAt: "采样时间",
   drawerMemCtrl: "显存带宽",
-  drawerNoActiveReservation: "当前无运行任务或独占预留。",
+  drawerNoActiveReservation: "当前该卡无运行中的调度任务。",
   drawerNotEnforcedYet: "任务启动后由内核 cgroup 强制生效。",
   drawerQuickDebugTitle: "一键交互调试租约",
   drawerUseLabCmd: "lab 命令",
@@ -1189,10 +1126,9 @@ const zh: Dictionary = {
   drawerCancelAction: "保留",
   drawerConfirmAction: "确认",
   drawerConfirmCancelJob: "确认取消该任务？",
-  drawerConfirmReleaseRes: "确认提前释放该独占预留？",
-  drawerOnlyOwnerNote: "仅可操作本人名下的任务或独占预留。",
+  drawerOnlyOwnerNote: "仅可操作本人名下的任务。",
   drawerSwapNotTransferable:
-    "主动让位与队列换位适用于无预留的排队中批处理任务（normal / long / priority），dev 交互调试与独占预留不可换位。",
+    "主动让位与队列换位适用于排队中批处理任务（normal / long / priority），交互式租期不可换位。",
   drawerActionWorking: "处理中…",
   drawerRawSlurmTitle: "原始 Slurm 诊断信息",
   drawerLoadingDiagnostics: "正在加载诊断信息…",
@@ -1202,10 +1138,8 @@ const zh: Dictionary = {
   drawerEstimatedStart: "预计开始",
   drawerNotEstimated: "暂未排定预计时间 (EST_START N/A)",
   drawerElapsedWalltime: "已运行 / 上限",
-  drawerReservationWindow: "预留窗口",
   drawerNonPreemptive: "非抢占（运行中任务自然结束后进入）",
   drawerWholeNodeScope: "整机预留",
-  drawerPartialNodeScope: "按卡预留",
   drawerOwners: "协作成员",
   drawerReason: "用途说明",
   drawerAttentionExternal:
@@ -1252,8 +1186,13 @@ const zh: Dictionary = {
   mintTokenAgent: "Agent",
   mintTokenCreate: "生成令牌",
   mintTokenOnceNote: "请立即复制 — 明文令牌仅显示这一次。",
+  mcpGuideTitle: "连接 AI Agent (MCP)",
+  mcpGuideSummary:
+    "在实验节点运行下方命令，即可签发独立隔离的 MCP 令牌并打印 Codex、Cursor、Claude Code、Antigravity 等通用配置。",
+  mcpGuideRevokeHint:
+    "签发后的 Agent 令牌会显示在下方列表中，可随时一键撤销，或在节点执行 `lab mcp revoke`。",
   adminPlaceholderTitle: "管理员工作台",
-  adminPlaceholderDesc: "独占预留审批、高优与延长时间审批、节点排水及不可变审计日志将展示于此。",
+  adminPlaceholderDesc: "交互式租期审批、高优与延长时间审批、节点排水及不可变审计日志将展示于此。",
   adminRestrictedDesc: "仅管理员白名单成员可访问此工作台。",
   myJobsSectionTitle: "我的任务",
   myJobsGridPlaceholder:
@@ -1293,7 +1232,7 @@ const zh: Dictionary = {
   inboxSectionTitle: "信箱",
   inboxPrivacyNote: "严格一对一私信卡片 — 绝不在公开群内 @ 提醒。",
   inboxEmptyLocked:
-    "配对后，换位协商、到期提醒、温和低算力提示与独占预留审批结果将汇总于此。",
+    "配对后，换位协商、到期提醒、温和低算力提示与交互式租期审批结果将汇总于此。",
   swapAgree: "同意换位",
   swapNotNow: "暂不换位",
   swapComparisonYours: "你的 / 目标任务",

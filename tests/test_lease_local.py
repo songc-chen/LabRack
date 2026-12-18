@@ -37,8 +37,8 @@ def test_launch_as_owner_and_recheck_before_operator_release(monkeypatch, approv
             if len(calls) == 1:
                 return ""
             return row(duration="3:00:00" if approved else "1:00:00")
-        if "sbatch" in args:
-            return "47;cluster"
+        if any("labrack-allocate" in str(a) for a in args):
+            return "47"
         return ""
 
     monkeypatch.setattr(lease, "_run", command)
@@ -46,20 +46,22 @@ def test_launch_as_owner_and_recheck_before_operator_release(monkeypatch, approv
     monkeypatch.setattr(lease.os, "geteuid", lambda: 998, raising=False)
     assert lease.local_action("submit", record)["job_id"] == "47"
     launch = calls[1]
-    assert launch[:6] == ["sudo", "-n", "-H", "-u", "owner", "sbatch"]
-    assert "--chdir=/home/owner" in launch
+    assert launch[:5] == ["sudo", "-n", "-H", "-u", "owner"]
+    assert launch[5].endswith("labrack-allocate")
+    assert "--work-dir=/home/owner" in launch
     assert f"--comment={TAG}" in launch
     start = datetime.fromisoformat(record["earliest_start"]).astimezone()
-    assert f"--begin={start:%Y-%m-%dT%H:%M:%S}" in launch
-    expected = "--wrap=exec /opt/labrack/.venv/bin/python -m labrack.session_runtime --lease-id L7"
+    assert f"--begin={int(start.timestamp())}" in launch
     if approved:
-        expected = expected.replace("session_runtime", "lease_readiness 998")
-        assert {"--hold", "--qos=normal", "--time=120", "--gpus=2", expected} <= set(launch)
-        assert calls[3] == ["scontrol", "update", "JobId=47", "QOS=priority", "TimeLimit=180"]
+        assert {"--hold", "--qos=dev", "--time=120", "--gpus=1"} <= set(launch)
+        assert calls[3] == [
+            "scontrol", "update", "JobId=47", "QOS=priority", "TimeLimit=180",
+            "Partition=main", "TresPerNode=gres/gpu:2",
+        ]
         assert calls[4][0] == "squeue"
         assert calls[5] == ["scontrol", "release", "47"]
     else:
-        assert {"--partition=cpu", "--qos=dev", expected + " --no-jupyter"} <= set(launch)
+        assert {"--partition=cpu", "--qos=dev", "--time=60"} <= set(launch)
         assert "--hold" not in launch and len(calls) == 3
 
 

@@ -29,7 +29,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.services.auth import AuthContext, SESSION_COOKIE_NAME
 from labrack.store import OperationalStore
@@ -162,20 +161,6 @@ def _make_baseline_adapters(clock: MutableClock):
                 submitted_at=INITIAL_NOW - timedelta(minutes=10),
                 priority=900,
             ),
-        ],
-        reservations=[
-            RawSlurmReservation(
-                reservation_name="deadline-sprint",
-                node_id="node-3",
-                local_usernames=["alice", "bob"],
-                gpu_count=1,
-                gpu_indices=[2],
-                whole_node=False,
-                start_time=INITIAL_NOW - timedelta(hours=1),
-                end_time=INITIAL_NOW + timedelta(days=2),
-                flags=["IGNORE_JOBS"],
-                reason="Camera-ready run",
-            )
         ],
         clock=clock,
     )
@@ -1263,71 +1248,5 @@ def test_fake_slurm_update_job_qos_long_preserves_1000_tier_and_priority_adds_40
         # Invalid QOS rejected.
         with pytest.raises(AdapterError):
             slurm.update_job_qos("node-3", "305", "ultra")
-    finally:
-        store.close()
-
-
-def test_fake_slurm_create_reservation_deterministic_non_overlapping_indices_and_overbooking(
-    tmp_path,
-):
-    client, _, store, _, slurm, _, _ = _build_auth_harness(tmp_path)
-    try:
-        # On node-3 (4 GPUs): GPU 0 is busy (job 301), GPU 2 is already reserved ("deadline-sprint").
-        # Create a 1-GPU partial reservation with empty gpu_indices -> must pick idle unreserved GPU [1].
-        res1 = slurm.create_reservation(
-            RawSlurmReservation(
-                reservation_name="sprint-2",
-                node_id="node-3",
-                local_usernames=["carol_c"],
-                gpu_count=1,
-                gpu_indices=[],
-                whole_node=False,
-                start_time=INITIAL_NOW - timedelta(minutes=10),
-                end_time=INITIAL_NOW + timedelta(hours=6),
-                reason="Eval sweep",
-            )
-        )
-        assert res1.gpu_indices == [1]
-
-        # Next 1-GPU reservation picks remaining unreserved GPU [3] (or [0], non-overlapping with {1, 2}).
-        # Since 0 is busy and 3 is idle, idle_first picks [3].
-        res2 = slurm.create_reservation(
-            RawSlurmReservation(
-                reservation_name="sprint-3",
-                node_id="node-3",
-                local_usernames=["alice"],
-                gpu_count=1,
-                gpu_indices=[],
-                whole_node=False,
-                start_time=INITIAL_NOW - timedelta(minutes=10),
-                end_time=INITIAL_NOW + timedelta(hours=6),
-                reason="Ablation",
-            )
-        )
-        assert res2.gpu_indices == [3]
-
-        # Only 1 unreserved GPU (index 0) remains; requesting 2 GPUs must reject overbooking.
-        with pytest.raises(AdapterError):
-            slurm.create_reservation(
-                RawSlurmReservation(
-                    reservation_name="overbook-fail",
-                    node_id="node-3",
-                    local_usernames=["bob"],
-                    gpu_count=2,
-                    gpu_indices=[],
-                    whole_node=False,
-                    start_time=INITIAL_NOW,
-                    end_time=INITIAL_NOW + timedelta(hours=4),
-                    reason="Should fail",
-                )
-            )
-
-        # FleetService renders all deterministic partial reservations without degrading node-3 to unknown.
-        node3 = client.get("/api/v1/nodes/node-3").json()
-        assert node3["health"] == "online"
-        assert node3["reserved_gpu_count"] == 3
-        assert node3["free_gpu_count"] == 0
-        assert node3["unavailable_gpu_count"] == 0
-        assert all(g["state"] != "unknown" for g in node3["gpus"])
     finally:
         store.close()

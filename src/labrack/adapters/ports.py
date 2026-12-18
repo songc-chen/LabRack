@@ -12,7 +12,6 @@ from labrack.models import (
     RawPartitionDefaults,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 
 
@@ -86,14 +85,6 @@ class SlurmAdapter(Protocol):
     def submit_job(self, submission: RawJobSubmission) -> RawSlurmJob:
         """Submit a batch job via sbatch under the caller's local identity."""
 
-    def list_reservations(
-        self,
-        node_id: str,
-        *,
-        jobs: Optional[Sequence[RawSlurmJob]] = None,
-    ) -> List[RawSlurmReservation]:
-        """List native Slurm reservations on a workstation."""
-
     def update_job_nice(self, node_id: str, job_id: str, nice: int) -> None:
         """Apply a Slurm Nice adjustment to a pending job."""
 
@@ -113,14 +104,6 @@ class SlurmAdapter(Protocol):
 
     def cancel_job(self, node_id: str, job_id: str) -> None:
         """Cancel a job via scancel."""
-
-    def create_reservation(
-        self, reservation: RawSlurmReservation
-    ) -> RawSlurmReservation:
-        """Create a native Slurm reservation (Flags=IGNORE_JOBS)."""
-
-    def delete_reservation(self, node_id: str, reservation_name: str) -> None:
-        """Delete/early-release a native Slurm reservation."""
 
     def drain_node(self, node_id: str, reason: str) -> None:
         """Gently drain a workstation without killing running jobs."""

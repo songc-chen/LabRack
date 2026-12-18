@@ -34,7 +34,9 @@ def add_dev_parser(subparsers, common):
     dev.add_argument("--mem", type=int, help="Host RAM in GB")
     dev.add_argument("--reason", help="Required above one GPU or two hours")
     dev.add_argument("--earliest-start", help="ISO timestamp with UTC offset")
-    dev.add_argument("--no-jupyter", action="store_true", help="Skip Jupyter on creation")
+    jup = dev.add_mutually_exclusive_group()
+    jup.add_argument("--jupyter", action="store_true", help="Start Jupyter on creation (off by default)")
+    jup.add_argument("--no-jupyter", action="store_true", help="Skip Jupyter on creation (default)")
     dev.add_argument("--dry-run", action="store_true", help="Preview a request without submitting")
     dev.add_argument("dev_action", nargs="?", choices=["release", "jupyter", "exec", "auto-attach"])
     dev.add_argument("command", nargs=argparse.REMAINDER)
@@ -50,7 +52,7 @@ def _payload(args, node, parse_walltime):
     if (minutes > 120 or count > 1) and not (args.reason or "").strip():
         raise LabCliError("Above one GPU or two hours, supply --reason for approval.")
     body = dict(node_id=node, gpu_count=count, cpu_only=count == 0,
-                duration_minutes=minutes, jupyter=not args.no_jupyter)
+                duration_minutes=minutes, jupyter=bool(getattr(args, "jupyter", False)) and not args.no_jupyter)
     for key, value in (("cpus", args.cpus), ("mem_gb", args.mem)):
         if value is not None:
             if value <= 0:
@@ -107,13 +109,18 @@ def _check_binding(lease):
 def _session(args, client: LabApiClient, runner, out, parse_walltime):
     action = args.dev_action
     auto = action == "auto-attach"
-    if args.command and action != "exec":
+    if args.command and action not in ("exec", "jupyter"):
         raise LabCliError("Use lab dev exec -- <command>.")
+    if action == "jupyter" and args.command and args.command not in (["stop"], ["status"]):
+        raise LabCliError(
+            "Use 'lab dev jupyter' to start/show, 'lab dev jupyter status' to check, "
+            "or 'lab dev jupyter stop' to stop Jupyter."
+        )
     if action == "exec" and not args.command:
         raise LabCliError("Missing command after lab dev exec --")
     creating = any(v is not None for v in (
         args.gpus, args.time, args.cpus, args.mem, args.reason, args.earliest_start,
-    )) or args.cpu_only or args.no_jupyter or args.dry_run
+    )) or args.cpu_only or getattr(args, "jupyter", False) or args.no_jupyter or args.dry_run
     if creating and action:
         raise LabCliError("Creation options cannot be combined with a lease action.")
     if args.dry_run:
@@ -180,12 +187,25 @@ def _session(args, client: LabApiClient, runner, out, parse_walltime):
 
     job = _check_binding(lease)
     if action == "jupyter":
-        from labrack.session_runtime import read_status
+        from labrack.session_runtime import ensure_jupyter_step, read_status, stop_jupyter
 
-        info = read_status(identity, job)
+        if args.command == ["stop"]:
+            info = stop_jupyter(identity, job)
+            print("Jupyter:", info["jupyter_status"], file=out)
+            return 0
+        if args.command == ["status"]:
+            info = read_status(identity, job)
+        else:
+            info = ensure_jupyter_step(identity, job)
         print("Jupyter:", info["jupyter_status"], info.get("jupyter_url") or info.get("reason", ""),
               file=out)
         return 0
+    if creating and body and body.get("jupyter"):
+        from labrack.session_runtime import ensure_jupyter_step
+
+        info = ensure_jupyter_step(identity, job)
+        print("Jupyter:", info["jupyter_status"], info.get("jupyter_url") or info.get("reason", ""),
+              file=out)
     step = ["srun", "--jobid=" + job, "--overlap", "--nodes=1", "--ntasks=1"]
     if action == "exec":
         return runner(step + ["--", *args.command])

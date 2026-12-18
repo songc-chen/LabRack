@@ -23,7 +23,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.services.admin import AdminService
 from labrack.services.swaps import SwapService
@@ -34,7 +33,7 @@ EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "fleet.example.yaml"
 FIXED_NOW = datetime(2026, 12, 10, 5, 0, 0, tzinfo=timezone.utc)
 
 
-def _make_setup(tmp_path: Path, *, reservations: list[RawSlurmReservation] | None = None):
+def _make_setup(tmp_path: Path):
     config = load_config(EXAMPLE_CONFIG_PATH)
     slurm = FakeSlurmAdapter(
         nodes=[
@@ -114,7 +113,6 @@ def _make_setup(tmp_path: Path, *, reservations: list[RawSlurmReservation] | Non
                 priority=1000,
             ),
         ],
-        reservations=reservations or [],
         allow_all_paths=True,
         clock=lambda: FIXED_NOW,
     )
@@ -306,7 +304,9 @@ def test_create_app_natively_wires_wave3_services_and_routes_before_spa(tmp_path
         },
     )
     assert prio_req.status_code == 200, prio_req.text
+    prio_req_id = prio_req.json()["request_id"]
 
+    # Retired reservation endpoint must not create new requests (404/405 when SPA catchall is mounted)
     res_req = client.post(
         "/api/v1/requests/reservations",
         headers=bob_headers,
@@ -319,32 +319,23 @@ def test_create_app_natively_wires_wave3_services_and_routes_before_spa(tmp_path
             "reason": "Integration sprint",
         },
     )
-    assert res_req.status_code == 200, res_req.text
-    res_req_id = res_req.json()["request_id"]
+    assert res_req.status_code in (404, 405)
 
     for prefix in ("/api/v1", "/api"):
         inbox_resp = client.get(f"{prefix}/admin/inbox", headers=alice_headers)
         assert inbox_resp.status_code == 200, inbox_resp.text
-        assert inbox_resp.json()["pending_count"] >= 2
+        assert inbox_resp.json()["pending_count"] >= 1
 
         audit_resp = client.get(f"{prefix}/admin/audit", headers=alice_headers)
         assert audit_resp.status_code == 200, audit_resp.text
         assert "entries" in audit_resp.json()
 
     approved = client.post(
-        f"/api/admin/requests/{res_req_id}/approve",
+        f"/api/admin/requests/{prio_req_id}/approve",
         headers=alice_headers,
     )
     assert approved.status_code == 200, approved.text
-    created_res_name = approved.json()["created_reservation_name"]
-    assert created_res_name
-
-    released = client.delete(
-        f"/api/reservations/node-3/{created_res_name}",
-        headers=bob_headers,
-    )
-    assert released.status_code == 200, released.text
-    assert released.json()["released"] is True
+    assert approved.json()["status"] == "approved"
 
     # 3. Agent HTTP API mounted before SPA with /api parity
     for prefix in ("/api/v1", "/api"):
@@ -383,82 +374,6 @@ def test_create_app_natively_wires_wave3_services_and_routes_before_spa(tmp_path
     assert "spa" in client.get("/nodes/node-3").text
 
 
-def test_node_status_populates_upcoming_reservations_for_future_schedules(tmp_path: Path):
-    reservations = [
-        RawSlurmReservation(
-            reservation_name="past-res",
-            node_id="node-3",
-            local_usernames=["alice"],
-            gpu_count=1,
-            gpu_indices=[0],
-            whole_node=False,
-            start_time=FIXED_NOW - timedelta(hours=5),
-            end_time=FIXED_NOW - timedelta(hours=1),
-            flags=["IGNORE_JOBS"],
-            reason="Expired",
-        ),
-        RawSlurmReservation(
-            reservation_name="active-res",
-            node_id="node-3",
-            local_usernames=["alice"],
-            gpu_count=1,
-            gpu_indices=[2],
-            whole_node=False,
-            start_time=FIXED_NOW - timedelta(hours=1),
-            end_time=FIXED_NOW + timedelta(hours=5),
-            flags=["IGNORE_JOBS"],
-            reason="Active sprint",
-        ),
-        RawSlurmReservation(
-            reservation_name="future-later",
-            node_id="node-3",
-            local_usernames=["carol_c"],
-            gpu_count=2,
-            gpu_indices=[0, 1],
-            whole_node=False,
-            start_time=FIXED_NOW + timedelta(hours=10),
-            end_time=FIXED_NOW + timedelta(hours=20),
-            flags=["IGNORE_JOBS"],
-            reason="Later run",
-        ),
-        RawSlurmReservation(
-            reservation_name="future-sooner",
-            node_id="node-3",
-            local_usernames=["bob", "alice"],
-            gpu_count=1,
-            gpu_indices=[3],
-            whole_node=False,
-            start_time=FIXED_NOW + timedelta(hours=3),
-            end_time=FIXED_NOW + timedelta(hours=9),
-            flags=["IGNORE_JOBS"],
-            reason="Upcoming ablation",
-        ),
-    ]
-    config, slurm, telemetry, notifier, _ = _make_setup(tmp_path, reservations=reservations)
-    app = create_app(
-        config=config,
-        slurm=slurm,
-        telemetry=telemetry,
-        notifier=notifier,
-        clock=lambda: FIXED_NOW,
-        static_dir=None,
-    )
-    client = TestClient(app)
-
-    node3 = client.get("/api/v1/nodes/node-3").json()
-    assert [r["reservation_name"] for r in node3["active_reservations"]] == ["active-res"]
-    assert [r["reservation_name"] for r in node3["upcoming_reservations"]] == [
-        "future-sooner",
-        "future-later",
-    ]
-    first_upcoming = node3["upcoming_reservations"][0]
-    assert [o["user_id"] for o in first_upcoming["owners"]] == ["bob", "alice"]
-    assert first_upcoming["non_preemptive"] is True
-    assert first_upcoming["gpu_indices"] == [3]
-    assert first_upcoming["reason"] == "Upcoming ablation"
-    assert first_upcoming["remaining_minutes"] == 9 * 60
-
-
 def test_lab_cli_help_registers_yield_and_swap_and_pyproject_has_mcp_extra():
     out = io.StringIO()
     err = io.StringIO()
@@ -482,7 +397,8 @@ def test_lab_cli_help_registers_yield_and_swap_and_pyproject_has_mcp_extra():
         dep.startswith("mcp>=")
         for dep in pyproject_data["project"]["optional-dependencies"]["mcp"]
     )
-    assert pyproject_data["project"]["scripts"]["labgpu-mcp"] == "labrack.mcp_server:serve"
+    for command in ("labrack-mcp", "labgpu-mcp"):
+        assert pyproject_data["project"]["scripts"][command] == "labrack.mcp_server:main"
 
 
 def test_build_demo_app_frozen_clock_determinism_and_wave3_routes():

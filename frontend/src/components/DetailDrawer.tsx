@@ -11,11 +11,10 @@ import {
   PauseCircle,
   Play,
   RotateCcw,
-  ShieldOff,
   Trash2,
   X,
 } from "lucide-react";
-import { releaseReservation, submitPriorityRequest } from "@/api/adminClient";
+import { submitPriorityRequest } from "@/api/adminClient";
 import { fetchJobDetail } from "@/api/client";
 import { cancelJob } from "@/api/jobsClient";
 import { LeasePanel } from "@/components/LeasePanel";
@@ -41,7 +40,6 @@ import type {
   JobDetailResponse,
   NodeStatusView,
   PublicJobView,
-  ReservationView,
 } from "@/types/api";
 import {
   cleanNodeTitle,
@@ -49,7 +47,6 @@ import {
   formatClockTime,
   formatEtaWindow,
   formatMinutes,
-  formatShortDateTime,
 } from "@/utils/format";
 import {
   formatCoreRanges,
@@ -90,9 +87,7 @@ export function DetailDrawer({
   const [actionBusy, setActionBusy] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [confirmAction, setConfirmAction] = useState<
-    "cancel" | "release" | null
-  >(null);
+  const [confirmAction, setConfirmAction] = useState<"cancel" | null>(null);
   const [priorityFormOpen, setPriorityFormOpen] = useState<boolean>(false);
   const [requestKind, setRequestKind] = useState<"priority" | "walltime">(
     "priority",
@@ -117,50 +112,23 @@ export function DetailDrawer({
           node.queue.find((j) => j.job_id === gpu.job_id) ??
           null)
         : null;
-      const reservation: ReservationView | null = gpu.reservation_name
-        ? (node.active_reservations.find(
-            (r) => r.reservation_name === gpu.reservation_name,
-          ) ?? null)
-        : null;
-      return { node, gpu, job, reservation };
+      return { node, gpu, job };
     }
 
-    if (selection.kind === "job") {
-      const job: PublicJobView | undefined =
-        node.running_jobs.find((j) => j.job_id === selection.jobId) ??
-        node.queue.find((j) => j.job_id === selection.jobId);
-      if (!job) return null;
-      const gpu: GpuSlotView | null =
-        job.allocated_gpu_indices.length > 0
-          ? (node.gpus.find((g) => g.index === job.allocated_gpu_indices[0]) ??
-            null)
-          : null;
-      const reservation: ReservationView | null = job.reservation_name
-        ? (node.active_reservations.find(
-            (r) => r.reservation_name === job.reservation_name,
-          ) ?? null)
-        : null;
-      return { node, gpu, job, reservation };
-    }
-
-    const reservation: ReservationView | undefined =
-      node.active_reservations.find(
-        (r) => r.reservation_name === selection.reservationName,
-      ) ??
-      node.upcoming_reservations?.find(
-        (r) => r.reservation_name === selection.reservationName,
-      );
-    if (!reservation) return null;
+    const job: PublicJobView | undefined =
+      node.running_jobs.find((j) => j.job_id === selection.jobId) ??
+      node.queue.find((j) => j.job_id === selection.jobId);
+    if (!job) return null;
     const gpu: GpuSlotView | null =
-      reservation.gpu_indices.length > 0
-        ? (node.gpus.find((g) => g.index === reservation.gpu_indices[0]) ?? null)
-        : (node.gpus[0] ?? null);
-    return { node, gpu, job: null, reservation };
+      job.allocated_gpu_indices.length > 0
+        ? (node.gpus.find((g) => g.index === job.allocated_gpu_indices[0]) ??
+          null)
+        : null;
+    return { node, gpu, job };
   }, [selection, fleet]);
 
   const activeNodeId = resolved?.node.node_id ?? null;
   const activeJobId = resolved?.job?.job_id ?? null;
-  const activeResName = resolved?.reservation?.reservation_name ?? null;
 
   useEffect(() => {
     setActionError(null);
@@ -169,7 +137,7 @@ export function DetailDrawer({
     setPriorityFormOpen(false);
     setRequestedWalltime("");
     setPriorityReason("");
-  }, [activeNodeId, activeJobId, activeResName]);
+  }, [activeNodeId, activeJobId]);
 
   // Fetch expandable raw Slurm diagnostics from /api/v1/jobs/{node_id}/{job_id} on selection change.
   useEffect(() => {
@@ -201,7 +169,6 @@ export function DetailDrawer({
   const isAuthenticated = Boolean(
     authMe ? authMe.authenticated && authMe.user : contextUser,
   );
-  const isAdmin = Boolean(authMe?.authenticated && authMe.is_admin);
   const drawerNode = resolved?.node ?? null;
   const drawerJob = resolved?.job ?? null;
 
@@ -259,7 +226,7 @@ export function DetailDrawer({
 
   if (!selection || !resolved || !fleet) return null;
 
-  const { node, gpu, job, reservation } = resolved;
+  const { node, gpu, job } = resolved;
   const isOnline = node.health === "online";
   const obs = isOnline && gpu ? gpu.observed_usage : null;
   const limit = job?.enforceable_limit ?? gpu?.enforceable_limit ?? null;
@@ -268,12 +235,6 @@ export function DetailDrawer({
 
   const isJobOwner = Boolean(
     job && currentUser && job.owner.user_id === currentUser.user_id,
-  );
-  const isReservationOwnerOrAdmin = Boolean(
-    reservation &&
-      currentUser &&
-      (isAdmin ||
-        reservation.owners.some((o) => o.user_id === currentUser.user_id)),
   );
   const interactiveLease = job?.badges.includes("Interactive Lease");
   const isPendingJob = job?.state === "pending";
@@ -312,9 +273,6 @@ export function DetailDrawer({
           ? { label: dict.stateDev, tone: "teal" }
           : { label: dict.stateRunning, tone: "blue" }
         : { label: dict.statePending, tone: "amber" };
-  } else if (reservation) {
-    headerTitle = reservation.reservation_name;
-    headerPill = { label: dict.stateReserved, tone: "purple" };
   }
 
   const handleCopyPreset = async (label: string, cmd: string) => {
@@ -410,25 +368,6 @@ export function DetailDrawer({
     } catch (err) {
       setActionError(
         err instanceof Error ? err.message : "Failed to cancel job",
-      );
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  const handleConfirmReleaseRes = async () => {
-    if (!reservation || actionBusy) return;
-    setActionBusy(true);
-    setActionError(null);
-    setActionNotice(null);
-    try {
-      await releaseReservation(node.node_id, reservation.reservation_name);
-      setConfirmAction(null);
-      setActionNotice(`Released reservation ${reservation.reservation_name}.`);
-      onRefresh?.();
-    } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : "Failed to release reservation",
       );
     } finally {
       setActionBusy(false);
@@ -600,66 +539,11 @@ export function DetailDrawer({
             </section>
           )}
 
-          {/* 2. Resource Reservations (committed scheduler job or Exclusive Reservation) */}
+          {/* 2. Resource Reservations (committed scheduler job) */}
           <section className="flex flex-col gap-2.5 rounded-[var(--radius-md)] bg-surface-subtle px-4 py-3.5">
             <h3 className="m-0 text-[11px] font-[650] tracking-[0.04em] text-text-tertiary uppercase">
               {dict.drawerReservedTitle}
             </h3>
-            {reservation && (
-              <div className="grid grid-cols-2 gap-x-3.5 gap-y-2.5 tabular-nums">
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-[11.5px] text-text-tertiary">
-                    {dict.drawerOwners}
-                  </span>
-                  <span className="text-[13.5px] font-semibold text-foreground">
-                    {reservation.owners.map((o) => o.display_name).join(", ")}
-                  </span>
-                </div>
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-[11.5px] text-text-tertiary">
-                    {dict.drawerReservationWindow}
-                  </span>
-                  <span className="text-[13.5px] font-semibold text-foreground">
-                    {dict.drawerTimeLeft(
-                      formatMinutes(reservation.remaining_minutes),
-                    )}
-                  </span>
-                </div>
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-[11.5px] text-text-tertiary">
-                    {dict.drawerScopeLabel}
-                  </span>
-                  <span className="text-[13.5px] font-semibold text-foreground">
-                    {reservation.whole_node
-                      ? dict.drawerWholeNodeScope
-                      : `${dict.drawerPartialNodeScope} (${reservation.gpu_count} GPU)`}
-                  </span>
-                </div>
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-[11.5px] text-text-tertiary">
-                    {dict.drawerEndsLabel}
-                  </span>
-                  <span className="text-[13.5px] font-semibold text-foreground">
-                    {formatShortDateTime(reservation.end_time)}
-                  </span>
-                </div>
-                {reservation.reason && (
-                  <div className="col-span-2 flex flex-col gap-0.5">
-                    <span className="text-[11.5px] text-text-tertiary">
-                      {dict.drawerReason}
-                    </span>
-                    <span className="text-[13.5px] font-semibold text-foreground">
-                      {reservation.reason}
-                    </span>
-                  </div>
-                )}
-                {reservation.non_preemptive && (
-                  <div className="col-span-2 text-[12px] text-text-tertiary">
-                    {dict.drawerNonPreemptive}
-                  </div>
-                )}
-              </div>
-            )}
             {job && (
               <div className="grid grid-cols-2 gap-x-3.5 gap-y-2.5 tabular-nums">
                 <div className="flex flex-col gap-0.5">
@@ -717,7 +601,7 @@ export function DetailDrawer({
                 )}
               </div>
             )}
-            {!reservation && !job && (
+            {!job && (
               <span className="text-[13px] text-text-tertiary">
                 {dict.drawerNoActiveReservation}
               </span>
@@ -758,8 +642,9 @@ export function DetailDrawer({
                     {dict.drawerMemLimit}
                   </span>
                   <span className="text-[13.5px] font-semibold text-foreground">
-                    {limit.mem_gb !== null
-                      ? `${formatGbCompact(limit.mem_gb)} GB`
+                    {(job?.mem_limit_gb ?? limit.mem_gb) !== null &&
+                    (job?.mem_limit_gb ?? limit.mem_gb) !== undefined
+                      ? `${formatGbCompact((job?.mem_limit_gb ?? limit.mem_gb) as number)} GB`
                       : "—"}
                   </span>
                 </div>
@@ -776,6 +661,19 @@ export function DetailDrawer({
                     </span>
                   </div>
                 )}
+                {job &&
+                  job.mem_swap_used_gb !== null &&
+                  job.mem_swap_used_gb !== undefined &&
+                  job.mem_swap_used_gb > 0 && (
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-[11.5px] text-text-tertiary">
+                        {dict.drawerSwapUsedLabel}
+                      </span>
+                      <span className="text-[13.5px] font-semibold text-foreground">
+                        {job.mem_swap_used_gb.toFixed(1)} GB
+                      </span>
+                    </div>
+                  )}
                 {!isCpuOnly && (
                   <div className="col-span-2 flex flex-col gap-0.5">
                     <span className="text-[11.5px] text-text-tertiary">
@@ -906,7 +804,7 @@ export function DetailDrawer({
             )}
 
           {/* 5. Strictly state-aware contextual coordination actions (D-009) */}
-          {(job || reservation) && (
+          {job && (
             <section className="flex flex-col gap-2.5 rounded-[var(--radius-md)] bg-surface-subtle px-4 py-3.5">
               <h3 className="m-0 text-[11px] font-[650] tracking-[0.04em] text-text-tertiary uppercase">
                 {dict.drawerActionsTitle}
@@ -1167,60 +1065,6 @@ export function DetailDrawer({
                         : dict.actionSwap}
                     </span>
                   </Button>
-                ) : (
-                  <div className="text-[12px] text-text-tertiary">
-                    {dict.drawerOnlyOwnerNote}
-                  </div>
-                )
-              ) : reservation ? (
-                isReservationOwnerOrAdmin ? (
-                  <>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      className="self-start"
-                      disabled={actionBusy}
-                      onClick={() => {
-                        setConfirmAction((prev) =>
-                          prev === "release" ? null : "release",
-                        );
-                        setActionError(null);
-                      }}
-                    >
-                      <ShieldOff size={13} />
-                      <span>{dict.actionReleaseEarly}</span>
-                    </Button>
-
-                    {confirmAction === "release" && (
-                      <div className="flex flex-col gap-2.5 rounded-[10px] border border-hairline bg-surface p-3">
-                        <span className="text-[12.5px] font-semibold text-foreground">
-                          {dict.drawerConfirmReleaseRes}
-                        </span>
-                        <div className="flex flex-wrap gap-2">
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={actionBusy}
-                            onClick={() => void handleConfirmReleaseRes()}
-                          >
-                            {actionBusy
-                              ? dict.drawerActionWorking
-                              : dict.drawerConfirmAction}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="secondary"
-                            size="sm"
-                            disabled={actionBusy}
-                            onClick={() => setConfirmAction(null)}
-                          >
-                            {dict.drawerCancelAction}
-                          </Button>
-                        </div>
-                      </div>
-                    )}
-                  </>
                 ) : (
                   <div className="text-[12px] text-text-tertiary">
                     {dict.drawerOnlyOwnerNote}

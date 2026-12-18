@@ -84,7 +84,7 @@ def test_live_owner_view_and_single_start(case, monkeypatch, initial):
 
 
 def test_replayed_extension_drops_link_when_node_goes_offline(case, monkeypatch):
-    running = case.grant(case.call("create", status=202))
+    running = case.grant(case.call("create", status=202, jupyter=True))
     observe = case.slurm.lease_observe
 
     def online(record):

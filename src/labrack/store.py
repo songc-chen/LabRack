@@ -66,7 +66,7 @@ class AuthTokenRecord:
     token_hash: str
     user_id: str
     kind: Literal["session", "bearer"]
-    scope: Literal["web", "cli", "agent"]
+    scope: Literal["web", "cli", "agent", "admin_agent"]
     label: str
     created_at: datetime
     last_used_at: datetime
@@ -242,6 +242,21 @@ class FairshareAccumulatorRecord:
     last_updated_at: datetime
 
 
+@dataclass(frozen=True)
+class WeChatBindingRecord:
+    owner_user_id: str
+    ilink_user_id: str
+    bot_token: str
+    bot_id: Optional[str]
+    base_url: str
+    context_token: Optional[str]
+    context_updated_at: Optional[datetime]
+    get_updates_buf: str
+    created_at: datetime
+    updated_at: datetime
+    revoked_at: Optional[datetime] = None
+
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS pairing_codes (
     code_hash TEXT PRIMARY KEY,
@@ -271,6 +286,12 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
     last_used_at TEXT NOT NULL,
     expires_at TEXT,
     revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ops_proposals (
+    proposal_id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
 );
 
 CREATE TABLE IF NOT EXISTS job_templates (
@@ -439,6 +460,30 @@ CREATE TABLE IF NOT EXISTS fairshare_recorded_slices (
     job_id TEXT NOT NULL,
     PRIMARY KEY(slice_minute, node_id, job_id)
 );
+
+CREATE TABLE IF NOT EXISTS wechat_bindings (
+    owner_user_id TEXT PRIMARY KEY,
+    ilink_user_id TEXT NOT NULL,
+    bot_token TEXT NOT NULL,
+    bot_id TEXT,
+    base_url TEXT NOT NULL,
+    context_token TEXT,
+    context_updated_at TEXT,
+    get_updates_buf TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wechat_bindings_active_ilink
+    ON wechat_bindings(ilink_user_id) WHERE revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS wechat_seen_messages (
+    message_id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL,
+    seen_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wechat_seen_messages_seen_at
+    ON wechat_seen_messages(seen_at);
 """
 
 
@@ -493,6 +538,15 @@ class OperationalStore:
             raise
 
     def _run_migrations(self) -> None:
+        # Preserve legacy token and Inbox readers, including revoked and acted rows.
+        self._conn.execute(
+            "UPDATE auth_tokens SET scope='agent' WHERE scope='admin_agent' "
+            "AND token_hash LIKE 'ops:%'"
+        )
+        self._conn.execute(
+            "UPDATE notifications SET category='admin_request' WHERE category='ops_review'"
+        )
+
         tpl_cols = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(job_templates)").fetchall()
@@ -732,7 +786,7 @@ class OperationalStore:
             token_hash=row["token_hash"],
             user_id=row["user_id"],
             kind=row["kind"],
-            scope=row["scope"],
+            scope="admin_agent" if row["scope"] == "agent" and row["token_hash"].startswith("ops:") else row["scope"],
             label=row["label"],
             created_at=_from_iso_req(row["created_at"]),
             last_used_at=_from_iso_req(row["last_used_at"]),
@@ -747,7 +801,7 @@ class OperationalStore:
         token_hash: str,
         user_id: str,
         kind: Literal["session", "bearer"],
-        scope: Literal["web", "cli", "agent"],
+        scope: Literal["web", "cli", "agent", "admin_agent"],
         label: str,
         created_at: datetime,
         expires_at: Optional[datetime] = None,
@@ -767,7 +821,7 @@ class OperationalStore:
                     token_hash,
                     user_id,
                     kind,
-                    scope,
+                    "agent" if scope == "admin_agent" else scope,
                     label,
                     created_iso,
                     created_iso,
@@ -1748,6 +1802,79 @@ class OperationalStore:
     # 9. Audit log (immutable)
     # ------------------------------------------------------------------
 
+    def save_proposal(self, body: dict) -> None:
+        pid = body["proposal_id"]
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO ops_proposals(proposal_id,body) VALUES (?,?)",
+                (pid, json.dumps(body)),
+            )
+            self._conn.execute(
+                "INSERT INTO notifications (message_id,recipient_user_id,channel,category,"
+                "title,body,action_payload_json,status,created_at) "
+                "VALUES (?,?,'inbox','admin_request',?,?,'{}','unread',?)",
+                ("ops_" + pid, body["proposer"], "Administrator proposal awaiting review",
+                 f"Inspect proposal {pid} with lab auth proposals. Expires in 30 minutes.",
+                 _to_iso(self._clock())),
+            )
+
+    def _expire_proposals(self) -> None:
+        now = self._clock()
+        with self._lock, self._conn:
+            if not self._conn.execute(
+                "SELECT 1 FROM ops_proposals WHERE status='pending' "
+                "AND json_extract(body,'$.exp')<=? LIMIT 1", (now.timestamp(),)
+            ).fetchone():
+                return
+            expired = self._conn.execute(
+                "UPDATE ops_proposals SET status='expired' WHERE status='pending' "
+                "AND json_extract(body,'$.exp')<=? RETURNING proposal_id", (now.timestamp(),)
+            ).fetchall()
+            for row in expired:
+                self._close_proposal_notice(row[0], "expired", now)
+
+    def _close_proposal_notice(self, pid: str, status: str, now: datetime) -> None:
+        self._conn.execute(
+            "UPDATE notifications SET status=CASE WHEN status='dismissed' THEN status ELSE 'acted' END,"
+            "acted_at=?,title=?,body=? WHERE message_id=?",
+            (_to_iso(now), "Administrator review closed", f"Proposal {pid} was {status}.",
+             "ops_" + pid),
+        )
+
+    def get_proposal(self, pid: str, status: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT body FROM ops_proposals WHERE proposal_id=? AND status=?", (pid, status)
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def proposal_approval(self, pid: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT actor_user_id FROM audit_log WHERE target_id=? AND action='ops_approved'",
+                (pid,),
+            ).fetchone()
+        return row[0] if row else None
+
+    def pending_proposals(self) -> list[dict]:
+        self._expire_proposals()
+        with self._lock:
+            return [json.loads(row[0]) for row in self._conn.execute(
+                "SELECT body FROM ops_proposals WHERE status='pending'"
+            )]
+
+    def claim_proposal(self, proposal_id: str, status: str) -> bool:
+        now = self._clock()
+        with self._lock, self._conn:
+            claimed = self._conn.execute(
+                "UPDATE ops_proposals SET status=? WHERE proposal_id=? AND status='pending' "
+                "AND json_extract(body,'$.exp')>?", (status, proposal_id, now.timestamp()),
+            ).rowcount == 1
+            if claimed:
+                self._close_proposal_notice(proposal_id, "approved" if status == "consumed"
+                                            else status, now)
+            return claimed
+
     def append_audit_log(
         self,
         *,
@@ -1886,6 +2013,7 @@ class OperationalStore:
         return row[0] if row else None
 
     def count_unread(self, recipient_user_id: str) -> int:
+        self._expire_proposals()
         with self._lock:
             return self._conn.execute(
                 "SELECT COUNT(*) FROM notifications WHERE recipient_user_id=? AND status='unread'",
@@ -1895,6 +2023,7 @@ class OperationalStore:
     def list_notifications(
         self, recipient_user_id: str, *, limit: int = 100, include_dismissed: bool = True
     ) -> List[NotificationRecord]:
+        self._expire_proposals()
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -2124,3 +2253,248 @@ class OperationalStore:
                 return True
             except sqlite3.IntegrityError:
                 return False
+
+    # ------------------------------------------------------------------
+    # 15. Cross-user notification target conflict lookup
+    # ------------------------------------------------------------------
+
+    def find_other_user_with_notification_target(
+        self,
+        *,
+        exclude_user_id: str,
+        field: Literal["wecom_user_id", "wxpusher_uid", "email"],
+        value: str,
+    ) -> Optional[str]:
+        if field not in {"wecom_user_id", "wxpusher_uid", "email"}:
+            raise ValueError(f"Unsupported notification target field: {field!r}")
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT user_id FROM notification_prefs WHERE user_id != ? AND {field} = ?",
+                (exclude_user_id, cleaned),
+            ).fetchone()
+        return str(row["user_id"]) if row is not None else None
+
+    # ------------------------------------------------------------------
+    # 16. WeChat ClawBot 1-to-1 bindings & message deduplication
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_wechat_binding(row: sqlite3.Row) -> WeChatBindingRecord:
+        return WeChatBindingRecord(
+            owner_user_id=row["owner_user_id"],
+            ilink_user_id=row["ilink_user_id"],
+            bot_token=row["bot_token"],
+            bot_id=row["bot_id"],
+            base_url=row["base_url"],
+            context_token=row["context_token"],
+            context_updated_at=_from_iso(row["context_updated_at"]),
+            get_updates_buf=row["get_updates_buf"] or "",
+            created_at=_from_iso_req(row["created_at"]),
+            updated_at=_from_iso_req(row["updated_at"]),
+            revoked_at=_from_iso(row["revoked_at"]),
+        )
+
+    def get_wechat_binding(self, owner_user_id: str) -> Optional[WeChatBindingRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM wechat_bindings WHERE owner_user_id = ?",
+                (owner_user_id,),
+            ).fetchone()
+        return self._row_to_wechat_binding(row) if row is not None else None
+
+    def get_active_wechat_binding(
+        self, owner_user_id: str
+    ) -> Optional[WeChatBindingRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM wechat_bindings WHERE owner_user_id = ? AND revoked_at IS NULL",
+                (owner_user_id,),
+            ).fetchone()
+        return self._row_to_wechat_binding(row) if row is not None else None
+
+    def get_active_wechat_binding_by_ilink_user(
+        self, ilink_user_id: str
+    ) -> Optional[WeChatBindingRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM wechat_bindings WHERE ilink_user_id = ? AND revoked_at IS NULL",
+                (ilink_user_id,),
+            ).fetchone()
+        return self._row_to_wechat_binding(row) if row is not None else None
+
+    def list_active_wechat_bindings(self) -> List[WeChatBindingRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM wechat_bindings WHERE revoked_at IS NULL ORDER BY created_at ASC"
+            ).fetchall()
+        return [self._row_to_wechat_binding(r) for r in rows]
+
+    def create_wechat_binding(
+        self, record: WeChatBindingRecord
+    ) -> WeChatBindingRecord:
+        """Persist a strict 1-to-1 active binding; raises ValueError on conflict."""
+        with self._lock, self._conn:
+            existing_owner = self._conn.execute(
+                "SELECT revoked_at FROM wechat_bindings WHERE owner_user_id = ?",
+                (record.owner_user_id,),
+            ).fetchone()
+            if existing_owner is not None and existing_owner["revoked_at"] is None:
+                raise ValueError(
+                    f"Owner '{record.owner_user_id}' already has an active WeChat binding"
+                )
+            existing_ilink = self._conn.execute(
+                "SELECT owner_user_id FROM wechat_bindings WHERE ilink_user_id = ? AND revoked_at IS NULL",
+                (record.ilink_user_id,),
+            ).fetchone()
+            if existing_ilink is not None:
+                raise ValueError(
+                    "This WeChat account is already bound to another LabRack user"
+                )
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO wechat_bindings (
+                        owner_user_id, ilink_user_id, bot_token, bot_id, base_url,
+                        context_token, context_updated_at, get_updates_buf,
+                        created_at, updated_at, revoked_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    ON CONFLICT(owner_user_id) DO UPDATE SET
+                        ilink_user_id = excluded.ilink_user_id,
+                        bot_token = excluded.bot_token,
+                        bot_id = excluded.bot_id,
+                        base_url = excluded.base_url,
+                        context_token = excluded.context_token,
+                        context_updated_at = excluded.context_updated_at,
+                        get_updates_buf = excluded.get_updates_buf,
+                        created_at = excluded.created_at,
+                        updated_at = excluded.updated_at,
+                        revoked_at = NULL
+                    """,
+                    (
+                        record.owner_user_id,
+                        record.ilink_user_id,
+                        record.bot_token,
+                        record.bot_id,
+                        record.base_url,
+                        record.context_token,
+                        _to_iso(record.context_updated_at)
+                        if record.context_updated_at
+                        else None,
+                        record.get_updates_buf,
+                        _to_iso(record.created_at),
+                        _to_iso(record.updated_at),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    "WeChat binding uniqueness constraint violated"
+                ) from exc
+        return record
+
+    def update_wechat_binding_context(
+        self,
+        owner_user_id: str,
+        *,
+        context_token: Optional[str] = None,
+        context_updated_at: Optional[datetime] = None,
+        get_updates_buf: Optional[str] = None,
+        updated_at: Optional[datetime] = None,
+    ) -> Optional[WeChatBindingRecord]:
+        now = updated_at or self._clock()
+        with self._lock, self._conn:
+            current = self._conn.execute(
+                "SELECT * FROM wechat_bindings WHERE owner_user_id = ? AND revoked_at IS NULL",
+                (owner_user_id,),
+            ).fetchone()
+            if current is None:
+                return None
+            new_ctx = context_token if context_token is not None else current["context_token"]
+            new_ctx_at = (
+                _to_iso(context_updated_at)
+                if context_updated_at is not None
+                else current["context_updated_at"]
+            )
+            new_buf = (
+                get_updates_buf
+                if get_updates_buf is not None
+                else (current["get_updates_buf"] or "")
+            )
+            self._conn.execute(
+                """
+                UPDATE wechat_bindings
+                SET context_token = ?, context_updated_at = ?, get_updates_buf = ?, updated_at = ?
+                WHERE owner_user_id = ? AND revoked_at IS NULL
+                """,
+                (new_ctx, new_ctx_at, new_buf, _to_iso(now), owner_user_id),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM wechat_bindings WHERE owner_user_id = ?",
+                (owner_user_id,),
+            ).fetchone()
+        return self._row_to_wechat_binding(row) if row is not None else None
+
+    def revoke_wechat_binding(
+        self, owner_user_id: str, *, revoked_at: Optional[datetime] = None
+    ) -> Optional[WeChatBindingRecord]:
+        now = revoked_at or self._clock()
+        now_iso = _to_iso(now)
+        with self._lock, self._conn:
+            current = self._conn.execute(
+                "SELECT * FROM wechat_bindings WHERE owner_user_id = ? AND revoked_at IS NULL",
+                (owner_user_id,),
+            ).fetchone()
+            if current is None:
+                return None
+            self._conn.execute(
+                """
+                UPDATE wechat_bindings
+                SET bot_token = '', context_token = NULL, context_updated_at = NULL,
+                    updated_at = ?, revoked_at = ?
+                WHERE owner_user_id = ? AND revoked_at IS NULL
+                """,
+                (now_iso, now_iso, owner_user_id),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM wechat_bindings WHERE owner_user_id = ?",
+                (owner_user_id,),
+            ).fetchone()
+        return self._row_to_wechat_binding(row) if row is not None else None
+
+    def mark_wechat_message_seen(
+        self,
+        message_id: str,
+        *,
+        owner_user_id: str,
+        seen_at: Optional[datetime] = None,
+        max_rows: int = 5000,
+    ) -> bool:
+        """Record an inbound iLink message_id once; returns False on duplicate."""
+        cleaned = message_id.strip()
+        if not cleaned:
+            return False
+        now = seen_at or self._clock()
+        with self._lock, self._conn:
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO wechat_seen_messages (message_id, owner_user_id, seen_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (cleaned, owner_user_id, _to_iso(now)),
+                )
+            except sqlite3.IntegrityError:
+                return False
+            self._conn.execute(
+                """
+                DELETE FROM wechat_seen_messages
+                WHERE message_id NOT IN (
+                    SELECT message_id FROM wechat_seen_messages
+                    ORDER BY seen_at DESC LIMIT ?
+                )
+                """,
+                (max(100, int(max_rows)),),
+            )
+            return True

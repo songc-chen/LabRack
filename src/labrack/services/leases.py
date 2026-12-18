@@ -12,6 +12,10 @@ from uuid import uuid4
 
 from labrack.adapters.lease import SchedulerFailure, submission_rejected
 from labrack.adapters.ports import AdapterError
+from labrack.services.partition_defaults import (
+    fetch_node_partition_defaults,
+    is_gpu_shared_ram_mode,
+)
 
 _TERMINAL = {"expired", "released", "completed", "failed", "denied"}
 _ENDS = {
@@ -255,15 +259,22 @@ class LeaseService:
         n = self.config.get_node(r["node_id"])
         policy = self.config.policy
         gpus = r["gpu_count"]
+        shared_ram = False
+        if gpus > 0:
+            part_map = fetch_node_partition_defaults(self.slurm, n)
+            shared_ram = is_gpu_shared_ram_mode(n, part_map)
+            if shared_ram and r.get("mem_gb") is not None:
+                raise Rejected(422, "SHARED_RAM_NO_MEM")
         cpus, mem = n.estimate_job_resources(gpu_count=gpus, cpus=r["cpus"], mem_gb=r["mem_gb"])
         maximum = getattr(policy, r["qos"] + "_qos_max_walltime_minutes")
         if not gpus:
             maximum = min(maximum, n.cpu_partition_max_walltime_minutes)
         if (not 1 <= duration <= min(10080, maximum) or not 0 <= gpus <= n.gpu_count
                 or cpus > (n.allocatable_cpus if gpus else n.resolved_cpu_partition_max_cpus)
-                or mem > (n.allocatable_mem_gb if gpus else n.resolved_cpu_partition_max_mem_gb)):
+                or (not shared_ram and mem > (n.allocatable_mem_gb if gpus else n.resolved_cpu_partition_max_mem_gb))):
             raise Rejected(422, "LIMIT_EXCEEDED")
         r["partition"] = n.partition if gpus else n.cpu_partition
+        r["shared_ram_mode"] = shared_ram
 
     def _new(self, actor, body, channel):
         node = body["node_id"]
@@ -277,7 +288,7 @@ class LeaseService:
             lease_id=lid, tag="labrack:lease:" + lid, owner_id=actor, node_id=node,
             local_username=user, version=1, state="awaiting_approval" if review else "submitting",
             gpu_count=count, duration_minutes=minutes, qos="priority" if review else "dev",
-            cpus=body.get("cpus"), mem_gb=body.get("mem_gb"), jupyter=body.get("jupyter", True),
+            cpus=body.get("cpus"), mem_gb=body.get("mem_gb"), jupyter=body.get("jupyter", False),
             reason=body.get("reason"), _channel=channel, stale=False, job_id=None,
             submitted_at=None, started_at=None, ends_at=None, wait_reason=None,
             earliest_start=_iso(datetime.fromisoformat(body["earliest_start"]))
@@ -600,7 +611,7 @@ class LeaseService:
                 result = exc.result
             except SchedulerFailure as exc:
                 result = _error(exc.status, exc.error_code, exc)
-                if r["state"] == "submitting" and exc.command == "sbatch":
+                if r["state"] == "submitting" and exc.command in {"sbatch", "labrack-allocate"}:
                     if submission_rejected(exc):
                         r.update(state="failed")
                     else:

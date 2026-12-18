@@ -1,11 +1,11 @@
-"""Exclusive Reservations, priority/walltime approvals, drain, and emergency controls (#09)."""
+"""Priority/walltime approvals, drain, emergency controls, and audit log (#09)."""
 
 from __future__ import annotations
 
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Callable, List, Optional, Set
+from typing import Callable, List, Optional
 
 from labrack.adapters.ports import AdapterError, NodeUnreachableError, SlurmAdapter
 from labrack.config import HelperConfig, NodeConfig
@@ -14,8 +14,6 @@ from labrack.models import (
     PublicJobView,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
-    ReservationView,
 )
 from labrack.schemas.admin import (
     AdminDecisionRequest,
@@ -27,8 +25,6 @@ from labrack.schemas.admin import (
     EmergencyTerminateResponse,
     NodeControlResponse,
     PriorityRequestCreate,
-    ReservationReleaseResponse,
-    ReservationRequestCreate,
 )
 from labrack.services.notifications import NotificationService
 from labrack.store import AdminRequestRecord, OperationalStore
@@ -60,11 +56,11 @@ class AdminForbiddenError(PermissionError):
 
 
 class AdminNotFoundError(LookupError):
-    """Raised when a workstation, job, request, or reservation is missing (HTTP 404)."""
+    """Raised when a workstation, job, or request is missing (HTTP 404)."""
 
 
 class AdminConflictError(RuntimeError):
-    """Raised on conflicting reservations or already-resolved requests (HTTP 409)."""
+    """Raised on already-resolved or conflicting admin requests (HTTP 409)."""
 
 
 class AdminUnavailableError(RuntimeError):
@@ -72,7 +68,7 @@ class AdminUnavailableError(RuntimeError):
 
 
 class AdminService:
-    """Manages priority/walltime exceptions, Exclusive Reservations, drain, and audits."""
+    """Manages priority/walltime exceptions, drain, emergency controls, and audits."""
 
     def __init__(
         self,
@@ -194,140 +190,6 @@ class AdminService:
 
         return self._to_request_view(record)
 
-    def submit_reservation_request(
-        self, actor_user_id: str, req: ReservationRequestCreate
-    ) -> AdminRequestView:
-        node = self._require_node(req.node_id)
-        reason = req.reason.strip()
-        if not reason:
-            raise AdminValidationError("A non-empty reason is required.")
-
-        if req.permanent or req.duration_hours is None or req.duration_hours <= 0:
-            raise AdminValidationError(
-                "Exclusive Reservations must be strictly time-bounded; "
-                "permanent or unbounded reservations are rejected."
-            )
-
-        max_hours = self._config.policy.max_exclusive_reservation_days * 24
-        if req.duration_hours > max_hours:
-            raise AdminValidationError(
-                f"Requested duration ({req.duration_hours}h) exceeds the maximum allowed "
-                f"{self._config.policy.max_exclusive_reservation_days} days ({max_hours}h)."
-            )
-
-        if node.reservation_scope == "whole_node_only" and not req.whole_node:
-            raise AdminValidationError(
-                f"Workstation '{node.node_id}' (Slurm {node.slurm_version}) only supports "
-                "whole-node Exclusive Reservations (whole_node=True). For single-GPU urgent work, "
-                "submit a normal job and request priority QOS instead."
-            )
-
-        gpu_count = node.gpu_count if req.whole_node else req.gpu_count
-        if gpu_count < 1 or gpu_count > node.gpu_count:
-            raise AdminValidationError(
-                f"Requested {gpu_count} GPUs is outside {node.node_id} bounds (1..{node.gpu_count})."
-            )
-
-        collabs: List[str] = []
-        seen: Set[str] = set()
-        for raw_cid in [actor_user_id, *req.collaborators]:
-            cleaned = raw_cid.strip()
-            if cleaned and cleaned not in seen:
-                seen.add(cleaned)
-                collabs.append(cleaned)
-
-        if not (1 <= len(collabs) <= 3):
-            raise AdminValidationError(
-                "Exclusive Reservations require 1 to 3 collaborators (including requester)."
-            )
-
-        for cid in collabs:
-            if self._identity.get_user(cid) is None:
-                raise AdminValidationError(
-                    f"Collaborator '{cid}' is not a configured canonical user."
-                )
-            if not self._identity.local_username_for(cid, node.node_id):
-                raise AdminValidationError(
-                    f"Collaborator '{cid}' has no mapped local Linux account on '{node.node_id}'."
-                )
-
-        now = self._clock()
-        start_time: Optional[datetime] = None
-        end_time: Optional[datetime] = None
-        if req.start_time is not None:
-            start_time = _ensure_utc(req.start_time)
-            end_time = start_time + timedelta(hours=req.duration_hours)
-            if end_time <= now:
-                raise AdminValidationError(
-                    "Scheduled reservation end_time must be in the future."
-                )
-
-        request_id = f"req_{secrets.token_hex(8)}"
-        record = AdminRequestRecord(
-            request_id=request_id,
-            kind="reservation",
-            requester_user_id=actor_user_id,
-            node_id=node.node_id,
-            job_id=None,
-            requested_qos=None,
-            requested_walltime_minutes=None,
-            collaborators=collabs,
-            gpu_count=gpu_count,
-            whole_node=req.whole_node,
-            start_time=start_time,
-            end_time=end_time,
-            duration_hours=req.duration_hours,
-            reason=reason,
-            status="pending",
-            reviewed_by=None,
-            review_note=None,
-            created_reservation_name=None,
-            created_at=now,
-            reviewed_at=None,
-        )
-        self._store.create_admin_request(record)
-
-        requester_ref = self._identity.resolve_user_ref(actor_user_id)
-        requester_name = requester_ref.display_name if requester_ref else actor_user_id
-        scope_label = (
-            f"whole node ({gpu_count} GPUs)"
-            if req.whole_node
-            else f"{gpu_count} GPU(s)"
-        )
-        for admin in self._identity.list_admins():
-            self._notifications.send_private_notification(
-                recipient_user_id=admin.user_id,
-                category="admin_request",
-                title=(
-                    f"Exclusive Reservation request from {requester_name} ({node.node_id})"
-                ),
-                body=(
-                    f"{requester_name} requested {scope_label} on {node.display_name} "
-                    f"for {req.duration_hours}h (collaborators: {', '.join(collabs)}). "
-                    f"Reason: {reason}"
-                ),
-                deep_link="/admin",
-                action_payload={
-                    "request_id": request_id,
-                    "kind": "reservation",
-                    "node_id": node.node_id,
-                    "gpu_count": gpu_count,
-                    "whole_node": req.whole_node,
-                    "duration_hours": req.duration_hours,
-                },
-            )
-
-        logger.info(
-            "Reservation requested: request_id=%s node_id=%s user_id=%s gpus=%d whole_node=%s duration_hours=%s",
-            request_id,
-            node.node_id,
-            actor_user_id,
-            gpu_count,
-            req.whole_node,
-            req.duration_hours,
-        )
-        return self._to_request_view(record)
-
     # ------------------------------------------------------------------
     # Admin Inbox & Drain Preview
     # ------------------------------------------------------------------
@@ -354,11 +216,9 @@ class AdminService:
     ) -> AdminDrainPreview:
         slurm_node: Optional[RawSlurmNode] = None
         raw_jobs: List[RawSlurmJob] = []
-        raw_reservations: List[RawSlurmReservation] = []
         try:
             slurm_node = self._slurm.get_node(node.node_id)
             raw_jobs = self._slurm.list_jobs(node.node_id)
-            raw_reservations = self._slurm.list_reservations(node.node_id, jobs=raw_jobs)
         except AdapterError:
             slurm_node = None
 
@@ -387,17 +247,6 @@ class AdminService:
             else 0
         )
 
-        active_res: List[ReservationView] = []
-        upcoming_res: List[ReservationView] = []
-        for res in raw_reservations:
-            res_start = _ensure_utc(res.start_time)
-            res_end = _ensure_utc(res.end_time)
-            res_view = self._to_reservation_view(res, now)
-            if res_start <= now < res_end:
-                active_res.append(res_view)
-            elif res_start > now:
-                upcoming_res.append(res_view)
-
         return AdminDrainPreview(
             node_id=node.node_id,
             display_name=node.display_name,
@@ -407,8 +256,6 @@ class AdminService:
             running_jobs=running_views,
             estimated_drain_finish_at=estimated_finish,
             estimated_drain_minutes=estimated_minutes,
-            active_reservations=active_res,
-            upcoming_reservations=upcoming_res,
         )
 
     # ------------------------------------------------------------------
@@ -441,12 +288,8 @@ class AdminService:
                 now=now,
             )
 
-        return self._approve_reservation(
-            admin_user_id=admin_user_id,
-            record=record,
-            decision=decision,
-            note=note,
-            now=now,
+        raise AdminValidationError(
+            "Exclusive Reservations have been retired; use Interactive Leases instead."
         )
 
     def _validate_walltime(self, kind: str, minutes: Optional[int]) -> None:
@@ -581,197 +424,6 @@ class AdminService:
         )
         return self._to_request_view(updated)
 
-    def _approve_reservation(
-        self,
-        *,
-        admin_user_id: str,
-        record: AdminRequestRecord,
-        decision: Optional[AdminDecisionRequest],
-        note: Optional[str],
-        now: datetime,
-    ) -> AdminRequestView:
-        node = self._require_node(record.node_id)
-        duration_hours = record.duration_hours or 1
-        start_raw = (
-            decision.start_time if decision and decision.start_time else None
-        ) or record.start_time or now
-        start_time = _ensure_utc(start_raw)
-        if start_time < now:
-            start_time = now
-        end_time = start_time + timedelta(hours=duration_hours)
-
-        local_usernames: List[str] = []
-        for cid in record.collaborators:
-            local_name = self._identity.local_username_for(cid, node.node_id)
-            if not local_name:
-                raise AdminValidationError(
-                    f"Collaborator '{cid}' has no mapped local Linux account on '{node.node_id}'."
-                )
-            local_usernames.append(local_name)
-
-        try:
-            existing_jobs = self._slurm.list_jobs(node.node_id)
-            existing_res = self._slurm.list_reservations(node.node_id, jobs=existing_jobs)
-        except NodeUnreachableError as exc:
-            raise AdminUnavailableError(str(exc)) from exc
-        except AdapterError as exc:
-            raise AdminValidationError(str(exc)) from exc
-
-        overlapping = [
-            r
-            for r in existing_res
-            if _ensure_utc(r.start_time) < end_time
-            and start_time < _ensure_utc(r.end_time)
-        ]
-
-        if record.whole_node:
-            if overlapping:
-                raise AdminConflictError(
-                    f"Cannot approve whole-node reservation on {node.node_id}: "
-                    "another Exclusive Reservation overlaps the requested window."
-                )
-            gpu_count = node.gpu_count
-            gpu_indices = list(range(node.gpu_count))
-        else:
-            if node.reservation_scope == "whole_node_only":
-                raise AdminValidationError(
-                    f"Workstation '{node.node_id}' only supports whole-node reservations."
-                )
-            if any(r.whole_node for r in overlapping):
-                raise AdminConflictError(
-                    f"Cannot approve partial reservation on {node.node_id}: "
-                    "a whole-node reservation already overlaps this window."
-                )
-
-            reserved_indices: Set[int] = {
-                idx for r in overlapping for idx in r.gpu_indices
-            }
-            unindexed_reserved = sum(
-                r.gpu_count for r in overlapping if not r.gpu_indices
-            )
-            available = [
-                i for i in range(node.gpu_count) if i not in reserved_indices
-            ]
-            gpu_count = record.gpu_count or 1
-            if len(available) - unindexed_reserved < gpu_count:
-                raise AdminConflictError(
-                    f"Insufficient unreserved GPUs on {node.node_id} during the requested "
-                    f"window ({max(0, len(available) - unindexed_reserved)} available, {gpu_count} requested)."
-                )
-
-            busy_indices = {
-                idx
-                for j in existing_jobs
-                if normalize_slurm_state(j.raw_state) in _ALLOCATED_STATES
-                for idx in j.allocated_gpu_indices
-            }
-            idle_first = [i for i in available if i not in busy_indices] + [
-                i for i in available if i in busy_indices
-            ]
-            gpu_indices = sorted(idle_first[:gpu_count])
-
-        existing_names = {r.reservation_name for r in existing_res}
-        base_slug = record.request_id.replace("req_", "")[:8]
-        res_name = f"res-{node.node_id}-{base_slug}"
-        suffix = 1
-        while res_name in existing_names:
-            res_name = f"res-{node.node_id}-{base_slug}-{suffix}"
-            suffix += 1
-
-        raw_res = RawSlurmReservation(
-            reservation_name=res_name,
-            node_id=node.node_id,
-            local_usernames=local_usernames,
-            gpu_count=gpu_count,
-            gpu_indices=gpu_indices,
-            whole_node=record.whole_node,
-            start_time=start_time,
-            end_time=end_time,
-            flags=["IGNORE_JOBS"],
-            reason=record.reason,
-        )
-        try:
-            created = self._slurm.create_reservation(raw_res)
-        except NodeUnreachableError as exc:
-            raise AdminUnavailableError(str(exc)) from exc
-        except AdapterError as exc:
-            raise AdminConflictError(str(exc)) from exc
-
-        updated = self._store.update_admin_request(
-            record.request_id,
-            status="approved",
-            reviewed_by=admin_user_id,
-            review_note=note,
-            created_reservation_name=created.reservation_name,
-            reviewed_at=now,
-        )
-        assert updated is not None
-
-        self._store.append_audit_log(
-            audit_id=f"aud_{secrets.token_hex(8)}",
-            actor_user_id=admin_user_id,
-            action="reservation_approved",
-            node_id=node.node_id,
-            target_id=created.reservation_name,
-            reason=note or record.reason,
-            details={
-                "request_id": record.request_id,
-                "requester_user_id": record.requester_user_id,
-                "collaborators": list(record.collaborators),
-                "gpu_count": created.gpu_count,
-                "gpu_indices": list(created.gpu_indices),
-                "whole_node": created.whole_node,
-                "start_time": created.start_time.isoformat(),
-                "end_time": created.end_time.isoformat(),
-                "flags": list(created.flags),
-            },
-            created_at=now,
-        )
-
-        recipients: List[str] = []
-        for cid in [record.requester_user_id, *record.collaborators]:
-            if cid not in recipients:
-                recipients.append(cid)
-
-        scope_desc = (
-            "for the whole workstation"
-            if created.whole_node
-            else f"for {created.gpu_count} GPU(s)"
-        )
-        for recipient_user_id in recipients:
-            self._notifications.send_private_notification(
-                recipient_user_id=recipient_user_id,
-                category="admin_decision",
-                title=(
-                    f"Exclusive Reservation approved: {created.reservation_name} ({node.node_id})"
-                ),
-                body=(
-                    f"Non-preemptive reservation '{created.reservation_name}' on {node.display_name} "
-                    f"is active/scheduled {scope_desc} "
-                    f"({duration_hours}h window). Existing running jobs finish naturally."
-                    + (f" Note: {note}" if note else "")
-                ),
-                deep_link=f"/nodes/{node.node_id}",
-                action_payload={
-                    "request_id": record.request_id,
-                    "decision": "approved",
-                    "node_id": node.node_id,
-                    "reservation_name": created.reservation_name,
-                },
-            )
-
-        logger.info(
-            "Reservation approved: reservation=%s request_id=%s node_id=%s admin_user_id=%s user_id=%s gpus=%d whole_node=%s",
-            created.reservation_name,
-            record.request_id,
-            node.node_id,
-            admin_user_id,
-            record.requester_user_id,
-            created.gpu_count,
-            created.whole_node,
-        )
-        return self._to_request_view(updated)
-
     def decline_request(
         self,
         admin_user_id: str,
@@ -836,130 +488,6 @@ class AdminService:
             record.requester_user_id,
         )
         return self._to_request_view(updated)
-
-    # ------------------------------------------------------------------
-    # Early Release of Exclusive Reservation
-    # ------------------------------------------------------------------
-
-    def release_reservation(
-        self,
-        actor_user_id: str,
-        is_admin: bool,
-        node_id: str,
-        reservation_name: str,
-    ) -> ReservationReleaseResponse:
-        node = self._require_node(node_id)
-        try:
-            reservations = self._slurm.list_reservations(node.node_id)
-        except NodeUnreachableError as exc:
-            raise AdminUnavailableError(str(exc)) from exc
-        except AdapterError as exc:
-            raise AdminValidationError(str(exc)) from exc
-
-        matched = next(
-            (r for r in reservations if r.reservation_name == reservation_name),
-            None,
-        )
-        if matched is None:
-            raise AdminNotFoundError(
-                f"Reservation '{reservation_name}' not found on workstation '{node_id}'."
-            )
-
-        actor_local = self._identity.local_username_for(actor_user_id, node_id)
-        is_owner = (
-            actor_local is not None and actor_local in matched.local_usernames
-        ) or any(
-            self._identity.resolve(node_id, local_name).user_id == actor_user_id
-            for local_name in matched.local_usernames
-        )
-        if not is_admin and not is_owner:
-            raise AdminForbiddenError(
-                "Only a listed reservation collaborator or an administrator can release this reservation early."
-            )
-
-        try:
-            self._slurm.delete_reservation(node_id, reservation_name)
-        except NodeUnreachableError as exc:
-            raise AdminUnavailableError(str(exc)) from exc
-        except AdapterError as exc:
-            raise AdminValidationError(str(exc)) from exc
-
-        now = self._clock()
-        self._store.delete_patrol_state(
-            f"unused_reservation:{node_id}:{reservation_name}"
-        )
-
-        collab_user_ids: List[str] = []
-        for local_name in matched.local_usernames:
-            resolved = self._identity.resolve(node_id, local_name)
-            if resolved.user_id not in collab_user_ids:
-                collab_user_ids.append(resolved.user_id)
-
-        candidate_inboxes: List[str] = list(collab_user_ids)
-        for uid in [actor_user_id, *(a.user_id for a in self._identity.list_admins())]:
-            if uid not in candidate_inboxes:
-                candidate_inboxes.append(uid)
-
-        acted_ids: List[str] = []
-        for uid in candidate_inboxes:
-            for notif in self._store.list_notifications(uid, limit=200):
-                if (
-                    notif.category == "unused_reservation"
-                    and notif.action_payload.get("node_id") == node_id
-                    and notif.action_payload.get("reservation_name")
-                    == reservation_name
-                    and notif.status != "acted"
-                ):
-                    self._store.update_notification_status(
-                        notif.message_id, status="acted", acted_at=now
-                    )
-                    acted_ids.append(notif.message_id)
-
-        audit_id = f"aud_{secrets.token_hex(8)}"
-        self._store.append_audit_log(
-            audit_id=audit_id,
-            actor_user_id=actor_user_id,
-            action="reservation_early_release",
-            node_id=node_id,
-            target_id=reservation_name,
-            reason="Released early and returned GPUs to shared pool",
-            details={
-                "collaborators": collab_user_ids,
-                "acted_notification_ids": acted_ids,
-            },
-            created_at=now,
-        )
-
-        for recipient_user_id in collab_user_ids:
-            self._notifications.send_private_notification(
-                recipient_user_id=recipient_user_id,
-                category="admin_decision",
-                title=f"Reservation {reservation_name} released early ({node_id})",
-                body=(
-                    f"Exclusive Reservation '{reservation_name}' on {node.display_name} "
-                    f"was released early by {actor_user_id}. GPUs have returned to the shared pool."
-                ),
-                deep_link=f"/nodes/{node_id}",
-                action_payload={
-                    "node_id": node_id,
-                    "reservation_name": reservation_name,
-                    "released_by": actor_user_id,
-                },
-            )
-
-        logger.info(
-            "Reservation released early: reservation=%s node_id=%s user_id=%s",
-            reservation_name,
-            node_id,
-            actor_user_id,
-        )
-        return ReservationReleaseResponse(
-            released=True,
-            node_id=node_id,
-            reservation_name=reservation_name,
-            audit_id=audit_id,
-            acted_notification_ids=acted_ids,
-        )
 
     # ------------------------------------------------------------------
     # Node Drain / Resume & Emergency Termination & Audit Log
@@ -1251,28 +779,4 @@ class AdminService:
             reservation_name=raw.reservation_name,
             state_explanation=explanation,
             badges=badges,
-        )
-
-    def _to_reservation_view(
-        self, res: RawSlurmReservation, now: datetime
-    ) -> ReservationView:
-        owners = [
-            self._identity.resolve(res.node_id, local_name)
-            for local_name in res.local_usernames
-        ]
-        res_start = _ensure_utc(res.start_time)
-        res_end = _ensure_utc(res.end_time)
-        remaining_minutes = max(0, int((res_end - now).total_seconds() // 60))
-        return ReservationView(
-            reservation_name=res.reservation_name,
-            node_id=res.node_id,
-            owners=owners,
-            gpu_count=res.gpu_count,
-            gpu_indices=list(res.gpu_indices),
-            whole_node=res.whole_node,
-            start_time=res_start,
-            end_time=res_end,
-            remaining_minutes=remaining_minutes,
-            non_preemptive="IGNORE_JOBS" in res.flags,
-            reason=res.reason,
         )

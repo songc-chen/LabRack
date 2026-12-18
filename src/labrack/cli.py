@@ -23,10 +23,12 @@ from labrack.client import (
     acquire_os_assertion,
     load_cli_config,
     save_cli_config,
+    save_mcp_token,
     save_token,
 )
 from labrack.commands_coord import register_coord_commands
 from labrack.commands_dev import add_dev_parser, handle_dev
+from labrack.commands_mcp import add_mcp_parser, ensure_cli_auth, handle_mcp
 
 ClientFactory = Callable[[Optional[str], Optional[str]], LabApiClient]
 SubprocessRunner = Callable[[List[str]], int]
@@ -198,25 +200,6 @@ def compute_proportional_resources(
     return resolved_cpus, resolved_mem
 
 
-def detect_active_reservation(
-    node_view: Dict[str, Any],
-    user_id: Optional[str],
-    *,
-    gpu_count: int = 1,
-) -> Optional[str]:
-    """Find an active Exclusive Reservation on `node_view` held by `user_id`."""
-    if not user_id:
-        return None
-    for res in node_view.get("active_reservations", []):
-        owners = res.get("owners", [])
-        is_owner = any(o.get("user_id") == user_id for o in owners)
-        if not is_owner:
-            continue
-        if res.get("whole_node") or gpu_count <= int(res.get("gpu_count", 0)):
-            return str(res["reservation_name"])
-    return None
-
-
 def _extract_partition(node_view: Dict[str, Any]) -> str:
     for preset in node_view.get("debug_command_presets", []):
         cmd = str(preset.get("slurm_command", ""))
@@ -385,12 +368,6 @@ def _handle_status(
             f"\n[{node['node_id']}] {node['display_name']} — "
             f"{node['health']} ({node['free_gpu_count']}/{node['gpu_count']} GPUs free)\n"
         )
-        for res in node.get("active_reservations", []):
-            owners = ", ".join(o["display_name"] for o in res.get("owners", []))
-            out.write(
-                f"  RES {res['reservation_name']}: {res['gpu_count']} GPU(s) "
-                f"({owners}, {res['remaining_minutes']}m left)\n"
-            )
         for job in node.get("running_jobs", []):
             is_mine = me_user_id is not None and job["owner"]["user_id"] == me_user_id
             if mine_only and not is_mine:
@@ -492,17 +469,6 @@ def _handle_run(
 
     work_dir = args.cwd or os.getcwd()
 
-    reservation_name = args.reservation
-    if not reservation_name and client.token:
-        try:
-            me = client.get_auth_me()
-            if me.get("authenticated") and me.get("user"):
-                reservation_name = detect_active_reservation(
-                    node_view, me["user"]["user_id"], gpu_count=args.gpus
-                )
-        except LabApiError:
-            pass
-
     if args.local or args.dry_run:
         partition = (
         _extract_cpu_partition(node_view)
@@ -528,8 +494,6 @@ def _handle_run(
                 f"--chdir={work_dir}",
             ]
         )
-        if reservation_name:
-            sbatch_argv.append(f"--reservation={reservation_name}")
         if script_path:
             sbatch_argv.append(script_path)
             if command_str:
@@ -559,21 +523,15 @@ def _handle_run(
         "work_dir": work_dir,
         "script_path": script_path,
         "command": command_str,
-        "reservation_name": reservation_name,
     }
     res = client.submit_job(payload)
     if warning := res.get("warning"):
         err.write(warning.rstrip("\n") + "\n")
     job = res["job"]
-    res_note = (
-        f", reservation={res['reservation_name']}"
-        if res.get("reservation_name")
-        else ""
-    )
     out.write(
         f"Submitted #{job['job_id']} on {job['node_id']} as {res['local_username']} "
         f"({job['gpu_count']} GPU, {res['cpus']} vCPU, {res['mem_gb']:g} GB RAM, "
-        f"qos={job['qos']}{res_note})\n"
+        f"qos={job['qos']})\n"
     )
     return 0
 
@@ -747,47 +705,6 @@ def _handle_request(
         )
         return 0
 
-    if sub == "reservation":
-        fleet = client.get_fleet()
-        cli_cfg = load_cli_config()
-        target_node = args.node or detect_local_node(
-            fleet["nodes"], configured_node=cli_cfg.get("node_id")
-        )
-        if not target_node:
-            known = ", ".join(n["node_id"] for n in fleet["nodes"])
-            err.write(
-                f"Error: Unable to auto-detect workstation. Pass --node <id> ({known}).\n"
-            )
-            return 1
-
-        collaborators: List[str] = []
-        for raw_item in getattr(args, "collaborators", None) or []:
-            for token in str(raw_item).split(","):
-                cleaned = token.strip()
-                if cleaned and cleaned not in collaborators:
-                    collaborators.append(cleaned)
-
-        payload = {
-            "node_id": target_node,
-            "gpu_count": int(args.gpus),
-            "whole_node": bool(args.whole_node),
-            "collaborators": collaborators,
-            "start_time": args.start,
-            "duration_hours": int(args.hours),
-            "permanent": False,
-            "reason": args.reason,
-        }
-        res = client.submit_reservation_request(payload)
-        if getattr(args, "json", False):
-            out.write(json.dumps(res, indent=2) + "\n")
-            return 0
-        scope_note = "whole node" if res.get("whole_node") else f"{res.get('gpu_count')} GPU(s)"
-        out.write(
-            f"Submitted reservation request {res['request_id']} on {res['node_id']} "
-            f"({scope_note}, {res.get('duration_hours')}h, status={res['status']}).\n"
-        )
-        return 0
-
     err.write(f"Unknown request subcommand: {sub}\n")
     return 1
 
@@ -800,6 +717,25 @@ def _handle_auth(
     err: TextIO,
 ) -> int:
     sub = args.auth_cmd
+    if sub == "proposals":
+        result = client.request("GET", "/api/v1/ops/proposals")
+        out.write(json.dumps(result, indent=2) + "\n")
+        return 0
+    if sub == "receipt":
+        if not re.fullmatch("[a-f0-9]{32}", args.proposal_id):
+            raise LabCliError("Invalid proposal ID")
+        result = client.request("GET", f"/api/v1/ops/proposals/{args.proposal_id}/receipt")
+        out.write(json.dumps(result, indent=2) + "\n")
+        return 0
+    if sub == "review":
+        if not re.fullmatch("[a-f0-9]{32}", args.proposal_id):
+            raise LabCliError("Invalid proposal ID")
+        result = client.request(
+            "POST", f"/api/v1/ops/proposals/{args.proposal_id}/review",
+            json={"decision": args.decision, "payload_sha256": args.sha256},
+        )
+        out.write(json.dumps(result) + "\n")
+        return 0
     if sub == "web":
         assertion = assertion_provider(getattr(args, "node", None))
         res = client.mint_pairing_code(assertion)
@@ -812,17 +748,48 @@ def _handle_auth(
         assertion = None
         if not client.token:
             assertion = assertion_provider(getattr(args, "node", None))
+        if args.scope == "admin_agent":
+            if not args.save or not os.environ.get("LABRACK_CONFIG_DIR"):
+                raise LabCliError("Use --save with a dedicated private LABRACK_CONFIG_DIR")
+            directory = Path(os.environ["LABRACK_CONFIG_DIR"])
+            if directory.exists() and any(directory.iterdir()):
+                raise LabCliError("Choose an empty private configuration directory")
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if (os.name != "posix" or directory.is_symlink()
+                    or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077):
+                raise LabCliError("Use a private POSIX directory with mode 0700")
         res = client.mint_token(args.scope, args.label, assertion=assertion)
+        if args.scope == "admin_agent":
+            save_token(res["token"], base_url=client.base_url)
+            out.write(f"Saved dedicated administrator agent credential (id={res['token_id']}).\n")
+            return 0
         out.write(
             f"Minted {res['scope']} token '{res['label']}' (id={res['token_id']}):\n"
         )
         out.write(f"{res['token']}\n")
         if args.save:
-            saved = save_token(res["token"], base_url=client.base_url)
-            out.write(f"Saved token to {saved}\n")
+            if args.scope == "agent":
+                saved = save_mcp_token(
+                    res["token"],
+                    base_url=client.base_url,
+                    token_id=res["token_id"],
+                    label=res["label"],
+                )
+                out.write(
+                    f"Saved isolated MCP token to {saved} (CLI login untouched)\n"
+                )
+            else:
+                saved = save_token(res["token"], base_url=client.base_url)
+                out.write(f"Saved token to {saved}\n")
         return 0
 
     if sub == "list":
+        ensure_cli_auth(
+            client,
+            assertion_provider,
+            node_id=getattr(args, "node", None),
+            explicit_token=getattr(args, "token", None),
+        )
         res = client.list_tokens()
         tokens = res.get("tokens", [])
         if not tokens:
@@ -837,6 +804,12 @@ def _handle_auth(
         return 0
 
     if sub == "revoke":
+        ensure_cli_auth(
+            client,
+            assertion_provider,
+            node_id=getattr(args, "node", None),
+            explicit_token=getattr(args, "token", None),
+        )
         res = client.revoke_token(args.token_id)
         out.write(f"Revoked token {res['token_id']}\n")
         return 0
@@ -854,6 +827,62 @@ def _handle_auth(
     return 1
 
 
+def _handle_wechat(
+    args: argparse.Namespace,
+    client: LabApiClient,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    sub = getattr(args, "wechat_cmd", None)
+    if sub == "pair":
+        res = client.wechat_pair(wait=bool(getattr(args, "wait", False)))
+        if getattr(args, "json", False):
+            out.write(json.dumps(res, indent=2) + "\n")
+            return 0
+        if res.get("bound"):
+            out.write(
+                f"WeChat ClawBot paired for {res['owner_user_id']} "
+                f"({res.get('ilink_user_id_masked', '***')}).\n"
+            )
+            return 0
+        out.write("Scan this QR URL with personal WeChat (ClawBot plugin):\n")
+        out.write(f"  {res.get('qrcode_url') or res.get('qrcode')}\n")
+        out.write("Then run `lab wechat status` to confirm pairing.\n")
+        return 0
+
+    if sub == "status":
+        poll = not bool(getattr(args, "no_poll", False))
+        res = client.wechat_status(poll=poll)
+        if getattr(args, "json", False):
+            out.write(json.dumps(res, indent=2) + "\n")
+            return 0
+        state = res.get("pairing_status", "unbound")
+        if res.get("bound"):
+            window = "active" if res.get("active_window") else "idle (Inbox fallback)"
+            out.write(
+                f"WeChat ClawBot: bound ({res.get('ilink_user_id_masked', '***')}), "
+                f"push window: {window}\n"
+            )
+        elif state == "pending":
+            out.write(
+                f"WeChat ClawBot: pending QR confirmation ({res.get('pending_qrcode_url')})\n"
+            )
+        else:
+            out.write("WeChat ClawBot: unbound (run `lab wechat pair` to bind)\n")
+        return 0
+
+    if sub == "unbind":
+        res = client.wechat_unbind(user_id=getattr(args, "target_user", None))
+        if getattr(args, "json", False):
+            out.write(json.dumps(res, indent=2) + "\n")
+            return 0
+        out.write(f"Revoked WeChat ClawBot binding for {res['owner_user_id']}.\n")
+        return 0
+
+    err.write(f"Unknown wechat subcommand: {sub}\n")
+    return 1
+
+
 # ---------------------------------------------------------------------------
 # Parser & Entrypoint
 # ---------------------------------------------------------------------------
@@ -866,12 +895,12 @@ def build_parser(
     common.add_argument(
         "--url",
         default=argparse.SUPPRESS,
-        help="Thin Helper API base URL (overrides LABGPU_URL / ~/.config/labgpu/config.json)",
+        help="Thin Helper API base URL (overrides LABRACK_URL / ~/.config/labrack/config.json)",
     )
     common.add_argument(
         "--token",
         default=argparse.SUPPRESS,
-        help="Personal CLI Bearer token (overrides LABGPU_TOKEN / saved credentials)",
+        help="Personal CLI Bearer token (overrides LABRACK_TOKEN / saved credentials)",
     )
 
     parser = argparse.ArgumentParser(
@@ -929,7 +958,6 @@ def build_parser(
     )
     run_p.add_argument("--cwd", help="Working directory on target workstation (default cwd)")
     run_p.add_argument("--script", help="Path to existing script on target workstation")
-    run_p.add_argument("--reservation", help="Explicit Slurm reservation name")
     run_p.add_argument(
         "--local", action="store_true", help="Fallback to native local `sbatch`"
     )
@@ -963,11 +991,11 @@ def build_parser(
     inbox_p.add_argument("--dismiss", metavar="MESSAGE_ID", help="Dismiss notification")
     inbox_p.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    # request (priority / long / reservation)
+    # request (priority / walltime / long)
     req_p = subparsers.add_parser(
         "request",
         parents=[common],
-        help="Submit admin-approval requests (priority QOS, batch walltime, or Exclusive Reservation)",
+        help="Submit admin-approval requests (priority QOS or batch walltime)",
     )
     req_sub = req_p.add_subparsers(dest="request_cmd", metavar="<request-type>")
 
@@ -989,40 +1017,6 @@ def build_parser(
         )
         rp.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    res_p = req_sub.add_parser(
-        "reservation",
-        parents=[common],
-        help="Request a strictly time-bounded Exclusive Reservation",
-    )
-    res_p.add_argument("--node", help="Target workstation ID (auto-detected if omitted)")
-    res_p.add_argument(
-        "--gpus", type=int, default=1, help="Number of GPUs to reserve (default 1)"
-    )
-    res_p.add_argument(
-        "--whole-node",
-        action="store_true",
-        help="Reserve the entire workstation instead of partial GPUs",
-    )
-    res_p.add_argument(
-        "--hours",
-        type=int,
-        required=True,
-        help="Bounded reservation duration in hours (e.g. 24, 48)",
-    )
-    res_p.add_argument(
-        "--start",
-        help="Optional ISO-8601 start timestamp (e.g. 2026-12-12T09:00:00Z)",
-    )
-    res_p.add_argument(
-        "--collaborators",
-        action="append",
-        help="Optional collaborator user_id(s), comma-separated or repeatable",
-    )
-    res_p.add_argument(
-        "--reason", required=True, help="Justification for administrator review"
-    )
-    res_p.add_argument("--json", action="store_true", help="Emit JSON output")
-
     # auth
     auth_p = subparsers.add_parser(
         "auth",
@@ -1040,7 +1034,7 @@ def build_parser(
         "token", parents=[common], help="Mint a revocable CLI or AI Agent Bearer token"
     )
     auth_tok.add_argument(
-        "--scope", choices=["cli", "agent"], default="cli", help="Token scope"
+        "--scope", choices=["cli", "agent", "admin_agent"], default="cli", help="Token scope"
     )
     auth_tok.add_argument("--label", required=True, help="Human-readable device/agent label")
     auth_tok.add_argument("--node", help="Local workstation ID")
@@ -1052,6 +1046,14 @@ def build_parser(
         "list", parents=[common], help="List your active and revoked sessions/tokens"
     )
 
+    auth_sub.add_parser("proposals", parents=[common], help="Inspect pending administrator proposals")
+    receipt = auth_sub.add_parser("receipt", parents=[common], help="Check a signed node result without retrying")
+    receipt.add_argument("proposal_id")
+    review = auth_sub.add_parser("review", parents=[common], help="Review a specific proposal digest")
+    review.add_argument("proposal_id")
+    review.add_argument("decision", choices=["approve", "reject"])
+    review.add_argument("--sha256", required=True)
+
     auth_rev = auth_sub.add_parser(
         "revoke", parents=[common], help="Immediately revoke a session or Bearer token"
     )
@@ -1062,6 +1064,40 @@ def build_parser(
     )
     auth_url.add_argument("api_url", help="Thin Helper API base URL")
     auth_url.add_argument("--node", help="Default local workstation ID")
+
+    add_mcp_parser(subparsers, common)
+
+    # wechat (1-to-1 ClawBot iLink pairing)
+    wc_p = subparsers.add_parser(
+        "wechat",
+        parents=[common],
+        help="Pair, inspect, or unbind 1-to-1 personal WeChat ClawBot",
+    )
+    wc_sub = wc_p.add_subparsers(dest="wechat_cmd", metavar="<wechat-action>")
+
+    wc_pair = wc_sub.add_parser(
+        "pair", parents=[common], help="Start 1-to-1 WeChat ClawBot QR pairing"
+    )
+    wc_pair.add_argument(
+        "--wait", action="store_true", help="Poll once immediately for confirmation"
+    )
+    wc_pair.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    wc_status = wc_sub.add_parser(
+        "status", parents=[common], help="Show 1-to-1 WeChat ClawBot binding status"
+    )
+    wc_status.add_argument(
+        "--no-poll", action="store_true", help="Do not poll pending QR confirmation"
+    )
+    wc_status.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    wc_unbind = wc_sub.add_parser(
+        "unbind", parents=[common], help="Revoke 1-to-1 WeChat ClawBot binding"
+    )
+    wc_unbind.add_argument(
+        "--user", dest="target_user", help="Target user_id to unbind (admin only)"
+    )
+    wc_unbind.add_argument("--json", action="store_true", help="Emit JSON output")
 
     register_coord_commands(subparsers)
 
@@ -1097,6 +1133,14 @@ def main(
 
     if args.command_name == "request" and not getattr(args, "request_cmd", None):
         parser.parse_args(["request", "--help"])
+        return 0
+
+    if args.command_name == "mcp" and not getattr(args, "mcp_cmd", None):
+        parser.parse_args(["mcp", "--help"])
+        return 0
+
+    if args.command_name == "wechat" and not getattr(args, "wechat_cmd", None):
+        parser.parse_args(["wechat", "--help"])
         return 0
 
     url_override = getattr(args, "url", None)
@@ -1135,8 +1179,19 @@ def main(
                 return _handle_inbox(args, client, out, err)
             if args.command_name == "auth":
                 return _handle_auth(args, client, provider, out, err)
+            if args.command_name == "mcp":
+                return handle_mcp(
+                    args,
+                    client,
+                    provider,
+                    out,
+                    err,
+                    explicit_token=token_override,
+                )
             if args.command_name == "request":
                 return _handle_request(args, client, out, err)
+            if args.command_name == "wechat":
+                return _handle_wechat(args, client, out, err)
     except LabHelperOfflineError as exc:
         err.write(
             f"Thin Helper Layer is offline or unreachable at {exc.base_url} ({exc.reason}).\n"

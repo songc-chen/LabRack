@@ -13,7 +13,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.schemas.patrol import PatrolTickResult
 from labrack.services.notifications import NotificationService
@@ -73,11 +72,10 @@ class PatrolService:
                 skipped_nodes.append(node_cfg.node_id)
                 continue
             inspected_nodes += 1
-            _, raw_jobs, raw_reservations, telemetry = snapshot
+            _, raw_jobs, telemetry = snapshot
             self._evaluate_node(
                 node_cfg=node_cfg,
                 raw_jobs=raw_jobs,
-                raw_reservations=raw_reservations,
                 telemetry=telemetry,
                 now=now,
                 alerts_by_category=alerts_by_category,
@@ -96,14 +94,11 @@ class PatrolService:
     def _fetch_fresh_node_snapshot(
         self, node_cfg: NodeConfig, now: datetime
     ) -> Optional[
-        tuple[RawSlurmNode, List[RawSlurmJob], List[RawSlurmReservation], RawNodeTelemetry]
+        tuple[RawSlurmNode, List[RawSlurmJob], RawNodeTelemetry]
     ]:
         try:
             slurm_node = self._slurm.get_node(node_cfg.node_id)
             raw_jobs = self._slurm.list_jobs(node_cfg.node_id)
-            raw_reservations = self._slurm.list_reservations(
-                node_cfg.node_id, jobs=raw_jobs
-            )
             telemetry = self._telemetry.get_node_telemetry(node_cfg.node_id)
         except AdapterError:
             return None
@@ -126,14 +121,13 @@ class PatrolService:
         if age_seconds > self._config.policy.telemetry_staleness_seconds:
             return None
 
-        return slurm_node, raw_jobs, raw_reservations, telemetry
+        return slurm_node, raw_jobs, telemetry
 
     def _evaluate_node(
         self,
         *,
         node_cfg: NodeConfig,
         raw_jobs: List[RawSlurmJob],
-        raw_reservations: List[RawSlurmReservation],
         telemetry: RawNodeTelemetry,
         now: datetime,
         alerts_by_category: Dict[str, int],
@@ -156,10 +150,6 @@ class PatrolService:
             for idx in job.allocated_gpu_indices:
                 if idx not in gpu_job_map:
                     gpu_job_map[idx] = job
-
-        active_reservations = [
-            r for r in raw_reservations if r.start_time <= now < r.end_time
-        ]
 
         self._check_externally_occupied_gpus(
             node_cfg=node_cfg,
@@ -184,11 +174,10 @@ class PatrolService:
             alerts_by_category=alerts_by_category,
             emitted_message_ids=emitted_message_ids,
         )
-        self._check_unused_reservations(
+        self._check_memory_pressure(
             node_cfg=node_cfg,
-            active_reservations=active_reservations,
             allocated_jobs=allocated_jobs,
-            gpu_samples=gpu_samples,
+            telemetry=telemetry,
             now=now,
             alerts_by_category=alerts_by_category,
             emitted_message_ids=emitted_message_ids,
@@ -506,108 +495,142 @@ class PatrolService:
             )
 
     # ------------------------------------------------------------------
-    # Rule 4: Extended Unused Exclusive Reservation (paused while draining)
+    # Rule 4: Single-job & Shared-pool Memory Pressure (strictly 1-to-1)
     # ------------------------------------------------------------------
 
-    def _check_unused_reservations(
+    def _check_memory_pressure(
         self,
         *,
         node_cfg: NodeConfig,
-        active_reservations: List[RawSlurmReservation],
         allocated_jobs: List[RawSlurmJob],
-        gpu_samples: Dict[int, Optional[RawGpuTelemetry]],
+        telemetry: RawNodeTelemetry,
         now: datetime,
         alerts_by_category: Dict[str, int],
         emitted_message_ids: List[str],
     ) -> None:
         node_id = node_cfg.node_id
-        nudge_hours = self._config.policy.unused_reservation_nudge_hours
-        threshold_delta = timedelta(hours=nudge_hours)
 
-        for res in active_reservations:
-            reserved_indices: Set[int] = (
-                set(range(node_cfg.gpu_count))
-                if res.whole_node
-                else set(res.gpu_indices)
-            )
-            if not reserved_indices:
-                continue
-
-            dedup_key = f"unused_reservation:{node_id}:{res.reservation_name}"
-
-            has_active_or_draining_job = any(
-                j.reservation_name == res.reservation_name
-                or bool(set(j.allocated_gpu_indices) & reserved_indices)
-                for j in allocated_jobs
-            )
-            has_unmanaged_or_missing = any(
-                (gpu_samples.get(idx) is None) or bool(gpu_samples[idx].unmanaged_pids)  # type: ignore[index]
-                for idx in reserved_indices
-            )
-
-            if has_active_or_draining_job or has_unmanaged_or_missing:
-                self._store.delete_patrol_state(dedup_key)
-                continue
-
-            state = self._store.get_patrol_state(dedup_key)
-            first_seen_at = state.first_seen_at if state is not None else now
-            consecutive_samples = (
-                (state.consecutive_samples + 1) if state is not None else 1
-            )
-            last_notified_at = state.last_notified_at if state is not None else None
-            snoozed_until = state.snoozed_until if state is not None else None
-
-            is_snoozed = snoozed_until is not None and now < snoozed_until
-            already_notified = last_notified_at is not None and (
-                snoozed_until is None or last_notified_at >= snoozed_until
-            )
-
+        # 4a) Single-job limit pressure (notify only that job's owner)
+        for job in allocated_jobs:
+            limit_gb = job.mem_limit_gb
+            used_gb = job.mem_observed_used_gb
             if (
-                (now - first_seen_at) >= threshold_delta
-                and not is_snoozed
-                and not already_notified
+                limit_gb is None
+                or limit_gb <= 0
+                or used_gb is None
+                or used_gb < limit_gb * 0.95
             ):
-                recipients = self._resolve_reservation_recipients(node_id, res)
-                for recipient_user_id in recipients:
-                    msg = self._notifications.send_private_notification(
-                        recipient_user_id=recipient_user_id,
-                        category="unused_reservation",
-                        title=(
-                            f"Exclusive reservation {res.reservation_name} has been idle "
-                            f"for {nudge_hours}h+"
-                        ),
-                        body=(
-                            f"Reserved GPUs for '{res.reservation_name}' on "
-                            f"{node_cfg.display_name} have had no active jobs for over "
-                            f"{nudge_hours}h. If your sprint is done, releasing it early "
-                            "returns those GPUs to the shared pool."
-                        ),
-                        deep_link=f"/nodes/{node_id}",
-                        action_type="release_reservation",
-                        action_payload={
-                            "node_id": node_id,
-                            "reservation_name": res.reservation_name,
-                            "dedup_key": dedup_key,
-                            "available_actions": ["release_reservation"],
-                        },
-                    )
-                    alerts_by_category["unused_reservation"] = (
-                        alerts_by_category.get("unused_reservation", 0) + 1
-                    )
-                    emitted_message_ids.append(msg.message_id)
-                last_notified_at = now
-                snoozed_until = None
-
+                continue
+            dedup_key = f"memory_pressure:job:{node_id}:{job.job_id}"
+            if self._store.get_patrol_state(dedup_key) is not None:
+                continue
+            for recipient in self._resolve_job_recipients(node_id, job.local_username):
+                msg = self._notifications.send_private_notification(
+                    recipient_user_id=recipient,
+                    category="memory_pressure",
+                    title=f"Job {job.job_id} near host RAM limit on {node_id}",
+                    body=(
+                        f"Job {job.job_id} is using {used_gb:.1f} GB of its "
+                        f"{limit_gb:.1f} GB cgroup RAM limit on {node_id}. "
+                        "Inspect data loader workers or checkpoint buffers to avoid OOM."
+                    ),
+                    deep_link=f"/nodes/{node_id}?job={job.job_id}",
+                    action_type=None,
+                    action_payload={
+                        "scope": "single_job",
+                        "node_id": node_id,
+                        "job_id": job.job_id,
+                        "used_gb": round(used_gb, 2),
+                        "limit_gb": round(limit_gb, 2),
+                    },
+                )
+                alerts_by_category["memory_pressure"] = (
+                    alerts_by_category.get("memory_pressure", 0) + 1
+                )
+                emitted_message_ids.append(msg.message_id)
             self._store.upsert_patrol_state(
                 PatrolStateRecord(
                     dedup_key=dedup_key,
-                    category="unused_reservation",
+                    category="memory_pressure",
                     node_id=node_id,
-                    target_id=res.reservation_name,
-                    first_seen_at=first_seen_at,
-                    last_notified_at=last_notified_at,
-                    snoozed_until=snoozed_until,
-                    consecutive_samples=consecutive_samples,
+                    target_id=job.job_id,
+                    first_seen_at=now,
+                    last_notified_at=now,
+                    snoozed_until=None,
+                    consecutive_samples=1,
+                    updated_at=now,
+                )
+            )
+
+        # 4b) Shared-pool sustained pressure (notify ONLY owners of high-RAM jobs, never low-RAM peers)
+        pool_live = telemetry.shared_pool_mem_live_gb
+        pool_high = telemetry.shared_pool_mem_high_gb
+        psi_some = telemetry.shared_pool_pressure_some_avg10 or 0.0
+        under_pool_pressure = (
+            pool_live is not None
+            and pool_high is not None
+            and pool_high > 0
+            and (pool_live >= pool_high or psi_some >= 10.0)
+        )
+        if not under_pool_pressure or not allocated_jobs:
+            return
+
+        measured = [
+            j for j in allocated_jobs if j.mem_observed_used_gb is not None and j.mem_observed_used_gb > 0
+        ]
+        if not measured:
+            return
+        total_measured = sum(float(j.mem_observed_used_gb or 0.0) for j in measured)
+        threshold_gb = max(total_measured * 0.25, 1.0)
+        high_ram_jobs = [
+            j for j in measured if float(j.mem_observed_used_gb or 0.0) >= threshold_gb
+        ]
+        if not high_ram_jobs:
+            high_ram_jobs = [max(measured, key=lambda j: float(j.mem_observed_used_gb or 0.0))]
+
+        notified_owners: Set[str] = set()
+        for job in high_ram_jobs:
+            dedup_key = f"memory_pressure:pool:{node_id}:{job.job_id}"
+            if self._store.get_patrol_state(dedup_key) is not None:
+                continue
+            for recipient in self._resolve_job_recipients(node_id, job.local_username):
+                if recipient in notified_owners:
+                    continue
+                notified_owners.add(recipient)
+                msg = self._notifications.send_private_notification(
+                    recipient_user_id=recipient,
+                    category="memory_pressure",
+                    title=f"Shared RAM pool pressure on {node_id}",
+                    body=(
+                        f"Workstation {node_id} shared memory pool is at {pool_live:.1f} GB "
+                        f"(throttle threshold {pool_high:.1f} GB). Your job {job.job_id} is "
+                        f"currently using {float(job.mem_observed_used_gb or 0.0):.1f} GB; "
+                        "reducing peak RAM lowers throttling or OOM risk."
+                    ),
+                    deep_link=f"/nodes/{node_id}?job={job.job_id}",
+                    action_type=None,
+                    action_payload={
+                        "scope": "shared_pool",
+                        "node_id": node_id,
+                        "job_id": job.job_id,
+                        "pool_live_gb": round(pool_live, 2),
+                        "pool_high_gb": round(pool_high, 2),
+                    },
+                )
+                alerts_by_category["memory_pressure"] = (
+                    alerts_by_category.get("memory_pressure", 0) + 1
+                )
+                emitted_message_ids.append(msg.message_id)
+            self._store.upsert_patrol_state(
+                PatrolStateRecord(
+                    dedup_key=dedup_key,
+                    category="memory_pressure",
+                    node_id=node_id,
+                    target_id=job.job_id,
+                    first_seen_at=now,
+                    last_notified_at=now,
+                    snoozed_until=None,
+                    consecutive_samples=1,
                     updated_at=now,
                 )
             )
@@ -631,20 +654,6 @@ class PatrolService:
             local_name = gpu.unmanaged_pid_owners.get(pid)
             if not local_name:
                 continue
-            mapped = self._identity.resolve_mapped(node_id, local_name)
-            if mapped is not None and mapped.user_id not in seen:
-                seen.add(mapped.user_id)
-                resolved.append(mapped.user_id)
-        if resolved:
-            return resolved
-        return [admin.user_id for admin in self._identity.list_admins()]
-
-    def _resolve_reservation_recipients(
-        self, node_id: str, res: RawSlurmReservation
-    ) -> List[str]:
-        resolved: List[str] = []
-        seen: Set[str] = set()
-        for local_name in res.local_usernames:
             mapped = self._identity.resolve_mapped(node_id, local_name)
             if mapped is not None and mapped.user_id not in seen:
                 seen.add(mapped.user_id)

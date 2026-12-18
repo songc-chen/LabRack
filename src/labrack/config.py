@@ -18,11 +18,9 @@ class PolicyConfig(BaseModel):
     normal_qos_max_walltime_minutes: int = Field(default=4320, ge=60)
     long_qos_max_walltime_minutes: int = Field(default=10080, ge=60)
     priority_qos_max_walltime_minutes: int = Field(default=10080, ge=60)
-    max_exclusive_reservation_days: int = Field(default=7, ge=1)
     max_submit_jobs_per_user: int = Field(default=5, ge=1)
     fairshare_half_life_hours: int = Field(default=72, ge=1)
     idle_squatting_window_minutes: int = Field(default=30, ge=5)
-    unused_reservation_nudge_hours: int = Field(default=6, ge=1)
     pairing_code_ttl_minutes: int = Field(default=5, ge=1)
     session_inactivity_days: int = Field(default=90, ge=1)
     cookie_secure: bool = False
@@ -58,9 +56,6 @@ class NodeConfig(BaseModel):
     total_mem_gb: int = Field(ge=1)
     threads_per_core: int = Field(default=1, ge=1)
     slurm_version: str = Field(default="23.11")
-    reservation_scope: Literal["partial_or_whole_node", "whole_node_only"] = (
-        "partial_or_whole_node"
-    )
     partition: str = Field(default="main", min_length=1)
     cpu_partition: str = Field(default="cpu", min_length=1)
     cpu_partition_max_cpus: Optional[int] = Field(default=None, ge=1)
@@ -204,6 +199,19 @@ class NotificationChannelsConfig(BaseModel):
     public_base_url: Optional[str] = None
 
 
+class WeChatClawBotConfig(BaseModel):
+    """Optional outbound WeChat ClawBot (iLink HTTPS long-polling) settings.
+
+    Per-user bot tokens and iLink user IDs are never stored in YAML; they live
+    exclusively in protected SQLite operational state.
+    """
+
+    enabled: bool = False
+    base_url: str = Field(default="https://ilinkai.weixin.qq.com", min_length=1)
+    poll_timeout_seconds: int = Field(default=35, ge=1, le=120)
+    context_window_seconds: int = Field(default=3600, ge=60, le=604800)
+
+
 class HelperConfig(BaseModel):
     """Top-level configuration for the Thin Helper Layer."""
 
@@ -215,6 +223,7 @@ class HelperConfig(BaseModel):
     notifications: NotificationChannelsConfig = Field(
         default_factory=NotificationChannelsConfig
     )
+    wechat_clawbot: WeChatClawBotConfig = Field(default_factory=WeChatClawBotConfig)
     helper_hmac_secret_env: Optional[str] = None
 
     @model_validator(mode="after")

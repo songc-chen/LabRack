@@ -210,11 +210,12 @@ def test_setup_pilot_node_dry_run_rtx6000d_4gpu() -> None:
     assert "MaxCPUsPerNode=" in out
     assert "GrpTRES=cpu=" in out
 
-    # cgroup job accounting & swap isolation (Tickets 03 & 04)
+    # cgroup job accounting & swap isolation (Tickets 03 & 04 + C2 shared pool)
     assert "JobAcctGatherType=jobacct_gather/cgroup" in out
     assert "JobAcctGatherFrequency=task=10" in out
     assert "ConstrainSwapSpace=yes" in out
-    assert "AllowedSwapSpace=0" in out
+    assert "AllowedSwapSpace=5" in out
+    assert "MaxRAMPercent=100" in out
     assert "ConstrainSwapSpace=no" not in out
 
     # Prolog / Epilog hooks
@@ -612,12 +613,9 @@ def test_slurm_and_fleet_example_configs_validate() -> None:
     assert cfg.policy.long_qos_max_walltime_minutes == 10080
     assert cfg.get_node("node-1") is not None
     assert cfg.get_node("node-1").slurm_version == "23.11"
-    assert cfg.get_node("node-1").reservation_scope == "partial_or_whole_node"
     assert cfg.get_node("node-2") is not None
-    assert cfg.get_node("node-2").reservation_scope == "partial_or_whole_node"
     assert cfg.get_node("node-2").slurm_version == "23.11"
     assert cfg.get_node("node-3").slurm_version == "23.11"
-    assert cfg.get_node("node-3").reservation_scope == "partial_or_whole_node"
 
     # Public-safe: no unredacted private LAN IPs active in YAML nodes
     for node in cfg.nodes:
@@ -752,7 +750,8 @@ def test_build_slurm_2311_dry_run_and_skip_slurm_apt() -> None:
 
     cgroup_example = (CONFIG_DIR / "slurm" / "cgroup.conf.example").read_text(encoding="utf-8")
     assert "ConstrainSwapSpace=yes" in cgroup_example
-    assert "AllowedSwapSpace=0" in cgroup_example
+    assert "AllowedSwapSpace=5" in cgroup_example
+    assert "MaxRAMPercent=100" in cgroup_example
     assert "ConstrainSwapSpace=no" not in cgroup_example
 
     smoke_src = (SCRIPTS_DIR / "smoke_test_pilot.sh").read_text(encoding="utf-8")

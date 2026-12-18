@@ -28,6 +28,7 @@ _PROC_UID_RE = re.compile(r"^Uid:\s*(\d+)", re.MULTILINE)
 _PROC_NAME_RE = re.compile(r"^Name:\s*(\S+)", re.MULTILINE)
 _MIB_TO_GIB = 1024.0 * 1024.0 * 1024.0
 _KIB_TO_GIB = 1024.0 * 1024.0
+_PSI_SOME_AVG10_RE = re.compile(r"^some\b.*?\bavg10=([0-9]+(?:\.[0-9]+)?)", re.MULTILINE)
 # Idle OS desktop display servers / compositors that hold a tiny graphics context
 # on every GPU of a workstation without consuming compute capacity.
 _SYSTEM_DISPLAY_PROCESS_NAMES = frozenset(
@@ -136,6 +137,86 @@ def parse_proc_stat_cpu_totals(stat_text: str) -> Optional[Tuple[int, int]]:
     return None
 
 
+def parse_cgroup_memory_pressure_some_avg10(pressure_text: str) -> Optional[float]:
+    """Parse ``some avg10=<val>`` from cgroup v2 ``memory.pressure``."""
+    match = _PSI_SOME_AVG10_RE.search(pressure_text)
+    if not match:
+        return None
+    try:
+        return round(max(0.0, float(match.group(1))), 2)
+    except ValueError:
+        return None
+
+
+def _read_cgroup_int(path: Path) -> Optional[int]:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw or raw.lower() == "max" or not raw.isdigit():
+        return None
+    return int(raw)
+
+
+def _read_cgroup_inactive_file_bytes(scope_dir: Path) -> int:
+    try:
+        stat_text = (scope_dir / "memory.stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    for line in stat_text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "inactive_file" and parts[1].isdigit():
+            return int(parts[1])
+    return 0
+
+
+def collect_shared_pool_cgroup_metrics(
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Dict[str, Optional[float]]:
+    """Read cgroup v2 ``slurmstepd.scope`` shared-pool RAM/swap/PSI metrics.
+
+    Live RAM uses ``max(0, memory.current - inactive_file)`` per D-010/C2 SPEC.
+    Missing or unreadable files degrade gracefully to ``None``.
+    """
+    scope_dir = cgroup_root / "system.slice" / "slurmstepd.scope"
+    current_bytes = _read_cgroup_int(scope_dir / "memory.current")
+    live_gb: Optional[float] = None
+    if current_bytes is not None:
+        reclaimable = _read_cgroup_inactive_file_bytes(scope_dir)
+        live_gb = round(max(0, current_bytes - reclaimable) / _MIB_TO_GIB, 2)
+
+    high_bytes = _read_cgroup_int(scope_dir / "memory.high")
+    max_bytes = _read_cgroup_int(scope_dir / "memory.max")
+    swap_used_bytes = _read_cgroup_int(scope_dir / "memory.swap.current")
+    swap_max_bytes = _read_cgroup_int(scope_dir / "memory.swap.max")
+
+    pressure_avg10: Optional[float] = None
+    try:
+        pressure_text = (scope_dir / "memory.pressure").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        pressure_avg10 = parse_cgroup_memory_pressure_some_avg10(pressure_text)
+    except OSError:
+        pressure_avg10 = None
+
+    return {
+        "shared_pool_mem_live_gb": live_gb,
+        "shared_pool_mem_high_gb": (
+            round(high_bytes / _MIB_TO_GIB, 2) if high_bytes is not None else None
+        ),
+        "shared_pool_mem_max_gb": (
+            round(max_bytes / _MIB_TO_GIB, 2) if max_bytes is not None else None
+        ),
+        "shared_pool_swap_used_gb": (
+            round(swap_used_bytes / _MIB_TO_GIB, 2) if swap_used_bytes is not None else None
+        ),
+        "shared_pool_swap_max_gb": (
+            round(swap_max_bytes / _MIB_TO_GIB, 2) if swap_max_bytes is not None else None
+        ),
+        "shared_pool_pressure_some_avg10": pressure_avg10,
+    }
+
+
 class PynvmlTelemetryAdapter:
     """Local workstation telemetry collector using `pynvml` and `/proc`."""
 
@@ -145,6 +226,7 @@ class PynvmlTelemetryAdapter:
         *,
         nvml: Optional[Any] = None,
         proc_root: Path = Path("/proc"),
+        cgroup_root: Path = Path("/sys/fs/cgroup"),
         proc_reader: Optional[ProcReader] = None,
         passwd_lookup: Optional[PasswdLookup] = None,
         clock: ClockFn = _utc_now,
@@ -153,6 +235,7 @@ class PynvmlTelemetryAdapter:
         self._nvml = nvml
         self._nvml_initialized = False
         self._proc_root = proc_root
+        self._cgroup_root = cgroup_root
         self._proc_reader = proc_reader or self._read_proc_file
         self._passwd_lookup = passwd_lookup or _default_passwd_lookup
         self._clock = clock
@@ -204,6 +287,7 @@ class PynvmlTelemetryAdapter:
         mem_used_gb, mem_total_gb = self._sample_mem_gb(node_cfg)
         if mem_total_gb <= 0.0:
             mem_total_gb = float(node_cfg.total_mem_gb) if node_cfg else 1.0
+        pool_metrics = collect_shared_pool_cgroup_metrics(self._cgroup_root)
 
         return RawNodeTelemetry(
             node_id=node_id,
@@ -211,6 +295,12 @@ class PynvmlTelemetryAdapter:
             cpu_observed_pct=cpu_pct,
             mem_observed_used_gb=mem_used_gb,
             mem_total_gb=mem_total_gb,
+            shared_pool_mem_live_gb=pool_metrics["shared_pool_mem_live_gb"],
+            shared_pool_mem_high_gb=pool_metrics["shared_pool_mem_high_gb"],
+            shared_pool_mem_max_gb=pool_metrics["shared_pool_mem_max_gb"],
+            shared_pool_swap_used_gb=pool_metrics["shared_pool_swap_used_gb"],
+            shared_pool_swap_max_gb=pool_metrics["shared_pool_swap_max_gb"],
+            shared_pool_pressure_some_avg10=pool_metrics["shared_pool_pressure_some_avg10"],
             gpus=gpus,
         )
 

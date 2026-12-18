@@ -40,7 +40,6 @@ from labrack.models import (
     OSIdentityAssertion,
     RawJobSubmission,
     RawNodeTelemetry,
-    RawSlurmReservation,
 )
 from labrack import node_agent
 from labrack.node_agent import (
@@ -279,7 +278,7 @@ def test_route2_slurm_parses_classic_outputs_across_1905_2108_2311_without_json(
         assert "--json" not in argv
 
 
-def test_route2_slurm_sacct_completed_jobs_and_deterministic_reservation_fallback() -> None:
+def test_route2_slurm_sacct_completed_jobs() -> None:
     cfg = _route2_config(with_agent_urls=False)
     clock = MutableClock()
 
@@ -293,31 +292,10 @@ def test_route2_slurm_sacct_completed_jobs_and_deterministic_reservation_fallbac
         ]
     )
 
-    reservations_stdout = "\n".join(
-        [
-            "ReservationName=res-explicit StartTime=2026-12-10T02:00:00 EndTime=2026-12-11T02:00:00 Users=alice Flags=IGNORE_JOBS TRES=gres/gpu=1(IDX:3) Comment=ExplicitIdx",
-            "ReservationName=res-running StartTime=2026-12-10T03:00:00 EndTime=2026-12-11T03:00:00 Users=bob,carol_c Flags=IGNORE_JOBS TRES=gres/gpu=2 Comment=RunningSprint",
-            "ReservationName=res-idle StartTime=2026-12-10T03:30:00 EndTime=2026-12-11T03:30:00 Users=alice Flags=IGNORE_JOBS TRES=gres/gpu=1 Comment=IdleSprint",
-        ]
-    )
-    squeue_stdout = "4001|bob|main|normal|RUNNING|None|30|58G|12:00:00|00:30:00|2026-12-10T03:00:00|2026-12-10T03:01:00|0|1000|res-running\n"
-    scontrol_jobs_stdout = (
-        "JobId=4001 UserId=bob(1002) Partition=main QOS=normal JobState=RUNNING Reason=None "
-        "NumCPUs=30 AllocTRES=cpu=30,mem=58G,gres/gpu=1 GRES_IDX=gpu:rtx6000d:1(IDX:2) "
-        "ReservationName=res-running TimeLimit=12:00:00 RunTime=00:30:00 "
-        "SubmitTime=2026-12-10T03:00:00 StartTime=2026-12-10T03:01:00\n"
-    )
-
     def handler(argv: Sequence[str], _stdin: Optional[str]) -> subprocess.CompletedProcess[str]:
         cmd = Path(argv[0]).name
         if cmd == "sacct":
             return _cp(argv, stdout=sacct_stdout + "\n")
-        if cmd == "scontrol" and argv[1:3] == ["show", "reservation"]:
-            return _cp(argv, stdout=reservations_stdout + "\n")
-        if cmd == "squeue":
-            return _cp(argv, stdout=squeue_stdout)
-        if cmd == "scontrol" and argv[1:3] == ["show", "job"]:
-            return _cp(argv, stdout=scontrol_jobs_stdout)
         raise AssertionError(f"Unexpected argv: {argv}")
 
     runner = RecordingRunner(handler)
@@ -332,30 +310,6 @@ def test_route2_slurm_sacct_completed_jobs_and_deterministic_reservation_fallbac
 
     # Limit parameter honored
     assert len(adapter.list_completed_jobs("node-3", local_username="bob", limit=1)) == 1
-
-    # Deterministic partial-GPU reservation gpu_indices fallback on 4-GPU node-3:
-    # res-explicit claims [3]; res-running prefers its running job's IDX:2 then lowest free [0] -> [0, 2];
-    # res-idle gets remaining free index [1].
-    reservations = adapter.list_reservations("node-3")
-    by_name = {r.reservation_name: r for r in reservations}
-    assert by_name["res-explicit"].gpu_indices == [3]
-    assert by_name["res-running"].gpu_indices == [0, 2]
-    assert by_name["res-idle"].gpu_indices == [1]
-
-    # node-2 whole_node_only reservation infers whole_node=True and all 3 indices
-    def node2_handler(argv: Sequence[str], _stdin: Optional[str]) -> subprocess.CompletedProcess[str]:
-        if argv[1:3] == ["show", "reservation"]:
-            return _cp(
-                argv,
-                stdout="ReservationName=n2-whole StartTime=2026-12-10T02:00:00 EndTime=2026-12-11T02:00:00 Users=alicex Flags=IGNORE_JOBS CoreCnt=30\n",
-            )
-        return _cp(argv, stdout="")
-
-    n2_adapter = Route2SlurmAdapter(cfg, runner=RecordingRunner(node2_handler), clock=clock)
-    n2_res = n2_adapter.list_reservations("node-2")
-    assert len(n2_res) == 1
-    assert n2_res[0].whole_node is True
-    assert n2_res[0].gpu_indices == [0, 1, 2]
 
 
 def test_route2_slurm_write_methods_via_local_runner_and_remote_node_agent(
@@ -474,28 +428,6 @@ def _exercise_all_write_methods(
     adapter.cancel_job("node-1", "5501")
     assert any(Path(a[0]).name == "scancel" and a[1] == "5501" for a in captured_argvs)
 
-    # Reservation create & delete
-    res = RawSlurmReservation(
-        reservation_name="sprint-cvpr",
-        node_id="node-1",
-        local_usernames=["alice_w1", "bob"],
-        gpu_count=1,
-        whole_node=False,
-        start_time=INITIAL_NOW,
-        end_time=INITIAL_NOW + timedelta(hours=24),
-        reason="Paper deadline",
-    )
-    created = adapter.create_reservation(res)
-    assert created.gpu_indices == [0]
-    assert "IGNORE_JOBS" in created.flags
-    assert any(
-        "create" in a and "Flags=IGNORE_JOBS" in a and "TRES=gres/gpu=1" in a
-        for a in captured_argvs
-    )
-
-    adapter.delete_reservation("node-1", "sprint-cvpr")
-    assert any("delete" in a and "ReservationName=sprint-cvpr" in a for a in captured_argvs)
-
     # Drain & Resume
     adapter.drain_node("node-1", "Fan check\nline2")
     assert any(
@@ -530,8 +462,6 @@ def test_route2_slurm_strict_input_validation_and_error_handling(
         adapter.update_job_walltime("node-1", "101", 0)
     with pytest.raises(AdapterError):
         adapter.cancel_job("node-1", "not-a-job")
-    with pytest.raises(AdapterError):
-        adapter.delete_reservation("node-1", "bad res!")
     with pytest.raises(AdapterError):
         adapter.drain_node("node-1", "   ")
     with pytest.raises(AdapterError):
@@ -1990,32 +1920,10 @@ def test_route2_sinfo_deduplicates_multi_partition_single_node() -> None:
     assert node.cpus_total == 28
 
 
-def test_format_reservation_time_args_immediate_and_future() -> None:
-    from labrack.node_agent import format_reservation_time_args
-
-    now = datetime(2026, 12, 15, 2, 16, 0, tzinfo=timezone.utc)
-    # Immediate (start <= now + 5s) uses StartTime=now + Duration=<minutes>
-    assert format_reservation_time_args(
-        now, now + timedelta(hours=168), now=now
-    ) == ["StartTime=now", "Duration=10080"]
-    assert format_reservation_time_args(
-        now - timedelta(minutes=30), now + timedelta(hours=24), now=now
-    ) == ["StartTime=now", "Duration=1470"]
-
-    # Future reservation formats in host local timezone for scontrol
-    future_start = now + timedelta(hours=2)
-    future_end = future_start + timedelta(hours=4)
-    assert format_reservation_time_args(future_start, future_end, now=now) == [
-        f"StartTime={future_start.astimezone().strftime('%Y-%m-%dT%H:%M:%S')}",
-        f"EndTime={future_end.astimezone().strftime('%Y-%m-%dT%H:%M:%S')}",
-    ]
-
-
 def test_slurm_local_timestamps_in_shanghai(monkeypatch):
     import time
     from labrack.adapters.slurm_route2 import _parse_slurm_datetime
     from labrack.services.fairshare import _format_wait_age
-    from labrack.services.fleet import FleetService
 
     if not hasattr(time, "tzset"):
         pytest.skip("requires POSIX tzset")
@@ -2024,12 +1932,6 @@ def test_slurm_local_timestamps_in_shanghai(monkeypatch):
     try:
         now = datetime(2026, 12, 10, 4, 0, tzinfo=timezone.utc)
         adapter = Route2SlurmAdapter(_route2_config(), clock=lambda: now)
-        node = _route2_config().get_node("node-1")
-        reservation = adapter._parse_reservation_line(node, "ReservationName=active StartTime=2026-12-10T11:00:00 EndTime=2026-12-10T13:00:00 Users=alice Flags=IGNORE_JOBS TRES=gres/gpu=1")
-        assert reservation.start_time == datetime(2026, 12, 10, 3, 0, tzinfo=timezone.utc)
-        assert reservation.end_time == datetime(2026, 12, 10, 5, 0, tzinfo=timezone.utc)
-        assert reservation.start_time <= now < reservation.end_time
-        assert FleetService._build_upcoming_reservations(None, [reservation], now) == []
         job = adapter._parse_squeue_line("node-1", "1001|alice|main|normal|RUNNING|None|2|4G|01:00:00|00:30:00|2026-12-10T11:00:00|2026-12-10T11:10:00|0|1000|(null)")
         assert job.submitted_at == datetime(2026, 12, 10, 3, 0, tzinfo=timezone.utc)
         assert job.started_at == datetime(2026, 12, 10, 3, 10, tzinfo=timezone.utc)
@@ -2074,44 +1976,6 @@ def test_route2_sinfo_preserves_maintenance_state(raw_state):
 
     adapter = Route2SlurmAdapter(_route2_config(), runner=RecordingRunner(handler))
     assert adapter.get_node("node-1").slurm_state == raw_state.lower()
-
-
-def test_route2_maint_reservation_without_gpu_tres_parses_as_whole_node():
-    config = _route2_config()
-    node_cfg = config.get_node("node-3")
-    assert node_cfg is not None and node_cfg.gpu_count == 4
-
-    def handler(argv, _stdin):
-        if Path(argv[0]).name == "scontrol" and argv[1:3] == ["show", "reservation"]:
-            return _cp(
-                argv,
-                stdout=(
-                    "ReservationName=maint-window "
-                    "StartTime=2026-12-10T02:00:00 EndTime=2026-12-11T02:00:00 "
-                    "Users=root Flags=MAINT,IGNORE_JOBS,SPEC_NODES TRES=cpu=48 "
-                    "Comment=PlannedMaintenance\n"
-                ),
-            )
-        return _cp(argv, stdout="")
-
-    adapter = Route2SlurmAdapter(config, runner=RecordingRunner(handler))
-    reservations = adapter.list_reservations("node-3")
-    assert len(reservations) == 1
-    res = reservations[0]
-    assert res.whole_node is True
-    assert res.gpu_count == node_cfg.gpu_count
-    assert res.gpu_indices == list(range(node_cfg.gpu_count))
-
-    # Explicit GPU TRES on a MAINT reservation still respects partial-GPU scope.
-    partial = adapter._parse_reservation_line(
-        node_cfg,
-        "ReservationName=maint-gpu0 StartTime=2026-12-10T02:00:00 EndTime=2026-12-11T02:00:00 "
-        "Users=root Flags=MAINT,IGNORE_JOBS TRES=gres/gpu=1(IDX:0)",
-    )
-    assert partial is not None
-    assert partial.whole_node is False
-    assert partial.gpu_count == 1
-    assert partial.gpu_indices == [0]
 
 
 @pytest.mark.parametrize("gpus", [1, 2])

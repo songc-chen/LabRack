@@ -118,10 +118,6 @@ export function HostResourcesCard({
   const [legendExpanded, setLegendExpanded] = useState(false);
 
   const isOnline = node.health === "online";
-  const hasWholeNodeReservation = useMemo(
-    () => node.active_reservations.some((r) => r.whole_node),
-    [node.active_reservations],
-  );
 
   // Resolve totals safely (compatible with both new top-level D-010 fields and host_resources fallback)
   const totalCores = Math.max(
@@ -320,6 +316,56 @@ export function HostResourcesCard({
   const hoveredColor = hoveredJob ? jobColors.get(hoveredJob.job_id) ?? null : null;
 
   const hasSpotlight = Boolean(hoveredJob);
+  const isSharedRamMode = Boolean(
+    node.gpu_shared_ram_mode || node.host_resources.gpu_shared_ram_mode,
+  );
+  const sharedPoolMaxGb =
+    typeof node.host_resources.shared_pool_mem_max_gb === "number" &&
+    node.host_resources.shared_pool_mem_max_gb > 0
+      ? node.host_resources.shared_pool_mem_max_gb
+      : null;
+  const sharedPoolHighGb =
+    typeof node.host_resources.shared_pool_mem_high_gb === "number" &&
+    node.host_resources.shared_pool_mem_high_gb > 0
+      ? node.host_resources.shared_pool_mem_high_gb
+      : null;
+  const sharedPoolLiveGb =
+    typeof node.host_resources.shared_pool_mem_live_gb === "number" &&
+    node.host_resources.shared_pool_mem_live_gb >= 0
+      ? node.host_resources.shared_pool_mem_live_gb
+      : null;
+  const hasValidSharedPoolTelemetry =
+    isOnline && sharedPoolMaxGb !== null && sharedPoolLiveGb !== null;
+  const sharedPoolJobsLiveSum = useMemo(
+    () =>
+      runningJobs.reduce(
+        (sum, j) =>
+          sum +
+          (typeof j.mem_observed_used_gb === "number" && j.mem_observed_used_gb > 0
+            ? j.mem_observed_used_gb
+            : 0),
+        0,
+      ),
+    [runningJobs],
+  );
+  const sharedPoolOtherGb =
+    hasValidSharedPoolTelemetry && sharedPoolLiveGb !== null
+      ? Math.max(0, sharedPoolLiveGb - sharedPoolJobsLiveSum)
+      : 0;
+  const sharedPoolFreeGb =
+    hasValidSharedPoolTelemetry &&
+    sharedPoolMaxGb !== null &&
+    sharedPoolLiveGb !== null
+      ? Math.max(0, sharedPoolMaxGb - sharedPoolLiveGb)
+      : null;
+  const sharedPoolThrottlePct =
+    hasValidSharedPoolTelemetry &&
+    sharedPoolMaxGb !== null &&
+    sharedPoolHighGb !== null &&
+    sharedPoolHighGb < sharedPoolMaxGb
+      ? Math.min(100, Math.max(0, (sharedPoolHighGb / sharedPoolMaxGb) * 100))
+      : null;
+
   const memDenominator = Math.max(
     1,
     totalMemGb || osReservedMemGb + allocatableMemGb,
@@ -361,11 +407,6 @@ export function HostResourcesCard({
           <h3 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
             {dict.hostResourcesTitle}
           </h3>
-          {hasWholeNodeReservation && (
-            <Pill tone="purple" size="sm">
-              {dict.hostWholeNodeReservationPill}
-            </Pill>
-          )}
         </div>
         <span className="text-[12px] text-text-tertiary tabular-nums whitespace-nowrap">
           {dict.hostObservedMemLabel(hostObservedMemGb)}
@@ -549,22 +590,32 @@ export function HostResourcesCard({
           ))}
       </div>
 
-      {/* 2. Job-Segmented Memory Bar (macOS Storage style, Enforceable Limits only) */}
+      {/* 2. Job-Segmented Memory Bar (Shared Pool live usage on CR_Core, or Enforceable Limits on CR_Core_Memory) */}
       <div className="flex flex-col gap-2">
         <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
           <span className="text-[12.5px] font-semibold text-foreground">
-            {dict.hostMemAllocationTitle}
+            {isSharedRamMode ? dict.hostSharedPoolTitle : dict.hostMemAllocationTitle}
           </span>
           <div className="flex flex-wrap items-baseline justify-end gap-x-3 gap-y-0.5 text-[12px] tabular-nums">
             <span className="text-text-secondary whitespace-nowrap">
-              {isOnline
-                ? dict.hostAllocatedMemSummary(
-                    Math.round(allocatedMemSum),
-                    Math.round(allocatableMemGb),
-                    Math.round(freeMemGb),
-                    Math.round(osReservedMemGb),
-                  )
-                : `— / ${Math.round(allocatableMemGb)} GB`}
+              {isSharedRamMode
+                ? hasValidSharedPoolTelemetry && sharedPoolMaxGb !== null
+                  ? dict.hostSharedPoolSummary(
+                      sharedPoolLiveGb,
+                      sharedPoolHighGb,
+                      sharedPoolMaxGb,
+                    )
+                  : node.health === "stale"
+                    ? dict.hostSharedPoolStale
+                    : dict.hostSharedPoolUnavailable
+                : isOnline
+                  ? dict.hostAllocatedMemSummary(
+                      Math.round(allocatedMemSum),
+                      Math.round(allocatableMemGb),
+                      Math.round(freeMemGb),
+                      Math.round(osReservedMemGb),
+                    )
+                  : `— / ${Math.round(allocatableMemGb)} GB`}
             </span>
             {hasCpuPoolCap && node.cpu_partition_max_mem_gb !== null && isOnline && (
               <span
@@ -590,111 +641,242 @@ export function HostResourcesCard({
 
         <div
           className={cn(
-            "flex h-4 w-full items-stretch overflow-hidden rounded-[6px] border border-hairline",
-            isOnline ? "bg-[var(--alloc-free-bg)]" : "bg-tone-gray-fill",
+            "relative flex h-4 w-full items-stretch overflow-hidden rounded-[6px] border border-hairline",
+            isSharedRamMode
+              ? hasValidSharedPoolTelemetry
+                ? "bg-[var(--alloc-free-bg)]"
+                : "bg-tone-gray-fill"
+              : isOnline
+                ? "bg-[var(--alloc-free-bg)]"
+                : "bg-tone-gray-fill",
           )}
           onMouseLeave={() => onHoverJob(null)}
         >
-          {isOnline && (
-            <>
-              {osReservedMemGb > 0 && (
-                <div
-                  className={cn(
-                    "alloc-os-hatch h-full shrink-0 border-r border-surface transition-opacity duration-150",
-                    hasSpotlight && "opacity-55",
-                  )}
-                  style={{ width: `${Math.min(100, osMemPct)}%` }}
-                  title={`${dict.hostOsReservedLabel}: ${formatGbCompact(osReservedMemGb)} GB`}
-                />
-              )}
+          {isSharedRamMode ? (
+            hasValidSharedPoolTelemetry && sharedPoolMaxGb !== null ? (
+              <>
+                {gpuRunningJobs.map((job) => {
+                  const liveGb =
+                    typeof job.mem_observed_used_gb === "number" &&
+                    job.mem_observed_used_gb > 0
+                      ? job.mem_observed_used_gb
+                      : 0;
+                  const pct = Math.min(100, (liveGb / sharedPoolMaxGb) * 100);
+                  const color = jobColors.get(job.job_id);
+                  if (!color || liveGb <= 0) return null;
+                  const isActive = hoveredJobId === job.job_id;
+                  const isDimmed = hasSpotlight && !isActive;
 
-              {gpuRunningJobs.map((job) => {
-                const memGb = resolveJobMemLimitGb(job);
-                const pct = (memGb / memDenominator) * 100;
-                const color = jobColors.get(job.job_id);
-                if (!color || memGb <= 0) return null;
-                const isActive = hoveredJobId === job.job_id;
-                const isDimmed = hasSpotlight && !isActive;
+                  return (
+                    <button
+                      key={`shared-mem-${job.job_id}`}
+                      type="button"
+                      aria-label={`#${job.job_id} ${job.owner.display_name} ${formatGbCompact(liveGb)} GB`}
+                      title={`#${job.job_id} ${job.owner.display_name}: ${formatGbCompact(liveGb)} GB`}
+                      className={cn(
+                        "h-full border-0 border-r border-surface p-0 transition-opacity duration-150 focus-visible:z-10",
+                        isCompact ? "min-w-[4px]" : "min-w-[6px]",
+                        isDimmed && "opacity-24",
+                      )}
+                      style={{
+                        width: `${pct}%`,
+                        backgroundColor: color.tokenVar,
+                        boxShadow: isActive
+                          ? `inset 0 0 0 1.5px var(--bg-surface)`
+                          : undefined,
+                      }}
+                      onMouseEnter={() => onHoverJob(job.job_id)}
+                      onFocus={() => onHoverJob(job.job_id)}
+                      onBlur={() => onHoverJob(null)}
+                      onClick={() =>
+                        onSelect({
+                          kind: "job",
+                          nodeId: node.node_id,
+                          jobId: job.job_id,
+                        })
+                      }
+                    />
+                  );
+                })}
 
-                return (
-                  <button
-                    key={`mem-${job.job_id}`}
-                    type="button"
-                    aria-label={`#${job.job_id} ${job.owner.display_name} ${formatGbCompact(memGb)} GB`}
+                {cpuRunningJobs.map((job) => {
+                  const liveGb =
+                    typeof job.mem_observed_used_gb === "number" &&
+                    job.mem_observed_used_gb > 0
+                      ? job.mem_observed_used_gb
+                      : 0;
+                  const reservedGb = resolveJobMemLimitGb(job);
+                  const pct = Math.min(100, (liveGb / sharedPoolMaxGb) * 100);
+                  const color = jobColors.get(job.job_id);
+                  if (!color || liveGb <= 0) return null;
+                  const isActive = hoveredJobId === job.job_id;
+                  const isDimmed = hasSpotlight && !isActive;
+
+                  return (
+                    <button
+                      key={`shared-mem-${job.job_id}`}
+                      type="button"
+                      aria-label={`#${job.job_id} ${job.owner.display_name} ${formatGbCompact(liveGb)} GB (reserved ${formatGbCompact(reservedGb)} GB)`}
+                      title={`#${job.job_id} ${job.owner.display_name}: ${formatGbCompact(liveGb)} GB live · ${formatGbCompact(reservedGb)} GB reserved`}
+                      className={cn(
+                        "h-full p-0 transition-opacity duration-150 focus-visible:z-10",
+                        isCompact ? "min-w-[4px]" : "min-w-[6px]",
+                        isDimmed && "opacity-24",
+                      )}
+                      style={{
+                        width: `${pct}%`,
+                        border: `1.5px dashed ${color.tokenVar}`,
+                        backgroundColor: `color-mix(in srgb, ${color.tokenVar} ${
+                          isActive
+                            ? "var(--alloc-cpu-mix-hover-pct)"
+                            : "var(--alloc-cpu-mix-pct)"
+                        }, transparent)`,
+                      }}
+                      onMouseEnter={() => onHoverJob(job.job_id)}
+                      onFocus={() => onHoverJob(job.job_id)}
+                      onBlur={() => onHoverJob(null)}
+                      onClick={() =>
+                        onSelect({
+                          kind: "job",
+                          nodeId: node.node_id,
+                          jobId: job.job_id,
+                        })
+                      }
+                    />
+                  );
+                })}
+
+                {sharedPoolOtherGb > 0.05 && (
+                  <div
                     className={cn(
-                      "h-full border-0 border-r border-surface p-0 transition-opacity duration-150 focus-visible:z-10",
-                      isCompact ? "min-w-[4px]" : "min-w-[6px]",
-                      isDimmed && "opacity-24",
+                      "h-full shrink-0 border-r border-surface bg-text-tertiary/30 transition-opacity duration-150",
+                      hasSpotlight && "opacity-45",
                     )}
                     style={{
-                      width: `${pct}%`,
-                      backgroundColor: color.tokenVar,
-                      boxShadow: isActive
-                        ? `inset 0 0 0 1.5px var(--bg-surface)`
-                        : undefined,
+                      width: `${Math.min(100, (sharedPoolOtherGb / sharedPoolMaxGb) * 100)}%`,
                     }}
-                    onMouseEnter={() => onHoverJob(job.job_id)}
-                    onFocus={() => onHoverJob(job.job_id)}
-                    onBlur={() => onHoverJob(null)}
-                    onClick={() =>
-                      onSelect({
-                        kind: "job",
-                        nodeId: node.node_id,
-                        jobId: job.job_id,
-                      })
-                    }
+                    title={`${dict.hostSharedPoolOtherLabel}: ${formatGbCompact(sharedPoolOtherGb)} GB`}
                   />
-                );
-              })}
+                )}
 
-              {gpuRunningJobs.length > 0 && cpuRunningJobs.length > 0 && (
-                <span
-                  className="h-full w-[2px] shrink-0 bg-surface"
-                  aria-hidden="true"
-                />
-              )}
-
-              {cpuRunningJobs.map((job) => {
-                const memGb = resolveJobMemLimitGb(job);
-                const pct = (memGb / memDenominator) * 100;
-                const color = jobColors.get(job.job_id);
-                if (!color || memGb <= 0) return null;
-                const isActive = hoveredJobId === job.job_id;
-                const isDimmed = hasSpotlight && !isActive;
-
-                return (
-                  <button
-                    key={`mem-${job.job_id}`}
-                    type="button"
-                    aria-label={`#${job.job_id} ${job.owner.display_name} ${formatGbCompact(memGb)} GB`}
+                {sharedPoolThrottlePct !== null && sharedPoolHighGb !== null && (
+                  <div
+                    className="pointer-events-none absolute top-0 bottom-0 z-10 w-[2px] bg-tone-amber-solid"
+                    style={{ left: `${sharedPoolThrottlePct}%` }}
+                    title={dict.hostSharedPoolThrottleMarker(sharedPoolHighGb)}
+                    aria-label={dict.hostSharedPoolThrottleMarker(sharedPoolHighGb)}
+                  />
+                )}
+              </>
+            ) : (
+              <div className="flex h-full w-full items-center justify-center text-[10.5px] font-medium text-text-tertiary">
+                {node.health === "stale"
+                  ? dict.hostSharedPoolStale
+                  : dict.hostSharedPoolUnavailable}
+              </div>
+            )
+          ) : (
+            isOnline && (
+              <>
+                {osReservedMemGb > 0 && (
+                  <div
                     className={cn(
-                      "h-full p-0 transition-opacity duration-150 focus-visible:z-10",
-                      isCompact ? "min-w-[4px]" : "min-w-[6px]",
-                      isDimmed && "opacity-24",
+                      "alloc-os-hatch h-full shrink-0 border-r border-surface transition-opacity duration-150",
+                      hasSpotlight && "opacity-55",
                     )}
-                    style={{
-                      width: `${pct}%`,
-                      border: `1.5px solid ${color.tokenVar}`,
-                      backgroundColor: `color-mix(in srgb, ${color.tokenVar} ${
-                        isActive
-                          ? "var(--alloc-cpu-mix-hover-pct)"
-                          : "var(--alloc-cpu-mix-pct)"
-                      }, transparent)`,
-                    }}
-                    onMouseEnter={() => onHoverJob(job.job_id)}
-                    onFocus={() => onHoverJob(job.job_id)}
-                    onBlur={() => onHoverJob(null)}
-                    onClick={() =>
-                      onSelect({
-                        kind: "job",
-                        nodeId: node.node_id,
-                        jobId: job.job_id,
-                      })
-                    }
+                    style={{ width: `${Math.min(100, osMemPct)}%` }}
+                    title={`${dict.hostOsReservedLabel}: ${formatGbCompact(osReservedMemGb)} GB`}
                   />
-                );
-              })}
-            </>
+                )}
+
+                {gpuRunningJobs.map((job) => {
+                  const memGb = resolveJobMemLimitGb(job);
+                  const pct = (memGb / memDenominator) * 100;
+                  const color = jobColors.get(job.job_id);
+                  if (!color || memGb <= 0) return null;
+                  const isActive = hoveredJobId === job.job_id;
+                  const isDimmed = hasSpotlight && !isActive;
+
+                  return (
+                    <button
+                      key={`mem-${job.job_id}`}
+                      type="button"
+                      aria-label={`#${job.job_id} ${job.owner.display_name} ${formatGbCompact(memGb)} GB`}
+                      className={cn(
+                        "h-full border-0 border-r border-surface p-0 transition-opacity duration-150 focus-visible:z-10",
+                        isCompact ? "min-w-[4px]" : "min-w-[6px]",
+                        isDimmed && "opacity-24",
+                      )}
+                      style={{
+                        width: `${pct}%`,
+                        backgroundColor: color.tokenVar,
+                        boxShadow: isActive
+                          ? `inset 0 0 0 1.5px var(--bg-surface)`
+                          : undefined,
+                      }}
+                      onMouseEnter={() => onHoverJob(job.job_id)}
+                      onFocus={() => onHoverJob(job.job_id)}
+                      onBlur={() => onHoverJob(null)}
+                      onClick={() =>
+                        onSelect({
+                          kind: "job",
+                          nodeId: node.node_id,
+                          jobId: job.job_id,
+                        })
+                      }
+                    />
+                  );
+                })}
+
+                {gpuRunningJobs.length > 0 && cpuRunningJobs.length > 0 && (
+                  <span
+                    className="h-full w-[2px] shrink-0 bg-surface"
+                    aria-hidden="true"
+                  />
+                )}
+
+                {cpuRunningJobs.map((job) => {
+                  const memGb = resolveJobMemLimitGb(job);
+                  const pct = (memGb / memDenominator) * 100;
+                  const color = jobColors.get(job.job_id);
+                  if (!color || memGb <= 0) return null;
+                  const isActive = hoveredJobId === job.job_id;
+                  const isDimmed = hasSpotlight && !isActive;
+
+                  return (
+                    <button
+                      key={`mem-${job.job_id}`}
+                      type="button"
+                      aria-label={`#${job.job_id} ${job.owner.display_name} ${formatGbCompact(memGb)} GB`}
+                      className={cn(
+                        "h-full p-0 transition-opacity duration-150 focus-visible:z-10",
+                        isCompact ? "min-w-[4px]" : "min-w-[6px]",
+                        isDimmed && "opacity-24",
+                      )}
+                      style={{
+                        width: `${pct}%`,
+                        border: `1.5px solid ${color.tokenVar}`,
+                        backgroundColor: `color-mix(in srgb, ${color.tokenVar} ${
+                          isActive
+                            ? "var(--alloc-cpu-mix-hover-pct)"
+                            : "var(--alloc-cpu-mix-pct)"
+                        }, transparent)`,
+                      }}
+                      onMouseEnter={() => onHoverJob(job.job_id)}
+                      onFocus={() => onHoverJob(job.job_id)}
+                      onBlur={() => onHoverJob(null)}
+                      onClick={() =>
+                        onSelect({
+                          kind: "job",
+                          nodeId: node.node_id,
+                          jobId: job.job_id,
+                        })
+                      }
+                    />
+                  );
+                })}
+              </>
+            )
           )}
         </div>
       </div>
@@ -820,7 +1002,12 @@ export function HostResourcesCard({
                     {roleLabel}
                   </span>
                   <span className="text-text-secondary tabular-nums whitespace-nowrap">
-                    {resolveJobCpuLimit(job)}c · {formatGbCompact(resolveJobMemLimitGb(job))} GB
+                    {resolveJobCpuLimit(job)}c ·{" "}
+                    {isSharedRamMode
+                      ? typeof job.mem_observed_used_gb === "number"
+                        ? `${formatGbCompact(job.mem_observed_used_gb)} GB`
+                        : "—"
+                      : `${formatGbCompact(resolveJobMemLimitGb(job))} GB`}
                   </span>
                 </button>
               );
@@ -865,11 +1052,29 @@ export function HostResourcesCard({
               </span>
             )}
 
+            {isSharedRamMode && hasValidSharedPoolTelemetry && sharedPoolOtherGb > 0.05 && (
+              <span className="inline-flex items-center gap-1.5 rounded-[9px] border border-hairline bg-surface px-2.5 py-1.5 text-[12px] text-text-secondary tabular-nums">
+                <span
+                  className="inline-block size-2.5 shrink-0 rounded-[2.5px] bg-text-tertiary/35"
+                  aria-hidden="true"
+                />
+                <span>{dict.hostSharedPoolOtherLabel}</span>
+                <span className="text-text-tertiary whitespace-nowrap">
+                  {formatGbCompact(sharedPoolOtherGb)} GB
+                </span>
+              </span>
+            )}
+
             <span className="inline-flex items-center gap-1.5 rounded-[9px] border border-hairline bg-surface px-2.5 py-1.5 text-[12px] text-text-secondary tabular-nums">
               <Swatch kind="free" />
               <span>{dict.hostFreeLabel}</span>
               <span className="text-text-tertiary whitespace-nowrap">
-                {freeCpus}c · {formatGbCompact(freeMemGb)} GB
+                {freeCpus}c ·{" "}
+                {isSharedRamMode
+                  ? sharedPoolFreeGb !== null
+                    ? `${formatGbCompact(sharedPoolFreeGb)} GB`
+                    : "—"
+                  : `${formatGbCompact(freeMemGb)} GB`}
               </span>
             </span>
 

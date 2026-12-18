@@ -23,7 +23,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.services.patrol import PatrolService
 from labrack.store import OperationalStore
@@ -94,7 +93,6 @@ def _build_m6_harness(
     *,
     extra_users: Optional[List[UserIdentityConfig]] = None,
     jobs: Optional[List[RawSlurmJob]] = None,
-    reservations: Optional[List[RawSlurmReservation]] = None,
 ):
     clock = MutableClock()
     config: HelperConfig = load_config(EXAMPLE_CONFIG_PATH)
@@ -160,7 +158,6 @@ def _build_m6_harness(
             ),
         ],
         jobs=all_jobs,
-        reservations=list(reservations or []),
         allow_all_paths=True,
         clock=clock,
     )
@@ -254,166 +251,6 @@ def _refresh_telemetry(
 # ---------------------------------------------------------------------------
 
 
-def test_reservation_request_bounds_collaborators_and_whole_node_only() -> None:
-    extra_dave = UserIdentityConfig(
-        user_id="dave",
-        display_name="Dave",
-        aliases={"node-1": "dave_w1"},  # intentionally NOT mapped on node-3
-        is_admin=False,
-    )
-    client, _, _, _, _, _, clock = _build_m6_harness(extra_users=[extra_dave])
-    client.app.state.config.get_node("node-2").reservation_scope = "whole_node_only"
-
-    alice_cli = _mint_token(client, clock, node_id="node-3", local_username="alice")
-    bob_cli = _mint_token(client, clock, node_id="node-3", local_username="bob")
-
-    # Unauthenticated request -> 401
-    unauth = client.post(
-        "/api/v1/requests/reservations",
-        json={"node_id": "node-3", "gpu_count": 1, "duration_hours": 4, "reason": "Sprint"},
-    )
-    assert unauth.status_code == 401
-
-    # Reject permanent / unbounded / zero / negative / >7d (>168h) requests
-    for bad_payload in [
-        {"node_id": "node-3", "gpu_count": 1, "permanent": True, "duration_hours": 24, "reason": "Perm"},
-        {"node_id": "node-3", "gpu_count": 1, "duration_hours": None, "reason": "No duration"},
-        {"node_id": "node-3", "gpu_count": 1, "duration_hours": 0, "reason": "Zero hours"},
-        {"node_id": "node-3", "gpu_count": 1, "duration_hours": -4, "reason": "Negative hours"},
-        {"node_id": "node-3", "gpu_count": 1, "duration_hours": 169, "reason": "Over 7 days"},
-        {"node_id": "node-3", "gpu_count": 1, "duration_hours": 4, "reason": "   "},
-        {
-            "node_id": "node-3",
-            "gpu_count": 1,
-            "start_time": (INITIAL_NOW - timedelta(hours=10)).isoformat(),
-            "duration_hours": 4,
-            "reason": "Past end time",
-        },
-    ]:
-        resp = client.post(
-            "/api/v1/requests/reservations",
-            headers=_auth(bob_cli),
-            json=bad_payload,
-        )
-        assert resp.status_code in (400, 422), f"Expected rejection for {bad_payload}: {resp.text}"
-
-    # Reject > 3 collaborators (requester bob + alice, carol, dave = 4)
-    too_many = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(bob_cli),
-        json={
-            "node_id": "node-1",
-            "gpu_count": 1,
-            "collaborators": ["alice", "carol", "dave"],
-            "duration_hours": 8,
-            "reason": "Four people",
-        },
-    )
-    assert too_many.status_code == 400
-
-    # Reject unconfigured canonical user
-    unknown_collab = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(bob_cli),
-        json={
-            "node_id": "node-3",
-            "gpu_count": 1,
-            "collaborators": ["ghost_user"],
-            "duration_hours": 8,
-            "reason": "Unknown user",
-        },
-    )
-    assert unknown_collab.status_code == 400
-
-    # Reject collaborator without a mapped local account on target node (dave only on node-1)
-    unmapped_on_node = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(bob_cli),
-        json={
-            "node_id": "node-3",
-            "gpu_count": 1,
-            "collaborators": ["dave"],
-            "duration_hours": 8,
-            "reason": "Cross-node unmapped",
-        },
-    )
-    assert unmapped_on_node.status_code == 400
-
-    # node-2 (Slurm 19.05 whole_node_only) rejects partial-GPU requests with priority QOS guidance
-    partial_n2 = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(bob_cli),
-        json={
-            "node_id": "node-2",
-            "gpu_count": 1,
-            "whole_node": False,
-            "duration_hours": 12,
-            "reason": "Need 1 GPU on node-2",
-        },
-    )
-    assert partial_n2.status_code == 400
-    detail = partial_n2.json()["detail"].lower()
-    assert "whole" in detail and "priority" in detail
-
-    # node-2 allows whole_node=True and forces full node GPU count (3 GPUs)
-    whole_n2 = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(bob_cli),
-        json={
-            "node_id": "node-2",
-            "gpu_count": 1,
-            "whole_node": True,
-            "collaborators": ["alice", "carol"],
-            "duration_hours": 168,  # exact 7-day boundary allowed
-            "reason": "ICML camera-ready whole-node sprint",
-        },
-    )
-    assert whole_n2.status_code == 200, whole_n2.text
-    data_n2 = whole_n2.json()
-    assert data_n2["kind"] == "reservation"
-    assert data_n2["whole_node"] is True
-    assert data_n2["gpu_count"] == 3
-    assert data_n2["duration_hours"] == 168
-    assert data_n2["collaborators"] == ["bob", "alice", "carol"]
-    assert data_n2["status"] == "pending"
-
-    # Single collaborator (requester only, deduplicated if repeated)
-    single_n3 = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(bob_cli),
-        json={
-            "node_id": "node-3",
-            "gpu_count": 2,
-            "whole_node": False,
-            "collaborators": ["bob"],
-            "duration_hours": 24,
-            "reason": "Solo ablation",
-        },
-    )
-    assert single_n3.status_code == 200, single_n3.text
-    assert single_n3.json()["collaborators"] == ["bob"]
-
-    # Over GPU count on node-1 (2 GPUs) rejected
-    over_gpu = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(bob_cli),
-        json={
-            "node_id": "node-1",
-            "gpu_count": 3,
-            "whole_node": False,
-            "duration_hours": 4,
-            "reason": "Too many GPUs",
-        },
-    )
-    assert over_gpu.status_code == 400
-
-    # Admin receives 1-to-1 private inbox notification for each submitted request
-    admin_inbox = client.get("/api/v1/inbox", headers=_auth(alice_cli))
-    assert admin_inbox.status_code == 200
-    admin_msgs = admin_inbox.json()["messages"]
-    assert len([m for m in admin_msgs if m["category"] == "admin_request"]) >= 2
-
-
 # ---------------------------------------------------------------------------
 # 2. Strict Admin-Only & Non-Agent Authorization Gating
 # ---------------------------------------------------------------------------
@@ -444,28 +281,28 @@ def test_admin_endpoints_reject_non_admins_and_admin_agent_tokens_with_403() -> 
     alice_agent = _mint_token(client, clock, node_id="node-1", local_username="alice_w1", scope="agent")
     bob_cli = _mint_token(client, clock, node_id="node-1", local_username="bob", scope="cli")
 
-    # Bob creates a pending reservation request
+    # Bob creates a pending walltime request for his running job #101
     req_resp = client.post(
-        "/api/v1/requests/reservations",
+        "/api/v1/requests/priority",
         headers=_auth(bob_cli),
         json={
             "node_id": "node-1",
-            "gpu_count": 1,
-            "duration_hours": 6,
+            "job_id": "101",
+            "requested_walltime_minutes": 1440,
             "reason": "Test gating",
         },
     )
-    assert req_resp.status_code == 200
+    assert req_resp.status_code == 200, req_resp.text
     request_id = req_resp.json()["request_id"]
 
     # Admin's own agent-scoped token must ALSO be rejected on /requests/* and /admin/*
     agent_req = client.post(
-        "/api/v1/requests/reservations",
+        "/api/v1/requests/priority",
         headers=_auth(alice_agent),
         json={
             "node_id": "node-1",
-            "gpu_count": 1,
-            "duration_hours": 6,
+            "job_id": "101",
+            "requested_walltime_minutes": 1440,
             "reason": "Agent attempt",
         },
     )
@@ -504,7 +341,7 @@ def test_admin_endpoints_reject_non_admins_and_admin_agent_tokens_with_403() -> 
 # ---------------------------------------------------------------------------
 
 
-def test_admin_inbox_drain_preview_and_non_preemptive_partial_gpu_approval() -> None:
+def test_admin_inbox_drain_preview_privacy_and_estimation() -> None:
     running_job = RawSlurmJob(
         job_id="301",
         node_id="node-3",
@@ -522,190 +359,19 @@ def test_admin_inbox_drain_preview_and_non_preemptive_partial_gpu_approval() -> 
         command="python secret_train.py --token xyz",
         work_dir="/home/bob/secret_repo",
     )
-    future_res = RawSlurmReservation(
-        reservation_name="scheduled-next-week",
-        node_id="node-3",
-        local_usernames=["alice"],
-        gpu_count=1,
-        gpu_indices=[3],
-        whole_node=False,
-        start_time=INITIAL_NOW + timedelta(days=3),
-        end_time=INITIAL_NOW + timedelta(days=4),
-        flags=["IGNORE_JOBS"],
-        reason="Planned maintenance benchmark",
-    )
-    client, _, slurm, _, _, _, clock = _build_m6_harness(
-        jobs=[running_job],
-        reservations=[future_res],
-    )
-
+    client, _, _, _, _, _, clock = _build_m6_harness(jobs=[running_job])
     alice_cli = _mint_token(client, clock, node_id="node-3", local_username="alice")
-    bob_cli = _mint_token(client, clock, node_id="node-3", local_username="bob")
-    carol_cli = _mint_token(client, clock, node_id="node-3", local_username="carol_c")
 
-    # Bob requests 2 GPUs on node-3 with Carol as collaborator
-    req1 = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(bob_cli),
-        json={
-            "node_id": "node-3",
-            "gpu_count": 2,
-            "whole_node": False,
-            "collaborators": ["carol"],
-            "duration_hours": 12,
-            "reason": "Paper rebuttal experiments",
-        },
-    )
-    assert req1.status_code == 200
-    req1_id = req1.json()["request_id"]
-
-    # Admin inspects inbox & live drain preview
     inbox_resp = client.get("/api/v1/admin/inbox", headers=_auth(alice_cli))
     assert inbox_resp.status_code == 200
     inbox_data = inbox_resp.json()
-    assert inbox_data["pending_count"] == 1
-    assert len(inbox_data["requests"]) == 1
     n3_preview = next(p for p in inbox_data["drain_previews"] if p["node_id"] == "node-3")
     assert n3_preview["gpu_count"] == 4
     assert len(n3_preview["running_jobs"]) == 1
     assert n3_preview["running_jobs"][0]["job_id"] == "301"
-    # Remaining time is 240m (started 1h ago, 300m limit)
     assert n3_preview["estimated_drain_minutes"] == 240
-    assert len(n3_preview["upcoming_reservations"]) == 1
-    assert n3_preview["upcoming_reservations"][0]["reservation_name"] == "scheduled-next-week"
-    # Privacy check: never leak private command/work_dir in drain preview
     assert "secret_train.py" not in inbox_resp.text
     assert "/home/bob/secret_repo" not in inbox_resp.text
-
-    # Admin approves req1 -> assigns deterministic non-overlapping idle gpu_indices [1, 2]
-    app1 = client.post(
-        f"/api/v1/admin/requests/{req1_id}/approve",
-        headers=_auth(alice_cli),
-        json={"note": "Approved for rebuttal"},
-    )
-    assert app1.status_code == 200, app1.text
-    app1_data = app1.json()
-    assert app1_data["status"] == "approved"
-    assert app1_data["reviewed_by"] == "alice"
-    res1_name = app1_data["created_reservation_name"]
-    assert res1_name
-
-    # Native Slurm reservation has Flags=["IGNORE_JOBS"] and running job 301 is NOT preempted
-    slurm_res = {r.reservation_name: r for r in slurm.list_reservations("node-3")}
-    assert res1_name in slurm_res
-    assert "IGNORE_JOBS" in slurm_res[res1_name].flags
-    assert slurm_res[res1_name].gpu_indices == [1, 2]
-    job_301 = slurm.get_job("node-3", "301")
-    assert job_301 is not None
-    assert job_301.raw_state == "RUNNING"
-
-    # FleetService / GET /nodes/node-3 stays healthy (not "unknown") and reflects reserved GPUs
-    node_view = client.get("/api/v1/nodes/node-3")
-    assert node_view.status_code == 200
-    n3_json = node_view.json()
-    assert n3_json["health"] == "online"
-    assert n3_json["reserved_gpu_count"] == 2
-    assert n3_json["busy_gpu_count"] == 1
-    assert n3_json["free_gpu_count"] == 1
-    assert n3_json["unavailable_gpu_count"] == 0
-    assert any(
-        r["reservation_name"] == res1_name
-        and r["non_preemptive"] is True
-        and r["gpu_indices"] == [1, 2]
-        for r in n3_json["active_reservations"]
-    )
-
-    # Re-approving same request returns 409 Conflict
-    dup_approve = client.post(
-        f"/api/v1/admin/requests/{req1_id}/approve",
-        headers=_auth(alice_cli),
-        json={},
-    )
-    assert dup_approve.status_code == 409
-
-    # Bob & Carol (collaborators) both received 1-to-1 approval notifications
-    bob_inbox = client.get("/api/v1/inbox", headers=_auth(bob_cli)).json()["messages"]
-    carol_inbox = client.get("/api/v1/inbox", headers=_auth(carol_cli)).json()["messages"]
-    assert any(
-        m["category"] == "admin_decision"
-        and m["action_payload"].get("reservation_name") == res1_name
-        for m in bob_inbox
-    )
-    assert any(
-        m["category"] == "admin_decision"
-        and m["action_payload"].get("reservation_name") == res1_name
-        for m in carol_inbox
-    )
-
-    # Second overlapping partial request for 2 GPUs fits remaining [0, 3] (non-overlapping!)
-    req2 = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(alice_cli),
-        json={
-            "node_id": "node-3",
-            "gpu_count": 2,
-            "whole_node": False,
-            "duration_hours": 6,
-            "reason": "Second partial sprint",
-        },
-    )
-    assert req2.status_code == 200
-    app2 = client.post(
-        f"/api/v1/admin/requests/{req2.json()['request_id']}/approve",
-        headers=_auth(alice_cli),
-        json={},
-    )
-    assert app2.status_code == 200, app2.text
-    res2_name = app2.json()["created_reservation_name"]
-    slurm_res = {r.reservation_name: r for r in slurm.list_reservations("node-3")}
-    assert set(slurm_res[res2_name].gpu_indices) == {0, 3}
-    # Even though reservation res2 overlaps busy GPU 0, Flags=IGNORE_JOBS keeps job 301 running!
-    assert slurm.get_job("node-3", "301").raw_state == "RUNNING"
-
-    # Third overlapping request for 1 GPU exceeds capacity (4/4 GPUs reserved) -> 409 Conflict
-    req3 = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(carol_cli),
-        json={
-            "node_id": "node-3",
-            "gpu_count": 1,
-            "whole_node": False,
-            "duration_hours": 4,
-            "reason": "Overbooking attempt",
-        },
-    )
-    assert req3.status_code == 200
-    req3_id = req3.json()["request_id"]
-    app3 = client.post(
-        f"/api/v1/admin/requests/{req3_id}/approve",
-        headers=_auth(alice_cli),
-        json={},
-    )
-    assert app3.status_code == 409
-
-    # Whole-node reservation overlapping active partial reservation also returns 409 Conflict
-    req_whole = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(bob_cli),
-        json={
-            "node_id": "node-3",
-            "whole_node": True,
-            "duration_hours": 4,
-            "reason": "Whole-node conflict check",
-        },
-    )
-    assert req_whole.status_code == 200
-    app_whole = client.post(
-        f"/api/v1/admin/requests/{req_whole.json()['request_id']}/approve",
-        headers=_auth(alice_cli),
-        json={},
-    )
-    assert app_whole.status_code == 409
-
-    # Audit log recorded both reservation approvals
-    audit = client.get("/api/v1/admin/audit", headers=_auth(alice_cli)).json()
-    actions = [e["action"] for e in audit["entries"]]
-    assert actions.count("reservation_approved") == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1045,144 +711,6 @@ def test_priority_qos_and_extended_walltime_long_qos_approval_and_decline() -> N
 # ---------------------------------------------------------------------------
 
 
-def test_early_release_authorization_patrol_nudge_acted_and_capacity_restored() -> None:
-    extra_dave = UserIdentityConfig(
-        user_id="dave",
-        display_name="Dave",
-        aliases={"node-3": "dave"},
-        is_admin=False,
-    )
-    client, app, _, telemetry, _, _, clock = _build_m6_harness(extra_users=[extra_dave])
-
-    alice_cli = _mint_token(client, clock, node_id="node-3", local_username="alice")
-    bob_cli = _mint_token(client, clock, node_id="node-3", local_username="bob")
-    carol_cli = _mint_token(client, clock, node_id="node-3", local_username="carol_c")
-    dave_cli = _mint_token(client, clock, node_id="node-3", local_username="dave")
-
-    # Bob & Carol get an approved 2-GPU reservation on node-3
-    req = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(bob_cli),
-        json={
-            "node_id": "node-3",
-            "gpu_count": 2,
-            "collaborators": ["carol"],
-            "duration_hours": 48,
-            "reason": "Multi-day training sprint",
-        },
-    )
-    assert req.status_code == 200
-    app_resp = client.post(
-        f"/api/v1/admin/requests/{req.json()['request_id']}/approve",
-        headers=_auth(alice_cli),
-        json={},
-    )
-    assert app_resp.status_code == 200
-    res_name = app_resp.json()["created_reservation_name"]
-    assert res_name
-
-    # Before release, 2 GPUs are reserved and 2 are free
-    node_before = client.get("/api/v1/nodes/node-3").json()
-    assert node_before["reserved_gpu_count"] == 2
-    assert node_before["free_gpu_count"] == 2
-
-    # Trigger 6h unused reservation nudge via PatrolService
-    patrol: PatrolService = app.state.patrol_service
-    _refresh_telemetry(telemetry, clock)
-    tick1 = patrol.run_tick()
-    assert tick1.notifications_sent == 0
-
-    clock.advance(hours=6, minutes=1)
-    _refresh_telemetry(telemetry, clock)
-    tick2 = patrol.run_tick()
-    assert tick2.alerts_by_category.get("unused_reservation") == 2
-
-    bob_nudge = next(
-        m
-        for m in client.get("/api/v1/inbox", headers=_auth(bob_cli)).json()["messages"]
-        if m["category"] == "unused_reservation"
-    )
-    carol_nudge = next(
-        m
-        for m in client.get("/api/v1/inbox", headers=_auth(carol_cli)).json()["messages"]
-        if m["category"] == "unused_reservation"
-    )
-    assert bob_nudge["status"] == "unread"
-    assert carol_nudge["status"] == "unread"
-
-    # Non-collaborator non-admin (dave) cannot release the reservation -> 403
-    forbid_release = client.delete(
-        f"/api/v1/reservations/node-3/{res_name}",
-        headers=_auth(dave_cli),
-    )
-    assert forbid_release.status_code == 403
-
-    # Collaborator (carol) releases early -> 200
-    release_resp = client.delete(
-        f"/api/v1/reservations/node-3/{res_name}",
-        headers=_auth(carol_cli),
-    )
-    assert release_resp.status_code == 200, release_resp.text
-    rel_data = release_resp.json()
-    assert rel_data["released"] is True
-    assert set(rel_data["acted_notification_ids"]) == {
-        bob_nudge["message_id"],
-        carol_nudge["message_id"],
-    }
-
-    # Both collaborators' unused_reservation inbox cards are marked 'acted'
-    bob_msgs = client.get("/api/v1/inbox", headers=_auth(bob_cli)).json()["messages"]
-    carol_msgs = client.get("/api/v1/inbox", headers=_auth(carol_cli)).json()["messages"]
-    assert next(m for m in bob_msgs if m["message_id"] == bob_nudge["message_id"])["status"] == "acted"
-    assert next(m for m in carol_msgs if m["message_id"] == carol_nudge["message_id"])["status"] == "acted"
-
-    # Collaborators also receive early-release confirmation, Dave does not
-    assert any("released early" in m["title"].lower() for m in bob_msgs)
-    assert any("released early" in m["title"].lower() for m in carol_msgs)
-    assert client.get("/api/v1/inbox", headers=_auth(dave_cli)).json()["messages"] == []
-
-    # GPUs return immediately to shared pool (4 free GPUs)
-    node_after = client.get("/api/v1/nodes/node-3").json()
-    assert node_after["active_reservations"] == []
-    assert node_after["reserved_gpu_count"] == 0
-    assert node_after["free_gpu_count"] == 4
-
-    # Releasing an already-deleted reservation -> 404
-    missing_release = client.delete(
-        f"/api/v1/reservations/node-3/{res_name}",
-        headers=_auth(alice_cli),
-    )
-    assert missing_release.status_code == 404
-
-    # Admin can also early-release a reservation they are not a collaborator on
-    req2 = client.post(
-        "/api/v1/requests/reservations",
-        headers=_auth(bob_cli),
-        json={
-            "node_id": "node-3",
-            "gpu_count": 1,
-            "duration_hours": 8,
-            "reason": "Bob only",
-        },
-    )
-    app2 = client.post(
-        f"/api/v1/admin/requests/{req2.json()['request_id']}/approve",
-        headers=_auth(alice_cli),
-        json={},
-    )
-    res2_name = app2.json()["created_reservation_name"]
-    admin_release = client.delete(
-        f"/api/v1/reservations/node-3/{res2_name}",
-        headers=_auth(alice_cli),
-    )
-    assert admin_release.status_code == 200
-
-    audit = client.get("/api/v1/admin/audit", headers=_auth(alice_cli)).json()
-    release_audits = [e for e in audit["entries"] if e["action"] == "reservation_early_release"]
-    assert len(release_audits) == 2
-    assert {e["actor_user_id"] for e in release_audits} == {"carol", "alice"}
-
-
 # ---------------------------------------------------------------------------
 # 6. Gentle Drain / Resume & Audited Emergency Termination
 # ---------------------------------------------------------------------------
@@ -1350,7 +878,7 @@ def test_dual_route_parity_for_all_m6_admin_and_request_endpoints() -> None:
     alice_cli = _mint_token(client, clock, node_id="node-1", local_username="alice_w1")
     bob_cli = _mint_token(client, clock, node_id="node-1", local_username="bob")
 
-    # Submit via /api/requests/priority and /api/requests/reservations
+    # Submit via /api/requests/priority; retired /api/requests/reservations returns 404
     p_resp = client.post(
         "/api/requests/priority",
         headers=_auth(bob_cli),
@@ -1363,17 +891,18 @@ def test_dual_route_parity_for_all_m6_admin_and_request_endpoints() -> None:
     )
     assert p_resp.status_code == 200
 
-    r_resp = client.post(
-        "/api/requests/reservations",
-        headers=_auth(bob_cli),
-        json={
-            "node_id": "node-3",
-            "gpu_count": 1,
-            "duration_hours": 4,
-            "reason": "Alias route reservation",
-        },
-    )
-    assert r_resp.status_code == 200
+    for prefix in ("/api/v1", "/api"):
+        r_resp = client.post(
+            f"{prefix}/requests/reservations",
+            headers=_auth(bob_cli),
+            json={
+                "node_id": "node-3",
+                "gpu_count": 1,
+                "duration_hours": 4,
+                "reason": "Retired route",
+            },
+        )
+        assert r_resp.status_code == 404
 
     # /api/admin/inbox matches /api/v1/admin/inbox
     inbox_alias = client.get("/api/admin/inbox", headers=_auth(alice_cli))
@@ -1382,31 +911,13 @@ def test_dual_route_parity_for_all_m6_admin_and_request_endpoints() -> None:
     assert inbox_v1.status_code == 200
     assert inbox_alias.json() == inbox_v1.json()
 
-    # Approve reservation via /api/admin/requests/{id}/approve, decline priority via /api/admin/requests/{id}/decline
-    res_req_id = r_resp.json()["request_id"]
     prio_req_id = p_resp.json()["request_id"]
-
-    app_alias = client.post(
-        f"/api/admin/requests/{res_req_id}/approve",
-        headers=_auth(alice_cli),
-        json={},
-    )
-    assert app_alias.status_code == 200
-    res_name = app_alias.json()["created_reservation_name"]
-
     dec_alias = client.post(
         f"/api/admin/requests/{prio_req_id}/decline",
         headers=_auth(alice_cli),
         json={"note": "Not urgent"},
     )
     assert dec_alias.status_code == 200
-
-    # Early release via /api/reservations/{node}/{name}
-    rel_alias = client.delete(
-        f"/api/reservations/node-3/{res_name}",
-        headers=_auth(bob_cli),
-    )
-    assert rel_alias.status_code == 200
 
     # Drain, resume, emergency terminate via /api/admin/*
     assert (
@@ -1439,4 +950,4 @@ def test_dual_route_parity_for_all_m6_admin_and_request_endpoints() -> None:
     assert audit_alias.status_code == 200
     assert audit_v1.status_code == 200
     assert audit_alias.json() == audit_v1.json()
-    assert audit_alias.json()["total"] == 6
+    assert audit_alias.json()["total"] == 4

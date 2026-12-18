@@ -158,6 +158,96 @@ def clear_token(config_dir: Optional[Path] = None) -> None:
                 pass
 
 
+def load_mcp_config(config_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Read dedicated MCP credential metadata (`~/.config/labrack/mcp.json`)."""
+    path = get_config_dir(config_dir) / "mcp.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def load_mcp_token(config_dir: Optional[Path] = None) -> Optional[str]:
+    """Resolve Bearer token for `labrack-mcp` without colliding with human CLI sessions."""
+    env_tok = os.environ.get("LABRACK_TOKEN") or os.environ.get("LABGPU_TOKEN")
+    if env_tok and env_tok.strip():
+        return env_tok.strip()
+
+    mcp_data = load_mcp_config(config_dir)
+    tok = mcp_data.get("token")
+    if isinstance(tok, str) and tok.strip():
+        return tok.strip()
+
+    return load_token(config_dir)
+
+
+def save_mcp_token(
+    token: str,
+    *,
+    base_url: Optional[str] = None,
+    token_id: Optional[str] = None,
+    label: Optional[str] = None,
+    config_dir: Optional[Path] = None,
+) -> Path:
+    """Persist an MCP agent credential into dedicated `mcp.json` (mode 0600 on POSIX)."""
+    target_dir = get_config_dir(config_dir)
+    if not target_dir.exists():
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    else:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    mcp_path = target_dir / "mcp.json"
+    payload: Dict[str, Any] = {"token": token.strip()}
+    if base_url:
+        payload["url"] = base_url.rstrip("/")
+    if token_id:
+        payload["token_id"] = token_id
+    if label:
+        payload["label"] = label
+    mcp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if os.name == "posix":
+        try:
+            os.chmod(mcp_path, 0o600)
+        except OSError:
+            pass
+    return mcp_path
+
+
+def clear_mcp_token(config_dir: Optional[Path] = None) -> bool:
+    """Remove dedicated `mcp.json` if present."""
+    mcp_path = get_config_dir(config_dir) / "mcp.json"
+    if not mcp_path.exists():
+        return False
+    try:
+        mcp_path.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def load_saved_url(config_dir: Optional[Path] = None) -> Optional[str]:
+    """Return the first saved Hub URL from `config.json`, `credentials.json`, or `mcp.json`."""
+    cli_url = load_cli_config(config_dir).get("url")
+    if isinstance(cli_url, str) and cli_url.strip():
+        return cli_url.strip().rstrip("/")
+    target_dir = get_config_dir(config_dir)
+    for filename in ("credentials.json", "mcp.json"):
+        path = target_dir / filename
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            saved = data.get("url")
+            if isinstance(saved, str) and saved.strip():
+                return saved.strip().rstrip("/")
+    return None
+
+
 def fetch_peercred_assertion(
     socket_path: str = DEFAULT_PEERCRED_SOCKET,
     *,
@@ -277,12 +367,11 @@ class LabApiClient:
         timeout: float = 15.0,
         config_dir: Optional[Path] = None,
     ) -> None:
-        cli_cfg = load_cli_config(config_dir)
         resolved_url = (
             base_url
             or os.environ.get("LABRACK_URL")
             or os.environ.get("LABGPU_URL")
-            or cli_cfg.get("url")
+            or load_saved_url(config_dir)
             or DEFAULT_API_URL
         )
         self.base_url = str(resolved_url).rstrip("/")
@@ -446,13 +535,10 @@ class LabApiClient:
     def dismiss_inbox(self, message_id: str) -> Dict[str, Any]:
         return self.request("POST", f"/api/v1/inbox/{message_id}/dismiss")
 
-    # ---- Admin request endpoints (priority / long / reservation) ----
+    # ---- Admin request endpoints (priority / walltime) ----
 
     def submit_priority_request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self.request("POST", "/api/v1/requests/priority", json=payload)
-
-    def submit_reservation_request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return self.request("POST", "/api/v1/requests/reservations", json=payload)
 
     # ---- Queue coordination & Unified Swap Handover endpoints ----
 
@@ -483,3 +569,16 @@ class LabApiClient:
             f"/api/v1/swaps/{swap_id}/respond",
             json=payload,
         )
+
+    # ---- WeChat ClawBot 1-to-1 pairing endpoints ----
+
+    def wechat_pair(self, *, wait: bool = False) -> Dict[str, Any]:
+        return self.request("POST", "/api/v1/wechat/pair", json={"wait": wait})
+
+    def wechat_status(self, *, poll: bool = True) -> Dict[str, Any]:
+        params = None if poll else {"poll": "false"}
+        return self.request("GET", "/api/v1/wechat/status", params=params)
+
+    def wechat_unbind(self, *, user_id: Optional[str] = None) -> Dict[str, Any]:
+        params = {"user_id": user_id} if user_id else None
+        return self.request("DELETE", "/api/v1/wechat/binding", params=params)

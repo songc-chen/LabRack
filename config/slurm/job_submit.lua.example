@@ -1,0 +1,157 @@
+-- Slurm 23.11.10 controller-side job_submit/lua plugin (pure in-memory).
+-- Combines:
+--   1. C2 (Shared host RAM on CR_Core 'main'): rejects explicit --mem, --mem=0,
+--      --mem-per-cpu, --mem-per-gpu (job_desc.mem_per_tres), and direct API
+--      memory requests on GPU jobs.
+--   2. C1 (Interactive allocations): enforces 1 active/pending interactive
+--      allocation per owner across dev and priority QOS tiers using slurm.jobs
+--      plus a lightweight 2-second per-UID in-memory debounce to close Slurm
+--      23.11.10's 1-second time_t _update_jobs_global cache race.
+--
+-- IMPORTANT (Slurm 23.11.10): slurm.ESLURM_INVALID_JOB_SUBMIT is nil in Lua
+-- (which coerces to 0 / SLURM_SUCCESS). Always return slurm.ERROR (-1).
+
+local GPU_PARTITION = "main"
+local DEBOUNCE_SECONDS = 2
+local MAX_SELF_SERVICE_MINUTES = 120
+local MAX_SELF_SERVICE_GPUS = 1
+
+local recent_interactive_admit = {}
+
+local function present(value)
+    return value ~= nil and value ~= ""
+end
+
+local function has_explicit_mem(job_desc)
+    local m_node = job_desc.min_mem_per_node
+    local m_cpu = job_desc.min_mem_per_cpu
+    local m_tres = job_desc.mem_per_tres
+    if m_node ~= nil and m_node ~= slurm.NO_VAL64 then
+        return true
+    end
+    if m_cpu ~= nil and m_cpu ~= slurm.NO_VAL64 then
+        return true
+    end
+    if present(m_tres) then
+        return true
+    end
+    return false
+end
+
+local function parse_gpu_count(tres_str)
+    if not present(tres_str) then
+        return 0
+    end
+    local total = 0
+    for item in tostring(tres_str):gmatch("[^,]+") do
+        local count = item:match("^gres/gpu:(%d+)$")
+            or item:match("^gres/gpu:[^:]+:(%d+)$")
+            or item:match("^gpu:(%d+)$")
+            or item:match("^gpu:[^:]+:(%d+)$")
+        if count then
+            total = total + tonumber(count)
+        elseif item == "gres/gpu" or item == "gpu" then
+            total = total + 1
+        end
+    end
+    return total
+end
+
+local function requested_gpus(job_desc)
+    local n = parse_gpu_count(job_desc.tres_per_job)
+    if n > 0 then return n end
+    n = parse_gpu_count(job_desc.tres_per_node)
+    if n > 0 then return n end
+    return parse_gpu_count(job_desc.tres_per_task)
+end
+
+function slurm_job_submit(job_desc, part_list, submit_uid)
+    local part = present(job_desc.partition) and job_desc.partition or GPU_PARTITION
+
+    -- C2: Reject explicit memory requests (including --mem=0 and --mem-per-gpu)
+    -- on CR_Core GPU partition 'main'. CPU-only jobs on 'cpu' retain explicit RAM.
+    if part == GPU_PARTITION and has_explicit_mem(job_desc) then
+        slurm.log_user(
+            "[LabRack] GPU jobs on '" .. GPU_PARTITION .. "' use shared host RAM; "
+            .. "remove --mem, --mem-per-cpu, and --mem-per-gpu (including --mem=0)."
+        )
+        return slurm.ERROR
+    end
+
+    -- Batch jobs (non-empty script) pass through without interactive slot limits.
+    local has_script = present(job_desc.script)
+    if has_script then
+        return slurm.SUCCESS
+    end
+
+    -- C1: Interactive allocations (salloc, standalone srun, slurm_allocate_resources)
+    local owner_uid = job_desc.user_id
+    if owner_uid == nil or owner_uid == slurm.NO_VAL then
+        owner_uid = submit_uid
+    end
+    if not present(job_desc.qos) then
+        job_desc.qos = "dev"
+    end
+    local qos = job_desc.qos
+    if qos ~= "dev" and not (qos == "priority" and submit_uid == 0) then
+        slurm.log_user(
+            "[LabRack] Interactive allocations must use QOS 'dev' (not '" .. tostring(qos)
+            .. "'). Use `lab dev --gpus <N> --time <T> --reason \"<why>\"` for longer or multi-GPU leases."
+        )
+        return slurm.ERROR
+    end
+    local is_held = (job_desc.priority ~= nil and job_desc.priority == 0)
+
+    -- Enforce self-service bounds on dev (0-1 GPU and <= 120 minutes) unless held
+    -- for immediate post-approval admin promotion.
+    if qos == "dev" and not is_held then
+        local gpus = requested_gpus(job_desc)
+        local tlim = job_desc.time_limit
+        if gpus > MAX_SELF_SERVICE_GPUS or (tlim ~= nil and tlim ~= slurm.NO_VAL and tlim > MAX_SELF_SERVICE_MINUTES) then
+            slurm.log_user(
+                "[LabRack] Self-service interactive allocations are limited to <= 1 GPU and <= 2h. "
+                .. "Use `lab dev --gpus " .. tostring(gpus) .. " --time " .. tostring(tlim or "")
+                .. ' --reason "<why>"` to request admin approval.'
+            )
+            return slurm.ERROR
+        end
+    end
+
+    -- 1) Lightweight 2-second in-memory debounce for same-second submission races
+    local now = os.time()
+    local last = recent_interactive_admit[owner_uid]
+    if last ~= nil and (now - last) <= DEBOUNCE_SECONDS then
+        slurm.log_user(
+            "[LabRack] Another interactive allocation request is already in flight for your account. "
+            .. "Check `squeue --me` or `lab dev` before retrying."
+        )
+        return slurm.ERROR
+    end
+
+    -- 2) Cross-QOS 1-slot check across dev and priority via slurm.jobs
+    if slurm.jobs ~= nil then
+        for jid, j in pairs(slurm.jobs) do
+            if j.user_id == owner_uid then
+                local st = (j.job_state or 99) % 256
+                local jqos = j.qos or ""
+                if (st == 0 or st == 1) and (jqos == "dev" or jqos == "priority") then
+                    slurm.log_user(
+                        "[LabRack] You already have an active or pending interactive allocation (Job "
+                        .. tostring(jid) .. ", QOS " .. jqos .. "). Release it or rejoin with `lab dev`."
+                    )
+                    return slurm.ERROR
+                end
+            end
+        end
+    end
+
+    recent_interactive_admit[owner_uid] = now
+    return slurm.SUCCESS
+end
+
+function slurm_job_modify(job_desc, job_rec, part_list, modify_uid)
+    return slurm.SUCCESS
+end
+
+slurm.log_info("labrack job_submit/lua loaded (shared-ram=%s, debounce=%ds)", GPU_PARTITION, DEBOUNCE_SECONDS)
+return slurm.SUCCESS

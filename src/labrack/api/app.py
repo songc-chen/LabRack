@@ -12,6 +12,10 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from labrack.adapters.fake_identity import FakeIdentityVerifierAdapter
+from labrack.adapters.ilink_clawbot import (
+    HttpILinkClawBotTransport,
+    ILinkClawBotTransport,
+)
 from labrack.adapters.ports import (
     AdapterError,
     IdentityVerifierAdapter,
@@ -22,11 +26,13 @@ from labrack.adapters.ports import (
 from labrack.api.routers import auth_router
 from labrack.api.routers.admin import router as admin_router
 from labrack.api.routers.agent import router as agent_router
+from labrack.api.routers.ops import router as ops_router
 from labrack.api.routers.fairshare import router as fairshare_router
 from labrack.api.routers.inbox import router as inbox_router
 from labrack.api.routers.jobs import router as jobs_router
 from labrack.api.routers.leases import router as leases_router
 from labrack.api.routers.swaps import router as swaps_router
+from labrack.api.routers.wechat import router as wechat_router
 from labrack.config import HelperConfig
 from labrack.identity import IdentityResolver
 from labrack.models import (
@@ -47,6 +53,7 @@ from labrack.services.nice_reconciler import NiceReconciler
 from labrack.services.notifications import NotificationService
 from labrack.services.patrol import PatrolService
 from labrack.services.swaps import SwapService
+from labrack.services.wechat_clawbot import WeChatClawBotService
 from labrack.store import OperationalStore
 from labrack.update_relay import register_update_relay
 
@@ -77,6 +84,8 @@ def create_app(
     jobs_service: Optional[JobsService] = None,
     swap_service: Optional[SwapService] = None,
     admin_service: Optional[AdminService] = None,
+    wechat_transport: Optional[ILinkClawBotTransport] = None,
+    wechat_clawbot_service: Optional[WeChatClawBotService] = None,
 ) -> FastAPI:
     """Create the Thin Helper Layer FastAPI app wired to injected Seam 1 adapters."""
     app = FastAPI(
@@ -178,6 +187,21 @@ def create_app(
         fairshare_service=resolved_fairshare,
         store=resolved_store,
     )
+    resolved_leases = LeaseService(config, resolved_store, slurm, clock)
+    resolved_wechat_transport = wechat_transport or HttpILinkClawBotTransport()
+    resolved_wechat = wechat_clawbot_service or WeChatClawBotService(
+        config=config,
+        store=resolved_store,
+        transport=resolved_wechat_transport,
+        fleet_service=fleet_service,
+        jobs_service=resolved_jobs,
+        lease_service=resolved_leases,
+        swap_service=resolved_swaps,
+        admin_service=resolved_admin,
+        identity=identity,
+        clock=clock,
+    )
+    resolved_notifications.set_wechat_push_hook(resolved_wechat.push_active_window_sync)
 
     if demo_stale_services is not None and patrol_service is None:
         resolved_patrol.run_tick()
@@ -196,10 +220,12 @@ def create_app(
     app.state.fairshare_service = resolved_fairshare
     app.state.nice_reconciler = resolved_reconciler
     app.state.jobs_service = resolved_jobs
-    app.state.lease_service = LeaseService(config, resolved_store, slurm, clock)
+    app.state.lease_service = resolved_leases
     app.state.swap_service = resolved_swaps
     app.state.admin_service = resolved_admin
     app.state.fleet_service = fleet_service
+    app.state.wechat_clawbot_transport = resolved_wechat_transport
+    app.state.wechat_clawbot_service = resolved_wechat
     app.state.clock = clock
 
     def snapshot_service(stale_node: Optional[str]) -> FleetService:
@@ -296,6 +322,8 @@ def create_app(
         swaps_router,
         admin_router,
         agent_router,
+        ops_router,
+        wechat_router,
     ):
         app.include_router(feature_router, prefix="/api/v1")
         app.include_router(feature_router, prefix="/api")

@@ -222,6 +222,12 @@ upgrade() (
         check_runtime
     fi
     align_gpu
+    run mkdir -p /usr/local/bin
+    for bin_name in lab labrack labrack-mcp; do
+        if [[ -x "$repo/.venv/bin/$bin_name" ]]; then
+            run ln -sf "$repo/.venv/bin/$bin_name" "/usr/local/bin/$bin_name"
+        fi
+    done
     for unit in "${apps[@]}"; do
         run install -o root -g root -m 0644 "$repo/scripts/systemd/$unit" "$units/$unit"
     done

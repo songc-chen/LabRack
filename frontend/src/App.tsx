@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { KeyRound, LogOut, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
+import {
+  Bot,
+  ChevronDown,
+  ChevronRight,
+  KeyRound,
+  LogOut,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  X,
+} from "lucide-react";
 import {
   ApiError,
   createBearerToken,
@@ -13,7 +23,6 @@ import {
 import { fetchInbox } from "@/api/inboxClient";
 import { DetailDrawer } from "@/components/DetailDrawer";
 import { LaunchJobModal } from "@/components/LaunchJobModal";
-import { ReservationRequestModal } from "@/components/ReservationRequestModal";
 import { Sidebar } from "@/components/Sidebar";
 import { SwapModal } from "@/components/SwapModal";
 import { TopBar } from "@/components/TopBar";
@@ -74,6 +83,7 @@ function SessionsModal({
   const [newLabel, setNewLabel] = useState("");
   const [creating, setCreating] = useState(false);
   const [createdToken, setCreatedToken] = useState<string | null>(null);
+  const [mcpGuideOpen, setMcpGuideOpen] = useState(false);
 
   const loadTokens = useCallback(() => {
     setLoading(true);
@@ -89,6 +99,7 @@ function SessionsModal({
   useEffect(() => {
     if (!open) {
       setCreatedToken(null);
+      setMcpGuideOpen(false);
       return;
     }
     loadTokens();
@@ -195,6 +206,40 @@ function SessionsModal({
                   copyLabel={dict.copy}
                   copiedLabel={dict.copied}
                 />
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-[var(--radius-md)] border border-hairline bg-surface-subtle">
+            <button
+              type="button"
+              aria-expanded={mcpGuideOpen}
+              onClick={() => setMcpGuideOpen((prev) => !prev)}
+              className="flex min-h-[40px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-[13px] font-semibold text-foreground transition-colors hover:text-tone-blue"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Bot size={15} className="shrink-0 text-tone-blue" aria-hidden="true" />
+                <span className="truncate">{dict.mcpGuideTitle}</span>
+              </span>
+              {mcpGuideOpen ? (
+                <ChevronDown size={15} className="shrink-0 text-text-tertiary" aria-hidden="true" />
+              ) : (
+                <ChevronRight size={15} className="shrink-0 text-text-tertiary" aria-hidden="true" />
+              )}
+            </button>
+            {mcpGuideOpen && (
+              <div className="flex flex-col gap-2.5 border-t border-hairline px-3.5 py-3">
+                <p className="m-0 text-[12.5px] leading-[1.45] text-text-secondary">
+                  {dict.mcpGuideSummary}
+                </p>
+                <CommandChip
+                  command="lab mcp setup"
+                  copyLabel={dict.copy}
+                  copiedLabel={dict.copied}
+                />
+                <p className="m-0 text-[12px] leading-[1.45] text-text-tertiary">
+                  {dict.mcpGuideRevokeHint}
+                </p>
               </div>
             )}
           </div>
@@ -313,7 +358,6 @@ export function App() {
     nodeId: string;
     initialMode: "dev" | "batch";
   } | null>(null);
-  const [reservationNodeId, setReservationNodeId] = useState<string | null>(null);
   const [swapContext, setSwapContext] = useState<{
     nodeId: string;
     requesterJob: PublicJobView;
@@ -383,11 +427,6 @@ export function App() {
     if (!launchRequest || !fleet) return null;
     return fleet.nodes.find((n) => n.node_id === launchRequest.nodeId) ?? null;
   }, [launchRequest, fleet]);
-
-  const reservationNode: NodeStatusView | null = useMemo(() => {
-    if (!reservationNodeId || !fleet) return null;
-    return fleet.nodes.find((n) => n.node_id === reservationNodeId) ?? null;
-  }, [reservationNodeId, fleet]);
 
   const swapNode: NodeStatusView | null = useMemo(() => {
     if (!swapContext || !fleet) return null;
@@ -578,7 +617,6 @@ export function App() {
                 onOpenLaunch={(node) =>
                   setLaunchRequest({ nodeId: node.node_id, initialMode: "batch" })
                 }
-                onOpenReservation={(node) => setReservationNodeId(node.node_id)}
                 onSelect={setDrawerSelection}
               />
             ) : fleet ? (
@@ -629,18 +667,6 @@ export function App() {
           }}
           onClose={() => setLaunchRequest(null)}
         />
-
-        {reservationNode && (
-          <ReservationRequestModal
-            node={reservationNode}
-            nodes={fleet?.nodes ?? []}
-            currentUserId={currentUser?.user_id ?? null}
-            dict={dict}
-            language={locale}
-            onSubmitted={() => handleJobsChanged()}
-            onClose={() => setReservationNodeId(null)}
-          />
-        )}
 
         <SwapModal
           nodeId={swapContext?.nodeId ?? ""}

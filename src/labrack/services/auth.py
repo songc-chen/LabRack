@@ -39,6 +39,12 @@ def hash_secret(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
+def _bearer_hash(token: str) -> str:
+    # Older servers reject only the literal "agent" scope. Keep these records
+    # unreachable by their plain hex lookups during a rollback or rolling upgrade.
+    return ("ops:" if token.startswith("lab_ops_") else "") + hash_secret(token)
+
+
 def normalize_pairing_code(raw_code: str) -> str:
     return raw_code.strip().upper().replace("-", "").replace(" ", "")
 
@@ -62,7 +68,7 @@ class AuthContext:
     user: JobOwnerRef
     is_admin: bool
     auth_kind: Literal["session", "bearer"]
-    scope: Literal["web", "cli", "agent"]
+    scope: Literal["web", "cli", "agent", "admin_agent"]
     token_id: str
 
 
@@ -169,7 +175,7 @@ class AuthService:
     def authenticate_token(self, plaintext_token: str) -> Optional[AuthContext]:
         if not plaintext_token:
             return None
-        record = self._store.get_auth_token_by_hash(hash_secret(plaintext_token))
+        record = self._store.get_auth_token_by_hash(_bearer_hash(plaintext_token))
         if record is None:
             return None
         now = self._clock()
@@ -179,7 +185,9 @@ class AuthService:
             return None
 
         owner = self._identity.resolve_user_ref(record.user_id)
-        if owner is None:
+        if owner is None or (
+            record.scope == "admin_agent" and not self._identity.is_admin(owner.user_id)
+        ):
             return None
 
         next_expiry: Optional[datetime] = None
@@ -215,7 +223,7 @@ class AuthService:
         *,
         caller: Optional[AuthContext] = None,
     ) -> TokenCreateResponse:
-        if caller is not None and caller.scope == "agent":
+        if caller is not None and caller.scope not in {"web", "cli"}:
             raise AuthForbiddenError("Agent tokens cannot mint or manage auth tokens")
 
         owner: Optional[JobOwnerRef] = None
@@ -242,12 +250,14 @@ class AuthService:
             )
 
         now = self._clock()
-        prefix = "lab_cli_" if request.scope == "cli" else "lab_agt_"
+        if request.scope == "admin_agent" and not self._identity.is_admin(owner.user_id):
+            raise AuthForbiddenError("Administrator allowlist privileges required")
+        prefix = {"cli": "lab_cli_", "agent": "lab_agt_", "admin_agent": "lab_ops_"}[request.scope]
         plaintext_token = f"{prefix}{secrets.token_urlsafe(32)}"
         token_id = f"tok_{secrets.token_hex(10)}"
         self._store.create_auth_token(
             token_id=token_id,
-            token_hash=hash_secret(plaintext_token),
+            token_hash=_bearer_hash(plaintext_token),
             user_id=owner.user_id,
             kind="bearer",
             scope=request.scope,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import inspect
 import json
 import sys
 import types
@@ -29,7 +30,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.services.fairshare import FairshareService
 from labrack.services.nice_reconciler import NiceReconciler
@@ -104,7 +104,6 @@ def _make_harness(
     max_submit_jobs_per_user: int = 5,
     extra_users: Sequence[UserIdentityConfig] = (),
     extra_jobs: Sequence[RawSlurmJob] = (),
-    extra_reservations: Sequence[RawSlurmReservation] = (),
     allow_all_paths: bool = False,
 ):
     clock = MutableClock()
@@ -206,22 +205,6 @@ def _make_harness(
         ),
     ]
 
-    reservations = [
-        RawSlurmReservation(
-            reservation_name="deadline-sprint",
-            node_id="node-3",
-            local_usernames=["alice", "bob"],
-            gpu_count=1,
-            gpu_indices=[2],
-            whole_node=False,
-            start_time=INITIAL_NOW - timedelta(hours=1),
-            end_time=INITIAL_NOW + timedelta(days=1),
-            flags=["IGNORE_JOBS"],
-            reason="Camera-ready run",
-        ),
-        *extra_reservations,
-    ]
-
     slurm = FakeSlurmAdapter(
         nodes=[
             RawSlurmNode(
@@ -256,7 +239,6 @@ def _make_harness(
             ),
         ],
         jobs=base_jobs + list(extra_jobs),
-        reservations=reservations,
         max_submit_jobs_per_user=max_submit_jobs_per_user,
         allow_all_paths=allow_all_paths,
         clock=clock,
@@ -569,9 +551,7 @@ def test_agent_job_submission_enforces_identical_quotas_defaults_vram_and_reserv
     assert body1["cpus"] == 24
     assert body1["mem_gb"] == 46.0
     assert body1["proportional_defaults_applied"] is True
-    assert body1["reservation_name"] == "deadline-sprint"
     assert body1["job"]["owner"]["user_id"] == "bob"
-    assert body1["job"]["reservation_name"] == "deadline-sprint"
 
     # 2. MaxSubmitJobsPerUser (2) now reached for bob in normal QOS on node-3 (301 + sub1).
     quota_exceeded = client.post(
@@ -604,7 +584,6 @@ def test_agent_job_submission_enforces_identical_quotas_defaults_vram_and_reserv
     )
     assert carol_sub.status_code == 200, carol_sub.text
     assert carol_sub.json()["local_username"] == "carol_c"
-    assert carol_sub.json()["reservation_name"] is None
 
     # 4. Cross-node alias resolution on node-2 (bob -> bob_lab) + explicit CPU/RAM overrides.
     bob_n2 = client.post(
@@ -1330,6 +1309,7 @@ def test_mcp_serve_registers_four_tools_via_fake_fastmcp_and_invokes_them(
         "submit_job",
         "cancel_job",
     }
+    assert "reservation_name" not in inspect.signature(registered_tools["submit_job"]).parameters
 
     # Invoke every registered MCP tool end-to-end against the FastAPI app.
     st = registered_tools["fleet_status"]()
@@ -1346,7 +1326,6 @@ def test_mcp_serve_registers_four_tools_via_fake_fastmcp_and_invokes_them(
         gpu_count=1,
     )
     created_id = sub["job"]["job_id"]
-    assert sub["reservation_name"] == "deadline-sprint"
 
     can = registered_tools["cancel_job"]("node-3", created_id)
     assert can["cancelled"] is True

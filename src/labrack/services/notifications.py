@@ -7,6 +7,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from labrack.adapters.ilink_clawbot import redact_secrets
 from labrack.adapters.ports import AdapterError, PrivateNotifier, SlurmAdapter
 from labrack.config import HelperConfig
 from labrack.identity import IdentityResolver
@@ -50,7 +51,7 @@ def _utc_now() -> datetime:
 
 
 class NotificationNotFoundError(LookupError):
-    """Raised when a target notification, job, or reservation does not exist (404)."""
+    """Raised when a target notification or job does not exist (404)."""
 
 
 class NotificationForbiddenError(PermissionError):
@@ -70,14 +71,15 @@ class NotificationUpstreamError(RuntimeError):
 
 
 def validate_single_recipient(target: str, *, field_name: str = "recipient_user_id") -> str:
-    """Enforce strictly 1-to-1 targets and reject group/broadcast tokens."""
+    """Enforce strictly 1-to-1 targets and reject group/broadcast/multi-recipient tokens."""
     cleaned = target.strip()
     lowered = cleaned.lower()
     if (
         not cleaned
         or lowered in _DISALLOWED_RECIPIENT_TOKENS
         or lowered.startswith("@")
-        or any(sep in cleaned for sep in (",", ";"))
+        or any(sep in cleaned for sep in (",", ";", "|"))
+        or any(ch.isspace() for ch in cleaned)
     ):
         raise NotificationValidationError(
             f"Broadcast or group target is disallowed for {field_name}: {target!r}"
@@ -97,6 +99,7 @@ class NotificationService:
         slurm: Optional[SlurmAdapter] = None,
         identity: Optional[IdentityResolver] = None,
         clock: ClockFn = _utc_now,
+        wechat_push_hook: Optional[Callable[..., bool]] = None,
     ) -> None:
         self._config = config
         self._store = store
@@ -104,6 +107,11 @@ class NotificationService:
         self._slurm = slurm
         self._identity = identity or IdentityResolver(config.users)
         self._clock = clock
+        self._wechat_push_hook = wechat_push_hook
+
+    def set_wechat_push_hook(self, hook: Optional[Callable[..., bool]]) -> None:
+        """Attach an optional active-window 1-to-1 WeChat ClawBot push hook."""
+        self._wechat_push_hook = hook
 
     # ------------------------------------------------------------------
     # 1-to-1 Dispatch
@@ -184,7 +192,22 @@ class NotificationService:
                     "Private notification delivery degraded silently for user=%s channel=%s: %s",
                     canonical_recipient,
                     channel,
-                    exc,
+                    redact_secrets(str(exc)),
+                )
+
+        if self._wechat_push_hook is not None:
+            try:
+                self._wechat_push_hook(
+                    canonical_recipient,
+                    title=title,
+                    body=body,
+                    deep_link=deep_link,
+                )
+            except Exception as exc:  # noqa: BLE001 - silent degradation by contract
+                logger.warning(
+                    "WeChat ClawBot push hook degraded silently for user=%s: %s",
+                    canonical_recipient,
+                    redact_secrets(str(exc)),
                 )
 
         return self._to_view(record)
@@ -364,58 +387,8 @@ class NotificationService:
             return self._to_mutation_response(updated, action_executed="cancel_job")
 
         if resolved_action == "release_reservation":
-            if self._slurm is None:
-                raise NotificationUpstreamError("Slurm adapter unavailable")
-            node_id = record.action_payload.get("node_id")
-            reservation_name = record.action_payload.get("reservation_name")
-            if not isinstance(node_id, str) or not isinstance(reservation_name, str):
-                raise NotificationValidationError(
-                    "Notification is missing node_id or reservation_name payload"
-                )
-            try:
-                reservations = self._slurm.list_reservations(node_id)
-            except AdapterError as exc:
-                raise NotificationUpstreamError(str(exc)) from exc
-            matched = next(
-                (r for r in reservations if r.reservation_name == reservation_name),
-                None,
-            )
-            if matched is None:
-                raise NotificationNotFoundError(
-                    f"Reservation {reservation_name} not found on workstation {node_id}"
-                )
-            is_res_owner = any(
-                self._identity.resolve(node_id, local_name).user_id == user_id
-                for local_name in matched.local_usernames
-            )
-            if not is_res_owner and not self._identity.is_admin(user_id):
-                raise NotificationForbiddenError(
-                    "Only a reservation owner or administrator can release this reservation"
-                )
-            try:
-                self._slurm.delete_reservation(node_id, reservation_name)
-            except AdapterError as exc:
-                raise NotificationUpstreamError(str(exc)) from exc
-            self._store.append_audit_log(
-                audit_id=f"aud_{secrets.token_hex(10)}",
-                actor_user_id=user_id,
-                action="release_reservation",
-                node_id=node_id,
-                target_id=reservation_name,
-                reason=reason or "Released early via 1-to-1 inbox nudge",
-                details={
-                    "source": "inbox",
-                    "message_id": message_id,
-                    "category": record.category,
-                },
-                created_at=now,
-            )
-            updated = self._store.update_notification_status(
-                message_id, status="acted", acted_at=now
-            )
-            assert updated is not None
-            return self._to_mutation_response(
-                updated, action_executed="release_reservation"
+            raise NotificationValidationError(
+                "Exclusive Reservations have been retired; use Interactive Leases instead."
             )
 
         raise NotificationValidationError(
@@ -465,6 +438,31 @@ class NotificationService:
             updated_at=self._clock(),
         )
 
+    def _assert_target_not_owned_by_other(
+        self,
+        *,
+        user_id: str,
+        field: str,
+        value: str,
+    ) -> None:
+        for cfg_user in self._config.users:
+            if cfg_user.user_id == user_id:
+                continue
+            existing_cfg_val = getattr(cfg_user, field, None)
+            if isinstance(existing_cfg_val, str) and existing_cfg_val.strip() == value:
+                raise NotificationValidationError(
+                    f"Cross-user target override is disallowed for {field}"
+                )
+        other = self._store.find_other_user_with_notification_target(
+            exclude_user_id=user_id,
+            field=field,  # type: ignore[arg-type]
+            value=value,
+        )
+        if other is not None:
+            raise NotificationValidationError(
+                f"Cross-user target override is disallowed for {field}"
+            )
+
     def update_prefs(
         self, user_id: str, payload: NotificationPrefsUpdateRequest
     ) -> NotificationPrefsView:
@@ -479,6 +477,9 @@ class NotificationService:
                 wecom_user_id = validate_single_recipient(
                     payload.wecom_user_id, field_name="wecom_user_id"
                 )
+                self._assert_target_not_owned_by_other(
+                    user_id=user_id, field="wecom_user_id", value=wecom_user_id
+                )
 
         wxpusher_uid = current.wxpusher_uid
         if "wxpusher_uid" in fields_set:
@@ -488,6 +489,9 @@ class NotificationService:
                 wxpusher_uid = validate_single_recipient(
                     payload.wxpusher_uid, field_name="wxpusher_uid"
                 )
+                self._assert_target_not_owned_by_other(
+                    user_id=user_id, field="wxpusher_uid", value=wxpusher_uid
+                )
 
         email = current.email
         if "email" in fields_set:
@@ -495,6 +499,9 @@ class NotificationService:
                 email = None
             else:
                 email = validate_single_recipient(payload.email, field_name="email")
+                self._assert_target_not_owned_by_other(
+                    user_id=user_id, field="email", value=email
+                )
 
         channels: List[NotificationChannel] = list(current.enabled_channels)
         if "enabled_channels" in fields_set and payload.enabled_channels is not None:

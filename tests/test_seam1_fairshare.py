@@ -25,7 +25,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.services.auth import SESSION_COOKIE_NAME
 from labrack.services.fairshare import FairshareService
@@ -213,7 +212,6 @@ def _build_fairshare_harness(
     tmp_path: Optional[Path] = None,
     *,
     jobs: Optional[List[RawSlurmJob]] = None,
-    reservations: Optional[List[RawSlurmReservation]] = None,
     weights: Optional[Dict[str, float]] = None,
     config_override: Optional[HelperConfig] = None,
 ):
@@ -227,7 +225,6 @@ def _build_fairshare_harness(
     slurm = SpySlurmAdapter(
         nodes=_make_baseline_nodes(),
         jobs=jobs or [],
-        reservations=reservations or [],
         clock=clock,
     )
     telemetry = _make_baseline_telemetry(clock.current)
@@ -491,18 +488,6 @@ def test_exponential_72h_half_life_decay_and_idle_pending_user_decay(tmp_path):
 
 
 def test_records_all_qos_and_res_usage_but_reconciles_only_pending_normal_and_long(tmp_path):
-    reservations = [
-        RawSlurmReservation(
-            reservation_name="sprint-res",
-            node_id="node-3",
-            local_usernames=["alice"],
-            gpu_count=1,
-            gpu_indices=[3],
-            whole_node=False,
-            start_time=INITIAL_NOW - timedelta(hours=1),
-            end_time=INITIAL_NOW + timedelta(hours=12),
-        )
-    ]
     jobs = [
         # Alice running dev, priority, and reservation jobs -> ALL must count toward Fairshare usage!
         _job(job_id="101", node_id="node-1", local_username="alice_w1", qos="dev", raw_state="RUNNING", gpu_count=1),
@@ -535,7 +520,7 @@ def test_records_all_qos_and_res_usage_but_reconciles_only_pending_normal_and_lo
         _job(job_id="307", node_id="node-3", local_username="alice", qos="normal", raw_state="RUNNING", nice=0, priority=1000),
     ]
     _, clock, store, slurm, _, fs, reconciler = _build_fairshare_harness(
-        tmp_path, jobs=jobs, reservations=reservations
+        tmp_path, jobs=jobs
     )
     try:
         # Record slice: 4 running jobs across nodes (only Alice owns jobs -> 0.5x on all nodes -> 2.0 GPU-minutes).
@@ -987,7 +972,7 @@ def test_explain_job_priority_plain_language_and_zero_peer_leakage(tmp_path):
             reservation_name="sprint-res",
         )
         exp_res = fs.explain_job_priority(res_job)
-        assert "Exclusive Reservation 'sprint-res'" in exp_res
+        assert "Slurm reservation 'sprint-res'" in exp_res
         assert "24.0 GPU-hours" in exp_res
 
         running_job = _job(job_id="306", node_id="node-3", local_username="alice", qos="normal", raw_state="RUNNING")

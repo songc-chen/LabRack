@@ -76,7 +76,7 @@ export function GpuTimeline({
     });
   }, [horizon, dict.timelineNow]);
 
-  const { laneSegments, unscheduledJobs } = useMemo(() => {
+  const { laneSegments, offTimelineJobs } = useMemo(() => {
     const segmentsByGpu = new Map<number, TimelineSegment[]>();
     const laneBusyUntilMin = new Map<number, number>();
 
@@ -86,6 +86,8 @@ export function GpuTimeline({
     }
 
     const isOnline = node.health === "online";
+    const gpuQueue = node.queue.filter((job) => !isCpuOnlyJob(job));
+    const projected = new Set<PublicJobView>();
 
     // 1. Place non-online or externally occupied indicators.
     for (const gpu of node.gpus) {
@@ -117,58 +119,7 @@ export function GpuTimeline({
     }
 
     if (isOnline) {
-      // 2. Place active Exclusive Reservations (solid purple bars).
-      for (const res of node.active_reservations) {
-        const startMin = Math.max(
-          0,
-          minutesBetween(nowMs, new Date(res.start_time).getTime()),
-        );
-        if (startMin >= horizonMinutes) continue;
-        const parsedEndMin = minutesBetween(
-          nowMs,
-          new Date(res.end_time).getTime(),
-        );
-        const rawEndMin = Number.isFinite(parsedEndMin)
-          ? parsedEndMin
-          : startMin + res.remaining_minutes;
-        const endMin = Math.min(
-          horizonMinutes,
-          Math.max(startMin + 15, rawEndMin),
-        );
-        const startPct = (startMin / horizonMinutes) * 100;
-        const widthPct = Math.max(
-          6,
-          Math.min(100 - startPct, ((endMin - startMin) / horizonMinutes) * 100),
-        );
-        const targetGpus = res.whole_node
-          ? node.gpus.map((g) => g.index)
-          : res.gpu_indices;
-        const ownerNames = res.owners.map((o) => o.display_name).join(", ");
-
-        for (const gpuIdx of targetGpus) {
-          const list = segmentsByGpu.get(gpuIdx);
-          if (!list) continue;
-          list.push({
-            id: `res-${res.reservation_name}-${gpuIdx}`,
-            kind: "reserved",
-            startPct,
-            widthPct,
-            label: `${res.reservation_name} · ${ownerNames}`,
-            subLabel: formatMinutes(res.remaining_minutes),
-            selection: {
-              kind: "reservation",
-              nodeId: node.node_id,
-              reservationName: res.reservation_name,
-            },
-          });
-          laneBusyUntilMin.set(
-            gpuIdx,
-            Math.max(laneBusyUntilMin.get(gpuIdx) ?? 0, rawEndMin),
-          );
-        }
-      }
-
-      // 3. Place running GPU jobs (solid blue for batch, solid teal for dev); exclude CPU-only jobs.
+      // 2. Place running GPU jobs (solid blue for batch, solid teal for dev); exclude CPU-only jobs.
       for (const job of node.running_jobs) {
         if (isCpuOnlyJob(job) || job.allocated_gpu_indices.length === 0) continue;
         const remaining =
@@ -201,24 +152,12 @@ export function GpuTimeline({
         }
       }
 
-      // 4. Place scheduled pending GPU jobs (estimated_start_at !== null) as dashed projected bars;
-      //    collect GPU jobs with estimated_start_at === null for the compact Unscheduled strip.
-      //    CPU-only pending jobs render in HostResourcesCard's CPU Queue instead.
-      const scheduledPending: PublicJobView[] = [];
-      const unscheduled: PublicJobView[] = [];
-      for (const job of node.queue) {
-        if (isCpuOnlyJob(job)) continue;
-        if (job.estimated_start_at) {
-          scheduledPending.push(job);
-        } else {
-          unscheduled.push(job);
-        }
-      }
-
-      for (const job of scheduledPending) {
-        const estMs = new Date(job.estimated_start_at as string).getTime();
+      // Only remove a job from the chip strip once every requested lane fits.
+      for (const job of gpuQueue) {
+        if (!job.estimated_start_at) continue;
+        const estMs = new Date(job.estimated_start_at).getTime();
         const startMin = Math.max(0, minutesBetween(nowMs, estMs));
-        if (startMin >= horizonMinutes) continue;
+        if (!Number.isFinite(startMin) || startMin >= horizonMinutes) continue;
 
         const durationMin = Math.max(20, job.walltime_limit_minutes);
 
@@ -236,10 +175,13 @@ export function GpuTimeline({
               (laneBusyUntilMin.get(a.index) ?? 0) -
               (laneBusyUntilMin.get(b.index) ?? 0),
           );
-        const chosen = sortedLanes.slice(
-          0,
-          Math.min(job.gpu_count, sortedLanes.length),
-        );
+        const chosen = sortedLanes.slice(0, job.gpu_count);
+        if (
+          chosen.length !== job.gpu_count ||
+          chosen.some((gpu) => (laneBusyUntilMin.get(gpu.index) ?? 0) >= horizonMinutes)
+        ) continue;
+
+        projected.add(job);
         const etaText = formatEtaWindow(job.estimated_start_at, referenceTimeIso);
 
         for (const laneGpu of chosen) {
@@ -247,7 +189,6 @@ export function GpuTimeline({
           if (!list) continue;
           const busyUntil = laneBusyUntilMin.get(laneGpu.index) ?? 0;
           const actualStartMin = Math.max(startMin, busyUntil);
-          if (actualStartMin >= horizonMinutes) continue;
 
           const laneEndMin = Math.min(horizonMinutes, actualStartMin + durationMin);
           const adjustedStartPct = (actualStartMin / horizonMinutes) * 100;
@@ -280,15 +221,11 @@ export function GpuTimeline({
           );
         }
       }
-
-      return { laneSegments: segmentsByGpu, unscheduledJobs: unscheduled };
     }
 
     return {
       laneSegments: segmentsByGpu,
-      unscheduledJobs: node.queue.filter(
-        (j) => !isCpuOnlyJob(j) && !j.estimated_start_at,
-      ),
+      offTimelineJobs: gpuQueue.filter((job) => !projected.has(job)),
     };
   }, [node, horizonMinutes, nowMs, referenceTimeIso, dict]);
 
@@ -310,10 +247,6 @@ export function GpuTimeline({
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-3 rounded-[3px] bg-tone-teal-solid" aria-hidden="true" />
               {dict.legendDev}
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-2 w-3 rounded-[3px] bg-tone-purple-solid" aria-hidden="true" />
-              {dict.legendReserved}
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span
@@ -440,17 +373,21 @@ export function GpuTimeline({
         })}
       </div>
 
-      {/* On-demand compact Unscheduled strip: rendered ONLY when queued jobs lack EST_START. */}
-      {unscheduledJobs.length > 0 && (
+      {offTimelineJobs.length > 0 && (
         <div className="flex flex-wrap items-center gap-2.5 border-t border-hairline pt-3.5">
           <span className="whitespace-nowrap text-[12px] font-semibold text-text-tertiary">
-            {dict.timelineUnscheduledTitle}
+            {offTimelineJobs.some((job) => job.estimated_start_at)
+              ? dict.timelineOffScreenTitle
+              : dict.timelineUnscheduledTitle}
           </span>
-          {unscheduledJobs.map((job) => (
+          {offTimelineJobs.map((job) => (
             <button
               key={job.job_id}
               type="button"
-              className="inline-flex items-center gap-2 rounded-full border border-dashed border-strong bg-surface-subtle px-3 py-[7px] text-[12.5px] text-foreground transition-colors duration-150 hover:border-tone-blue-solid hover:bg-surface-hover"
+              className={cn(
+                "inline-flex items-center gap-2 rounded-full border border-dashed border-strong bg-surface-subtle px-3 py-[7px] text-[12.5px] text-foreground transition-colors duration-150 hover:border-tone-blue-solid hover:bg-surface-hover",
+                job.estimated_start_at && "max-w-full flex-wrap rounded-xl",
+              )}
               onClick={() =>
                 onSelect({
                   kind: "job",
@@ -467,6 +404,11 @@ export function GpuTimeline({
               {job.queue_position !== null && (
                 <span className="text-text-tertiary tabular-nums">
                   #{job.queue_position}
+                </span>
+              )}
+              {job.estimated_start_at && (
+                <span className="whitespace-nowrap tabular-nums text-tone-blue">
+                  {formatEtaWindow(job.estimated_start_at, referenceTimeIso)}
                 </span>
               )}
               {job.badges.map((badge) => (

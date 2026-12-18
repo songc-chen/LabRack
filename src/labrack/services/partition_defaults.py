@@ -78,3 +78,15 @@ def resolve_partition_preview_defaults(
             def_mem_gb_per_cpu = float(cpu_part.def_mem_gb_per_cpu)
 
     return def_cpus_per_gpu, def_mem_gb_per_gpu, def_mem_gb_per_cpu
+
+
+def is_gpu_shared_ram_mode(
+    node_cfg: NodeConfig,
+    part_map: Mapping[str, RawPartitionDefaults],
+    *,
+    gpu_partition: Optional[str] = None,
+) -> bool:
+    """Auto-detect C2 shared-RAM mode from live ``scontrol show partition`` (``CR_Core``)."""
+    main_key = gpu_partition or node_cfg.partition
+    main_part = part_map.get(main_key)
+    return bool(main_part is not None and main_part.is_shared_ram)

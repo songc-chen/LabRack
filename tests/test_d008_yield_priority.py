@@ -29,7 +29,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.services.fairshare import FairshareService
 from labrack.services.nice_reconciler import NiceReconciler
@@ -88,7 +87,6 @@ def _make_harness(
     tmp_path: Path,
     *,
     jobs: Sequence[RawSlurmJob] = (),
-    reservations: Sequence[RawSlurmReservation] = (),
     extra_users: Sequence[UserIdentityConfig] = (),
     allow_web_submit: bool = True,
     allow_all_paths: bool = True,
@@ -136,7 +134,6 @@ def _make_harness(
     slurm = slurm_cls(
         nodes=nodes,
         jobs=list(jobs),
-        reservations=list(reservations),
         max_submit_jobs_per_user=10,
         allow_all_paths=allow_all_paths,
         clock=clock,

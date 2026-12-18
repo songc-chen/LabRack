@@ -21,7 +21,8 @@ from labrack.client import (
     LabApiError,
     response_error,
     load_cli_config,
-    load_token,
+    load_mcp_config,
+    load_mcp_token,
 )
 
 AgentHttpClient = Union[LabApiClient, httpx.Client, httpx.AsyncClient]
@@ -34,6 +35,9 @@ def _resolve_base_url(base_url: Optional[str]) -> str:
     env_url = os.environ.get("LABRACK_URL") or os.environ.get("LABGPU_URL")
     if env_url:
         return env_url.rstrip("/")
+    mcp_url = load_mcp_config().get("url")
+    if isinstance(mcp_url, str) and mcp_url.strip():
+        return mcp_url.strip().rstrip("/")
     cfg_url = load_cli_config().get("url")
     if isinstance(cfg_url, str) and cfg_url.strip():
         return cfg_url.strip().rstrip("/")
@@ -44,7 +48,7 @@ def _resolve_token(token: Optional[str]) -> Optional[str]:
     if token is not None:
         cleaned = token.strip()
         return cleaned or None
-    return load_token()
+    return load_mcp_token()
 
 
 def _run_coro(coro: Any) -> Any:
@@ -220,7 +224,6 @@ def _submit_job(
     mem_gb: Optional[float] = None,
     min_vram_gb: Optional[float] = None,
     walltime_minutes: Optional[int] = None,
-    reservation_name: Optional[str] = None,
     partition: Optional[str] = None,
     client: Optional[AgentHttpClient] = None,
     base_url: Optional[str] = None,
@@ -245,7 +248,6 @@ def _submit_job(
         "mem_gb": mem_gb,
         "min_vram_gb": min_vram_gb,
         "walltime_minutes": walltime_minutes,
-        "reservation_name": reservation_name,
         "partition": partition,
     }
     for key, value in optional_fields.items():
@@ -339,7 +341,6 @@ def submit_job(
     mem_gb: Optional[float] = None,
     min_vram_gb: Optional[float] = None,
     walltime_minutes: Optional[int] = None,
-    reservation_name: Optional[str] = None,
     partition: Optional[str] = None,
     client: Optional[AgentHttpClient] = None,
     base_url: Optional[str] = None,
@@ -359,7 +360,6 @@ def submit_job(
         mem_gb=mem_gb,
         min_vram_gb=min_vram_gb,
         walltime_minutes=walltime_minutes,
-        reservation_name=reservation_name,
         partition=partition,
         client=client,
         base_url=base_url,
@@ -405,6 +405,20 @@ def serve(
     from mcp.server.fastmcp import FastMCP
 
     mcp = FastMCP("lab-gpu-helper")
+    options = dict(client=client, base_url=base_url, token=token, transport=transport, app=app)
+    try:
+        identity = _request_agent_api("GET", "/api/v1/auth/me", **options)
+    except LabApiError:
+        identity = {}
+    if identity.get("scope") == "admin_agent" and identity.get("is_admin") is True:
+        from labrack.services.ops_tools import register
+
+        register(mcp, lambda method, path, body=None: _request_agent_api(
+            method, "/api/v1/ops/" + path, json_body=body, **options
+        ))
+        if run:
+            mcp.run(transport=mcp_transport)
+        return mcp
 
     @mcp.tool()
     def fleet_status() -> Dict[str, Any]:
@@ -442,7 +456,6 @@ def serve(
         mem_gb: Optional[float] = None,
         min_vram_gb: Optional[float] = None,
         walltime_minutes: Optional[int] = None,
-        reservation_name: Optional[str] = None,
         partition: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Submit a GPU job to a workstation under your own Slurm quotas."""
@@ -457,7 +470,6 @@ def serve(
             mem_gb=mem_gb,
             min_vram_gb=min_vram_gb,
             walltime_minutes=walltime_minutes,
-            reservation_name=reservation_name,
             partition=partition,
             client=client,
             base_url=base_url,
@@ -489,5 +501,10 @@ def serve(
     return mcp
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Console entry points pass the return value to sys.exit on disconnect."""
     serve()
+
+
+if __name__ == "__main__":
+    main()

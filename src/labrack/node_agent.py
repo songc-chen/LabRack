@@ -57,7 +57,6 @@ _MIN_NON_SYSTEM_UID = 1000
 _JOB_ID_RE_STR = r"^[0-9]+(?:_[0-9]+)?$"
 _USERNAME_RE_STR = r"^[a-z_][a-z0-9_.-]{0,31}$"
 _PARTITION_RE_STR = r"^[A-Za-z0-9_.-]{1,64}$"
-_RESERVATION_RE_STR = r"^[A-Za-z0-9_.:-]{1,64}$"
 _DEPENDENCY_RE_STR = r"^after:[0-9]+(?:_[0-9]+)?$"
 
 import re
@@ -65,56 +64,12 @@ import re
 JOB_ID_RE = re.compile(_JOB_ID_RE_STR)
 USERNAME_RE = re.compile(_USERNAME_RE_STR)
 PARTITION_RE = re.compile(_PARTITION_RE_STR)
-RESERVATION_NAME_RE = re.compile(_RESERVATION_RE_STR)
 DEPENDENCY_RE = re.compile(_DEPENDENCY_RE_STR)
 ALLOWED_QOS = {"dev", "normal", "long", "priority"}
 
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def format_reservation_time_args(
-    start_time: datetime,
-    end_time: datetime,
-    *,
-    now: Optional[datetime] = None,
-) -> List[str]:
-    """Build scontrol reservation time arguments in the node's local timezone.
-
-    Uses ``StartTime=now`` + ``Duration=<minutes>`` when ``start_time`` is immediate
-    (or within 5 seconds of ``now``) to avoid UTC/local mismatches and RPC lag.
-    """
-    start_utc = (
-        start_time.astimezone(timezone.utc)
-        if start_time.tzinfo
-        else start_time.replace(tzinfo=timezone.utc)
-    )
-    end_utc = (
-        end_time.astimezone(timezone.utc)
-        if end_time.tzinfo
-        else end_time.replace(tzinfo=timezone.utc)
-    )
-    now_utc = (
-        _utc_now()
-        if now is None
-        else (
-            now.astimezone(timezone.utc)
-            if now.tzinfo
-            else now.replace(tzinfo=timezone.utc)
-        )
-    )
-    if start_utc <= now_utc + timedelta(seconds=5):
-        duration_minutes = max(
-            1, math.ceil((end_utc - start_utc).total_seconds() / 60)
-        )
-        return ["StartTime=now", f"Duration={duration_minutes}"]
-    start_local = start_utc.astimezone()
-    end_local = end_utc.astimezone()
-    return [
-        f"StartTime={start_local.strftime('%Y-%m-%dT%H:%M:%S')}",
-        f"EndTime={end_local.strftime('%Y-%m-%dT%H:%M:%S')}",
-    ]
 
 
 def is_absolute_path(path: str) -> bool:
@@ -148,15 +103,6 @@ def validate_partition(partition: str) -> str:
     cleaned = partition.strip()
     if not PARTITION_RE.match(cleaned):
         raise ValueError(f"Invalid Slurm partition: {partition!r}")
-    return cleaned
-
-
-def validate_reservation_name(name: str) -> str:
-    if "\x00" in name:
-        raise ValueError("Invalid Slurm reservation_name: null byte not allowed")
-    cleaned = name.strip()
-    if not RESERVATION_NAME_RE.match(cleaned):
-        raise ValueError(f"Invalid Slurm reservation_name: {name!r}")
     return cleaned
 
 
@@ -466,6 +412,38 @@ class JobMemoryQueryRequest(BaseModel):
 
 class JobMemoryResponse(BaseModel):
     mem_gb_by_job_id: Dict[str, Optional[float]] = Field(default_factory=dict)
+    mem_limit_gb_by_job_id: Dict[str, Optional[float]] = Field(default_factory=dict)
+    mem_swap_used_gb_by_job_id: Dict[str, Optional[float]] = Field(default_factory=dict)
+
+
+def _read_cgroup_limit_gb(cgroup_dir: Path, *, is_v2: bool) -> Optional[float]:
+    """Read per-job cgroup memory limit (GB) from ``memory.max`` (v2) or ``memory.limit_in_bytes`` (v1)."""
+    limit_file = cgroup_dir / ("memory.max" if is_v2 else "memory.limit_in_bytes")
+    try:
+        raw_txt = limit_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw_txt or raw_txt.lower() == "max" or not raw_txt.isdigit():
+        return None
+    raw_bytes = int(raw_txt)
+    # cgroup v1 reports PAGE_COUNTER_MAX (~2^63) for unlimited; treat >= 2^60 as unlimited.
+    if not is_v2 and raw_bytes >= (1 << 60):
+        return None
+    return round(raw_bytes / (1024.0 ** 3), 2)
+
+
+def _read_cgroup_swap_used_gb(cgroup_dir: Path, *, is_v2: bool) -> Optional[float]:
+    """Read per-job cgroup swap usage (GB) from ``memory.swap.current`` (v2)."""
+    if not is_v2:
+        return None
+    swap_file = cgroup_dir / "memory.swap.current"
+    try:
+        raw_txt = swap_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw_txt or not raw_txt.isdigit():
+        return None
+    return round(int(raw_txt) / (1024.0 ** 3), 2)
 
 
 def _read_inactive_file_bytes(cgroup_dir: Path, *, is_v2: bool) -> int:
@@ -488,30 +466,33 @@ def _read_inactive_file_bytes(cgroup_dir: Path, *, is_v2: bool) -> int:
     return fallback_val
 
 
-def collect_job_cgroup_memory_gb(
+def collect_job_cgroup_metrics(
     job_ids: Sequence[str],
     *,
     cgroup_root: Path = Path("/sys/fs/cgroup"),
-) -> Dict[str, Optional[float]]:
-    """Best-effort, least-privilege read-only per-job cgroup memory lookup (GB).
+) -> Dict[str, Dict[str, Optional[float]]]:
+    """Best-effort, least-privilege read-only per-job cgroup memory/limit/swap lookup (GB).
 
-    Checks standard Slurm cgroup v2 (`memory.current`) and cgroup v1
-    (`memory.usage_in_bytes`) paths without requiring elevated privileges,
-    subtracting reclaimable `inactive_file` page cache from sibling `memory.stat`
-    when readable. Unreadable or missing cgroups honestly return ``None``.
+    Checks standard Slurm cgroup v2 (``memory.current``, ``memory.max``,
+    ``memory.swap.current``) and cgroup v1 (``memory.usage_in_bytes``,
+    ``memory.limit_in_bytes``) paths without requiring elevated privileges,
+    subtracting reclaimable ``inactive_file`` page cache from sibling
+    ``memory.stat`` when readable. Unreadable or missing files return ``None``.
     """
-    results: Dict[str, Optional[float]] = {}
+    results: Dict[str, Dict[str, Optional[float]]] = {}
     for raw_jid in job_ids:
         jid = str(raw_jid).strip()
         if not jid or not jid.isdigit():
             continue
-        found_gb: Optional[float] = None
-        # cgroup v2 common Slurm paths (system.slice/slurmstepd.scope/job_<id>)
+        metrics: Dict[str, Optional[float]] = {
+            "mem_observed_used_gb": None,
+            "mem_limit_gb": None,
+            "mem_swap_used_gb": None,
+        }
         v2_candidates = [
             cgroup_root / "system.slice" / "slurmstepd.scope" / f"job_{jid}" / "memory.current",
             cgroup_root / "slurm" / f"job_{jid}" / "memory.current",
         ]
-        # cgroup v1 & uid-scoped v2 globs
         glob_candidates = [
             *cgroup_root.glob(f"system.slice/slurmstepd.scope/uid_*/job_{jid}/memory.current"),
             *cgroup_root.glob(f"memory/slurm/uid_*/job_{jid}/memory.usage_in_bytes"),
@@ -526,12 +507,34 @@ def collect_job_cgroup_memory_gb(
                         candidate.parent, is_v2=is_v2
                     )
                     effective_bytes = max(0, raw_bytes - reclaimable)
-                    found_gb = round(effective_bytes / (1024.0 ** 3), 2)
+                    metrics["mem_observed_used_gb"] = round(
+                        effective_bytes / (1024.0 ** 3), 2
+                    )
+                    metrics["mem_limit_gb"] = _read_cgroup_limit_gb(
+                        candidate.parent, is_v2=is_v2
+                    )
+                    metrics["mem_swap_used_gb"] = _read_cgroup_swap_used_gb(
+                        candidate.parent, is_v2=is_v2
+                    )
                     break
             except (OSError, ValueError):
                 continue
-        results[jid] = found_gb
+        results[jid] = metrics
     return results
+
+
+def collect_job_cgroup_memory_gb(
+    job_ids: Sequence[str],
+    *,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Dict[str, Optional[float]]:
+    """Backwards-compatible wrapper returning per-job observed cgroup memory (GB)."""
+    return {
+        jid: vals["mem_observed_used_gb"]
+        for jid, vals in collect_job_cgroup_metrics(
+            job_ids, cgroup_root=cgroup_root
+        ).items()
+    }
 
 
 class SacctQueryRequest(BaseModel):
@@ -565,21 +568,6 @@ class ScontrolUpdateRequest(BaseModel):
     qos: Optional[QosName] = None
     walltime_minutes: Optional[int] = Field(default=None, ge=1)
     dependency: Optional[str] = None
-
-
-class ReservationCreateRequest(BaseModel):
-    reservation_name: str
-    local_usernames: List[str] = Field(min_length=1)
-    gpu_count: int = Field(ge=1)
-    whole_node: bool = False
-    start_time: datetime
-    end_time: datetime
-    reason: Optional[str] = None
-    slurm_node_name: Optional[str] = None
-
-
-class ReservationDeleteRequest(BaseModel):
-    reservation_name: str
 
 
 class DrainNodeRequest(BaseModel):
@@ -709,6 +697,15 @@ def create_node_agent_app(
         except AdapterError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    @app.post("/ops/{action}", dependencies=[Depends(require_agent_bearer)])
+    def node_operations(action: str, payload: dict) -> dict:
+        from labrack.services.ops import handle_node_operation
+
+        try:
+            return handle_node_operation(node_id, action, payload)
+        except Exception:
+            raise HTTPException(503, "Node operation rejected or unavailable") from None
+
     @app.get("/health")
     def health() -> Dict[str, str]:
         return {"status": "ok", "node_id": node_id}
@@ -791,17 +788,12 @@ def create_node_agent_app(
                 valid_ids.append(validate_job_id(raw_id))
             except ValueError:
                 continue
+        metrics = collect_job_cgroup_metrics(valid_ids)
         return JobMemoryResponse(
-            mem_gb_by_job_id=collect_job_cgroup_memory_gb(valid_ids)
+            mem_gb_by_job_id={k: v["mem_observed_used_gb"] for k, v in metrics.items()},
+            mem_limit_gb_by_job_id={k: v["mem_limit_gb"] for k, v in metrics.items()},
+            mem_swap_used_gb_by_job_id={k: v["mem_swap_used_gb"] for k, v in metrics.items()},
         )
-
-    @app.post(
-        "/slurm/scontrol-reservations",
-        response_model=CommandResultResponse,
-        dependencies=[Depends(require_agent_bearer)],
-    )
-    def slurm_scontrol_reservations() -> CommandResultResponse:
-        return run_argv([bin_path("scontrol"), "show", "reservation", "-o"])
 
     @app.post(
         "/slurm/sacct",
@@ -876,11 +868,6 @@ def create_node_agent_app(
             partition = validate_partition(sub.partition)
             qos = validate_qos(sub.qos)
             time_str = format_slurm_minutes(sub.walltime_limit_minutes)
-            res_name = (
-                validate_reservation_name(sub.reservation_name)
-                if sub.reservation_name
-                else None
-            )
             cleaned_dep = (
                 validate_dependency(sub.dependency)
                 if sub.dependency is not None
@@ -937,8 +924,6 @@ def create_node_agent_app(
                 f"--chdir={sub.work_dir}",
             ]
         )
-        if res_name:
-            argv.append(f"--reservation={res_name}")
         if cleaned_dep:
             argv.append(f"--dependency={cleaned_dep}")
         if sub.hold:
@@ -1023,64 +1008,6 @@ def create_node_agent_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return run_argv([bin_path("scontrol"), "release", job_id])
-
-    @app.post(
-        "/slurm/reservation/create",
-        response_model=CommandResultResponse,
-        dependencies=[Depends(require_agent_bearer)],
-    )
-    def slurm_create_reservation(
-        req: ReservationCreateRequest,
-    ) -> CommandResultResponse:
-        try:
-            res_name = validate_reservation_name(req.reservation_name)
-            users = [validate_username(u) for u in req.local_usernames]
-            slurm_node = (
-                validate_partition(req.slurm_node_name)
-                if req.slurm_node_name
-                else node_id
-            )
-            if req.reason is not None and "\x00" in req.reason:
-                raise ValueError("reason must not contain null bytes")
-            reason_comment = (
-                validate_single_line_reason(req.reason, field_name="reason")
-                if req.reason and req.reason.strip()
-                else None
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        argv = [
-            bin_path("scontrol"),
-            "create",
-            "reservation",
-            f"ReservationName={res_name}",
-            *format_reservation_time_args(req.start_time, req.end_time),
-            f"Users={','.join(users)}",
-            f"Nodes={slurm_node}",
-            "Flags=IGNORE_JOBS",
-        ]
-        if not req.whole_node and node_cfg.reservation_scope != "whole_node_only":
-            argv.append(f"TRES=gres/gpu={req.gpu_count}")
-        if reason_comment is not None:
-            argv.append(f"Comment={reason_comment}")
-        return run_argv(argv)
-
-    @app.post(
-        "/slurm/reservation/delete",
-        response_model=CommandResultResponse,
-        dependencies=[Depends(require_agent_bearer)],
-    )
-    def slurm_delete_reservation(
-        req: ReservationDeleteRequest,
-    ) -> CommandResultResponse:
-        try:
-            res_name = validate_reservation_name(req.reservation_name)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return run_argv(
-            [bin_path("scontrol"), "delete", f"ReservationName={res_name}"]
-        )
 
     @app.post(
         "/slurm/node/drain",

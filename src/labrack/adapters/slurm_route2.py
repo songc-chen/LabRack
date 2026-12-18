@@ -33,11 +33,9 @@ from labrack.models import (
     RawPartitionDefaults,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.node_agent import (
     ALLOWED_QOS,
-    format_reservation_time_args,
     format_slurm_minutes,
     is_absolute_path,
     validate_command,
@@ -45,7 +43,6 @@ from labrack.node_agent import (
     validate_job_id,
     validate_partition,
     validate_qos,
-    validate_reservation_name,
     validate_single_line_reason,
     validate_username,
 )
@@ -737,6 +734,14 @@ class Route2SlurmAdapter:
             if parsed_time > 0:
                 max_time_minutes = parsed_time
 
+        select_type_params_raw = kv_lower.get("selecttypeparameters", "").strip()
+        select_type_parameters = (
+            select_type_params_raw
+            if select_type_params_raw
+            and select_type_params_raw.lower() not in {"(null)", "none", "n/a"}
+            else None
+        )
+
         return RawPartitionDefaults(
             partition=name,
             def_cpu_per_gpu=_merge_int("defcpupergpu"),
@@ -744,6 +749,7 @@ class Route2SlurmAdapter:
             def_mem_gb_per_cpu=_merge_mem_gb("defmempercpu"),
             max_cpus_per_node=_pos_int(kv_lower.get("maxcpuspernode", "")),
             max_time_minutes=max_time_minutes,
+            select_type_parameters=select_type_parameters,
         )
 
     def get_node_partition_defaults(
@@ -831,6 +837,12 @@ class Route2SlurmAdapter:
                 )
             headers["Authorization"] = f"Bearer {token}"
         return headers
+
+    def ops_call(self, node_id: str, action: str, payload: dict) -> dict:
+        node = self._require_node(node_id)
+        if not node.agent_url or action not in {"inspect", "preview", "apply", "receipt"}:
+            raise ValueError("Authenticated node agent required")
+        return self._post_agent(node, "/ops/" + action, payload)
 
     def _post_agent(
         self, node_cfg: NodeConfig, path: str, payload: Optional[Dict[str, Any]] = None
@@ -1156,7 +1168,7 @@ class Route2SlurmAdapter:
                         if raw_underlying_id:
                             cgroup_lookup_id_by_key[sc_job.job_id] = raw_underlying_id
 
-        # Best-effort read-only per-job observed cgroup memory for running jobs (gracefully None if unreadable)
+        # Best-effort read-only per-job cgroup metrics (live RAM, memory.max, swap) for running jobs
         running_keys = [
             jid
             for jid, j in jobs_by_id.items()
@@ -1171,22 +1183,27 @@ class Route2SlurmAdapter:
                     lookup_ids.append(lookup_id)
                     keys_by_lookup_id[lookup_id] = []
                 keys_by_lookup_id[lookup_id].append(key)
-            mem_by_jid = self._fetch_running_job_memory_gb(node_cfg, lookup_ids)
-            for lookup_id, obs_gb in mem_by_jid.items():
-                if obs_gb is None:
+            metrics_by_jid = self._fetch_running_job_cgroup_metrics(node_cfg, lookup_ids)
+            for lookup_id, metrics in metrics_by_jid.items():
+                updates: Dict[str, Any] = {}
+                if metrics.get("mem_observed_used_gb") is not None:
+                    updates["mem_observed_used_gb"] = metrics["mem_observed_used_gb"]
+                if metrics.get("mem_limit_gb") is not None:
+                    updates["mem_limit_gb"] = metrics["mem_limit_gb"]
+                if metrics.get("mem_swap_used_gb") is not None:
+                    updates["mem_swap_used_gb"] = metrics["mem_swap_used_gb"]
+                if not updates:
                     continue
                 for key in keys_by_lookup_id.get(lookup_id, ()):
                     if key in jobs_by_id:
-                        jobs_by_id[key] = jobs_by_id[key].model_copy(
-                            update={"mem_observed_used_gb": obs_gb}
-                        )
+                        jobs_by_id[key] = jobs_by_id[key].model_copy(update=updates)
 
         return list(jobs_by_id.values())
 
-    def _fetch_running_job_memory_gb(
+    def _fetch_running_job_cgroup_metrics(
         self, node_cfg: NodeConfig, job_ids: List[str]
-    ) -> Dict[str, Optional[float]]:
-        """Best-effort read-only per-job cgroup memory fetch; never fails job listing."""
+    ) -> Dict[str, Dict[str, Optional[float]]]:
+        """Best-effort read-only per-job cgroup memory/limit/swap fetch; never fails job listing."""
         if not job_ids:
             return {}
         if node_cfg.agent_url:
@@ -1200,12 +1217,27 @@ class Route2SlurmAdapter:
                 )
                 if resp.status_code == 200:
                     data = resp.json()
-                    mapping = data.get("mem_gb_by_job_id")
-                    if isinstance(mapping, dict):
-                        return {
-                            str(k): (float(v) if v is not None else None)
-                            for k, v in mapping.items()
+                    obs_map = data.get("mem_gb_by_job_id")
+                    lim_map = data.get("mem_limit_gb_by_job_id")
+                    swap_map = data.get("mem_swap_used_gb_by_job_id")
+                    obs_dict = obs_map if isinstance(obs_map, dict) else {}
+                    lim_dict = lim_map if isinstance(lim_map, dict) else {}
+                    swap_dict = swap_map if isinstance(swap_map, dict) else {}
+                    all_keys = set(obs_dict) | set(lim_dict) | set(swap_dict)
+                    return {
+                        str(k): {
+                            "mem_observed_used_gb": (
+                                float(obs_dict[k]) if obs_dict.get(k) is not None else None
+                            ),
+                            "mem_limit_gb": (
+                                float(lim_dict[k]) if lim_dict.get(k) is not None else None
+                            ),
+                            "mem_swap_used_gb": (
+                                float(swap_dict[k]) if swap_dict.get(k) is not None else None
+                            ),
                         }
+                        for k in all_keys
+                    }
             except Exception:
                 return {}
             return {}
@@ -1214,11 +1246,22 @@ class Route2SlurmAdapter:
             # the helper host; never read the helper host's local /sys/fs/cgroup for it.
             return {}
         try:
-            from labrack.node_agent import collect_job_cgroup_memory_gb
+            from labrack.node_agent import collect_job_cgroup_metrics
 
-            return collect_job_cgroup_memory_gb(job_ids)
+            return collect_job_cgroup_metrics(job_ids)
         except Exception:
             return {}
+
+    def _fetch_running_job_memory_gb(
+        self, node_cfg: NodeConfig, job_ids: List[str]
+    ) -> Dict[str, Optional[float]]:
+        """Backwards-compatible wrapper returning observed cgroup memory (GB) per job."""
+        return {
+            jid: vals.get("mem_observed_used_gb")
+            for jid, vals in self._fetch_running_job_cgroup_metrics(
+                node_cfg, job_ids
+            ).items()
+        }
 
     def _get_job_with_presence(
         self, node_id: str, job_id: str
@@ -1400,47 +1443,6 @@ class Route2SlurmAdapter:
         jobs.sort(key=lambda j: j.submitted_at, reverse=True)
         return jobs[:limit]
 
-    def list_reservations(
-        self,
-        node_id: str,
-        *,
-        jobs: Optional[Sequence[RawSlurmJob]] = None,
-    ) -> List[RawSlurmReservation]:
-        node_cfg = self._require_node(node_id)
-        rc, stdout, stderr = self._dispatch_command(
-            node_cfg,
-            agent_path="/slurm/scontrol-reservations",
-            agent_payload={},
-            local_argv=[
-                self._bin_cmd(node_cfg, "scontrol"),
-                "show",
-                "reservation",
-                "-o",
-            ],
-        )
-        if rc != 0:
-            raise AdapterError(
-                f"scontrol show reservation failed on {node_id}: {stderr.strip() or f'exit {rc}'}"
-            )
-
-        text = stdout.strip()
-        if not text or "no reservations in the system" in text.lower():
-            return []
-
-        reservations: List[RawSlurmReservation] = []
-        for line in text.splitlines():
-            line = line.strip()
-            if not line or "ReservationName=" not in line:
-                continue
-            res = self._parse_reservation_line(node_cfg, line)
-            if res is not None:
-                reservations.append(res)
-
-        if any(not r.whole_node and not r.gpu_indices for r in reservations):
-            self._populate_missing_gpu_indices(node_cfg, reservations, jobs=jobs)
-
-        return reservations
-
     # ------------------------------------------------------------------
     # SlurmAdapter write mutations
     # ------------------------------------------------------------------
@@ -1451,11 +1453,6 @@ class Route2SlurmAdapter:
             user = validate_username(submission.local_username)
             partition = validate_partition(submission.partition)
             qos = validate_qos(submission.qos)
-            res_name = (
-                validate_reservation_name(submission.reservation_name)
-                if submission.reservation_name
-                else None
-            )
             cleaned_dep = (
                 validate_dependency(submission.dependency)
                 if submission.dependency is not None
@@ -1518,8 +1515,6 @@ class Route2SlurmAdapter:
                 f"--chdir={submission.work_dir}",
             ]
         )
-        if res_name:
-            argv.append(f"--reservation={res_name}")
         if cleaned_dep:
             argv.append(f"--dependency={cleaned_dep}")
         if sbatch_hold:
@@ -1631,8 +1626,6 @@ class Route2SlurmAdapter:
                         updates["command"] = submission.command
                     if fetched.script_path is None and submission.script_path:
                         updates["script_path"] = submission.script_path
-                    if fetched.reservation_name is None and res_name:
-                        updates["reservation_name"] = res_name
                     if fetched.dependency is None and cleaned_dep:
                         updates["dependency"] = cleaned_dep
                     return fetched.model_copy(update=updates) if updates else fetched
@@ -1667,7 +1660,6 @@ class Route2SlurmAdapter:
             walltime_limit_minutes=submission.walltime_limit_minutes,
             elapsed_minutes=0,
             submitted_at=self._clock(),
-            reservation_name=res_name,
             dependency=cleaned_dep,
             command=submission.command,
             script_path=submission.script_path,
@@ -1825,105 +1817,6 @@ class Route2SlurmAdapter:
         if rc != 0:
             raise AdapterError(
                 f"scancel failed on {node_id}: {stderr.strip() or f'exit {rc}'}"
-            )
-
-    def create_reservation(
-        self, reservation: RawSlurmReservation
-    ) -> RawSlurmReservation:
-        node_cfg = self._require_node(reservation.node_id)
-        try:
-            res_name = validate_reservation_name(reservation.reservation_name)
-            users = [validate_username(u) for u in reservation.local_usernames]
-            if reservation.reason is not None and "\x00" in reservation.reason:
-                raise ValueError("reason must not contain null bytes")
-            reason_comment = (
-                validate_single_line_reason(reservation.reason)
-                if reservation.reason and reservation.reason.strip()
-                else None
-            )
-        except ValueError as exc:
-            raise AdapterError(str(exc)) from exc
-        if not users:
-            raise AdapterError("Reservation requires at least one local_username")
-
-        start_utc = (
-            reservation.start_time.astimezone(timezone.utc)
-            if reservation.start_time.tzinfo
-            else reservation.start_time.replace(tzinfo=timezone.utc)
-        )
-        end_utc = (
-            reservation.end_time.astimezone(timezone.utc)
-            if reservation.end_time.tzinfo
-            else reservation.end_time.replace(tzinfo=timezone.utc)
-        )
-        slurm_node = self._slurm_node_name(reservation.node_id)
-
-        argv = [
-            self._bin_cmd(node_cfg, "scontrol"),
-            "create",
-            "reservation",
-            f"ReservationName={res_name}",
-            *format_reservation_time_args(start_utc, end_utc, now=self._clock()),
-            f"Users={','.join(users)}",
-            f"Nodes={slurm_node}",
-            "Flags=IGNORE_JOBS",
-        ]
-        if (
-            not reservation.whole_node
-            and node_cfg.reservation_scope != "whole_node_only"
-        ):
-            argv.append(f"TRES=gres/gpu={reservation.gpu_count}")
-        if reason_comment is not None:
-            argv.append(f"Comment={reason_comment}")
-
-        rc, _, stderr = self._dispatch_command(
-            node_cfg,
-            agent_path="/slurm/reservation/create",
-            agent_payload={
-                "reservation_name": res_name,
-                "local_usernames": users,
-                "gpu_count": reservation.gpu_count,
-                "whole_node": reservation.whole_node,
-                "start_time": start_utc.isoformat(),
-                "end_time": end_utc.isoformat(),
-                "reason": reason_comment,
-                "slurm_node_name": slurm_node,
-            },
-            local_argv=argv,
-        )
-        if rc != 0:
-            raise AdapterError(
-                f"scontrol create reservation failed on {reservation.node_id}: {stderr.strip() or f'exit {rc}'}"
-            )
-
-        created = reservation.model_copy(deep=True)
-        if "IGNORE_JOBS" not in created.flags:
-            created.flags.append("IGNORE_JOBS")
-        if created.whole_node and not created.gpu_indices:
-            created.gpu_indices = list(range(node_cfg.gpu_count))
-        elif not created.whole_node and not created.gpu_indices:
-            created.gpu_indices = list(range(created.gpu_count))
-        return created
-
-    def delete_reservation(self, node_id: str, reservation_name: str) -> None:
-        node_cfg = self._require_node(node_id)
-        try:
-            res_name = validate_reservation_name(reservation_name)
-        except ValueError as exc:
-            raise AdapterError(str(exc)) from exc
-        rc, _, stderr = self._dispatch_command(
-            node_cfg,
-            agent_path="/slurm/reservation/delete",
-            agent_payload={"reservation_name": res_name},
-            local_argv=[
-                self._bin_cmd(node_cfg, "scontrol"),
-                "delete",
-                f"ReservationName={res_name}",
-            ],
-        )
-        if rc != 0:
-            raise AdapterError(
-                f"scontrol delete reservation failed on {node_id}: {stderr.strip() or f'exit {rc}'}"
             )
 
     def drain_node(self, node_id: str, reason: str) -> None:
@@ -2322,6 +2215,27 @@ class Route2SlurmAdapter:
                     mem_gb=actual_mem_gb,
                 )
 
+        # 5. Effective per-job RAM ceiling fallback for PENDING jobs (C2 SPEC):
+        #    RUNNING jobs populate mem_limit_gb from cgroup memory.max in list_jobs();
+        #    PENDING jobs fall back to MinMemoryNode (or node shared pool cap for CR_Core GPU jobs).
+        mem_limit_gb: Optional[float] = None
+        if norm == "pending":
+            min_mem_node_gb = _parse_slurm_mem_gb(kv.get("MinMemoryNode", ""))
+            if min_mem_node_gb > 0.0:
+                mem_limit_gb = min_mem_node_gb
+            elif gpu_count > 0:
+                cached_part = self._get_fresh_cached_partition_default(
+                    node_id, partition, self._clock()
+                )
+                if cached_part is not None and cached_part.is_shared_ram:
+                    node_cfg_for_cap = self._config.get_node(node_id)
+                    if node_cfg_for_cap is not None and node_cfg_for_cap.allocatable_mem_gb > 0:
+                        mem_limit_gb = float(node_cfg_for_cap.allocatable_mem_gb)
+                elif "mem_gb" in present:
+                    mem_limit_gb = mem_gb
+            elif "mem_gb" in present:
+                mem_limit_gb = mem_gb
+
         comment = kv.get("Comment", "")
         lease_id = comment.removeprefix("labrack:lease:") if comment.startswith("labrack:lease:") else None
         job = RawSlurmJob(
@@ -2336,6 +2250,7 @@ class Route2SlurmAdapter:
             gpu_count=gpu_count,
             allocated_gpu_indices=allocated_indices,
             allocated_cpu_cores=allocated_cpu_cores,
+            mem_limit_gb=mem_limit_gb,
             cpus=max(1, cpus),
             mem_gb=mem_gb if mem_gb > 0.0 else 1.0,
             walltime_limit_minutes=_parse_slurm_duration_minutes(
@@ -2385,6 +2300,16 @@ class Route2SlurmAdapter:
                     if sc.mem_observed_used_gb is not None
                     else sq.mem_observed_used_gb
                 ),
+                "mem_limit_gb": (
+                    sc.mem_limit_gb
+                    if sc.mem_limit_gb is not None
+                    else sq.mem_limit_gb
+                ),
+                "mem_swap_used_gb": (
+                    sc.mem_swap_used_gb
+                    if sc.mem_swap_used_gb is not None
+                    else sq.mem_swap_used_gb
+                ),
                 "cpus": sc.cpus if use_sc_cpus else sq.cpus,
                 "mem_gb": sc.mem_gb if use_sc_mem else sq.mem_gb,
                 "reservation_name": sc.reservation_name or sq.reservation_name,
@@ -2399,180 +2324,3 @@ class Route2SlurmAdapter:
                 "estimated_start_at": sc.estimated_start_at or sq.estimated_start_at,
             }
         )
-
-    def _parse_reservation_line(
-        self, node_cfg: NodeConfig, line: str
-    ) -> Optional[RawSlurmReservation]:
-        kv = _parse_key_value_line(line)
-        name = kv.get("ReservationName", "").strip()
-        if not name:
-            return None
-
-        start_time = _parse_slurm_datetime(kv.get("StartTime", "")) or self._clock()
-        end_time = _parse_slurm_datetime(kv.get("EndTime", "")) or start_time
-
-        users_raw = _clean_nullable(kv.get("Users")) or ""
-        local_usernames = [
-            u.strip().split("(")[0]
-            for u in users_raw.split(",")
-            if u.strip() and u.strip().lower() not in {"(null)", "none"}
-        ]
-
-        flags_raw = _clean_nullable(kv.get("Flags")) or ""
-        flags = [f.strip() for f in flags_raw.split(",") if f.strip()]
-
-        tres_str = kv.get("TRES", "")
-        gres_str = kv.get("GRES", "")
-        gpu_count = _extract_gpu_count_from_tres(tres_str)
-        if gpu_count is None:
-            gpu_count = _extract_gpu_count_from_gres(gres_str)
-
-        gpu_indices: List[int] = []
-        for source in (tres_str, gres_str, kv.get("GRES_IDX", "")):
-            if "IDX:" in source:
-                gpu_indices = _parse_idx_spec(source)
-                if gpu_indices:
-                    break
-
-        whole_node = (
-            "ALL_NODES" in flags
-            or "WHOLE_NODE" in flags
-            or (
-                "MAINT" in flags
-                and (gpu_count is None or gpu_count == 0)
-                and not gpu_indices
-            )
-            or (
-                node_cfg.reservation_scope == "whole_node_only"
-                and not gpu_indices
-            )
-            or (
-                (gpu_count is None or gpu_count == 0)
-                and kv.get("CoreCnt", "").isdigit()
-                and int(kv["CoreCnt"]) >= node_cfg.allocatable_cpus
-            )
-        )
-
-        if whole_node:
-            resolved_gpu_count = max(1, gpu_count or node_cfg.gpu_count)
-            resolved_gpu_indices = list(range(min(resolved_gpu_count, node_cfg.gpu_count)))
-        else:
-            resolved_gpu_count = max(1, gpu_count or len(gpu_indices) or 1)
-            resolved_gpu_indices = gpu_indices
-
-        return RawSlurmReservation(
-            reservation_name=name,
-            node_id=node_cfg.node_id,
-            local_usernames=local_usernames,
-            gpu_count=resolved_gpu_count,
-            gpu_indices=resolved_gpu_indices,
-            whole_node=whole_node,
-            start_time=start_time,
-            end_time=end_time,
-            flags=flags or ["IGNORE_JOBS"],
-            reason=_clean_nullable(kv.get("Comment")),
-        )
-
-    def _populate_missing_gpu_indices(
-        self,
-        node_cfg: NodeConfig,
-        reservations: List[RawSlurmReservation],
-        *,
-        jobs: Optional[Sequence[RawSlurmJob]] = None,
-    ) -> None:
-        """Deterministically assign synthetic gpu_indices when Slurm omits IDX: on TRES=gres/gpu=N."""
-        resolved_jobs: List[RawSlurmJob]
-        if jobs is not None:
-            resolved_jobs = list(jobs)
-        else:
-            try:
-                resolved_jobs = self.list_jobs(node_cfg.node_id)
-            except AdapterError:
-                resolved_jobs = []
-
-        running_by_res: Dict[str, List[int]] = {}
-        busy_all: Set[int] = set()
-        for job in resolved_jobs:
-            if normalize_slurm_state(job.raw_state) in _ALLOCATED_STATES:
-                for idx in sorted(job.allocated_gpu_indices):
-                    if 0 <= idx < node_cfg.gpu_count:
-                        busy_all.add(idx)
-                        if job.reservation_name:
-                            bucket = running_by_res.setdefault(job.reservation_name, [])
-                            if idx not in bucket:
-                                bucket.append(idx)
-
-        claimed: Set[int] = set()
-        for res in reservations:
-            if res.whole_node:
-                claimed.update(range(node_cfg.gpu_count))
-            elif res.gpu_indices:
-                claimed.update(res.gpu_indices)
-
-        pending_fill = [
-            r for r in reservations if not r.whole_node and not r.gpu_indices
-        ]
-        pending_fill.sort(key=lambda r: (r.start_time, r.reservation_name))
-
-        # Pass 1: Bind actual allocated GPU indices from active running jobs first
-        # so later-starting running reservations are never stolen by earlier idle ones,
-        # and then complete any remaining GPU slots for those active reservations.
-        running_reservations = [
-            r for r in pending_fill if running_by_res.get(r.reservation_name)
-        ]
-        idle_reservations = [
-            r for r in pending_fill if not running_by_res.get(r.reservation_name)
-        ]
-
-        seeded_by_name: Dict[str, List[int]] = {}
-        for res in running_reservations:
-            chosen: List[int] = []
-            for idx in running_by_res.get(res.reservation_name, []):
-                if idx not in chosen and idx not in claimed:
-                    chosen.append(idx)
-                    claimed.add(idx)
-                    if len(chosen) >= res.gpu_count:
-                        break
-            seeded_by_name[res.reservation_name] = chosen
-
-        for res in running_reservations:
-            chosen = seeded_by_name[res.reservation_name]
-            if len(chosen) < res.gpu_count:
-                for idx in range(node_cfg.gpu_count):
-                    if idx not in claimed and idx not in chosen:
-                        chosen.append(idx)
-                        if len(chosen) >= res.gpu_count:
-                            break
-            if len(chosen) < res.gpu_count:
-                for idx in range(node_cfg.gpu_count):
-                    if idx not in chosen:
-                        chosen.append(idx)
-                        if len(chosen) >= res.gpu_count:
-                            break
-            res.gpu_indices = sorted(chosen[: res.gpu_count])
-            claimed.update(res.gpu_indices)
-
-        # Pass 2: Assign lowest remaining idle unreserved indices to idle reservations
-        # first (so synthetic hints do not mask non-reservation busy GPUs as free),
-        # then fall back to remaining unreserved indices when IGNORE_JOBS overlaps busy GPUs.
-        for res in idle_reservations:
-            chosen = []
-            for idx in range(node_cfg.gpu_count):
-                if idx not in claimed and idx not in busy_all and idx not in chosen:
-                    chosen.append(idx)
-                    if len(chosen) >= res.gpu_count:
-                        break
-            if len(chosen) < res.gpu_count:
-                for idx in range(node_cfg.gpu_count):
-                    if idx not in claimed and idx not in chosen:
-                        chosen.append(idx)
-                        if len(chosen) >= res.gpu_count:
-                            break
-            if len(chosen) < res.gpu_count:
-                for idx in range(node_cfg.gpu_count):
-                    if idx not in chosen:
-                        chosen.append(idx)
-                        if len(chosen) >= res.gpu_count:
-                            break
-            res.gpu_indices = sorted(chosen[: res.gpu_count])
-            claimed.update(res.gpu_indices)

@@ -20,8 +20,8 @@ dependencies = [
 lab = "labrack.cli:main"
 labrack = "labrack.cli:main"
 labgpu = "labrack.cli:main"
-labrack-mcp = "labrack.mcp_server:serve"
-labgpu-mcp = "labrack.mcp_server:serve"
+labrack-mcp = "labrack.mcp_server:main"
+labgpu-mcp = "labrack.mcp_server:main"
 
 [project.optional-dependencies]
 dev = [

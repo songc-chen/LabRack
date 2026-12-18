@@ -139,7 +139,7 @@ export function LaunchJobModal({
   const [leaseSubmitted, setLeaseSubmitted] = useState(false);
   const [leaseReason, setLeaseReason] = useState("");
   const [leaseStart, setLeaseStart] = useState("");
-  const [jupyter, setJupyter] = useState(true);
+  const [jupyter, setJupyter] = useState(false);
   const [warning, setWarning] = useState<string | null>(null);
   const lease = leaseCopy(dict);
   const [submittedJob, setSubmittedJob] = useState<{
@@ -332,9 +332,15 @@ export function LaunchJobModal({
       ? `${trimmedScript} ${trimmedArgs}`
       : trimmedScript || trimmedArgs || "python train.py";
 
+  const isGpuSharedRam =
+    !isCpuOnly &&
+    Boolean(
+      activeNode.gpu_shared_ram_mode ||
+        activeNode.host_resources?.gpu_shared_ram_mode,
+    );
   const cpuFlag =
     cpusOverride.trim() ? ` --cpus ${effectiveCpus}` : "";
-  const memFlag = memOverride.trim() ? ` --mem ${effectiveMemGb}` : "";
+  const memFlag = !isGpuSharedRam && memOverride.trim() ? ` --mem ${effectiveMemGb}` : "";
   const cwdLabFlag = trimmedWorkDir
     ? ` --cwd ${shellQuoteIfNeeded(trimmedWorkDir)}`
     : "";
@@ -344,7 +350,7 @@ export function LaunchJobModal({
 
   const labCmd =
     mode === "dev"
-      ? `lab dev --node ${activeNode.node_id} --gpus ${effectiveGpus} --time ${effectiveWalltimeLabel}${cpuFlag}${memFlag}${jupyter ? "" : " --no-jupyter"}${approvalRequired && leaseReason.trim() ? ` --reason ${shellQuoteIfNeeded(leaseReason.trim())}` : ""}${approvalRequired && leaseStart ? ` --earliest-start ${new Date(leaseStart).toISOString()}` : ""}`
+      ? `lab dev --node ${activeNode.node_id} --gpus ${effectiveGpus} --time ${effectiveWalltimeLabel}${cpuFlag}${memFlag}${jupyter ? " --jupyter" : ""}${approvalRequired && leaseReason.trim() ? ` --reason ${shellQuoteIfNeeded(leaseReason.trim())}` : ""}${approvalRequired && leaseStart ? ` --earliest-start ${new Date(leaseStart).toISOString()}` : ""}`
       : isRerunMode
         ? execMode === "script" && trimmedScript
           ? `lab run --node ${activeNode.node_id} --gpus ${effectiveGpus} --time ${effectiveWalltimeLabel}${cpuFlag}${memFlag}${cwdLabFlag} --script ${shellQuoteIfNeeded(trimmedScript)}`
@@ -355,10 +361,10 @@ export function LaunchJobModal({
 
   const slurmCmd =
     mode === "dev"
-      ? `srun --qos=dev --gres=gpu:1 --cpus-per-task=${effectiveCpus} --mem=${formatGbCompact(effectiveMemGb)}G --time=${effectiveSlurmTime} --pty bash`
+      ? `srun --qos=dev --gres=gpu:1 --cpus-per-task=${effectiveCpus}${isGpuSharedRam ? "" : ` --mem=${formatGbCompact(effectiveMemGb)}G`} --time=${effectiveSlurmTime} --pty bash`
       : isCpuOnly
         ? `sbatch --partition=${cpuPartition} --qos=normal --cpus-per-task=${effectiveCpus}${memOverride.trim() ? ` --mem=${formatGbCompact(effectiveMemGb)}G` : ""} --time=${effectiveSlurmTime}${chdirSlurmFlag} --wrap="${previewCommand}"`
-        : `sbatch --qos=normal --gres=gpu:${effectiveGpus} --cpus-per-task=${effectiveCpus} --mem=${formatGbCompact(effectiveMemGb)}G --time=${effectiveSlurmTime}${chdirSlurmFlag} --wrap="${previewCommand}"`;
+        : `sbatch --qos=normal --gres=gpu:${effectiveGpus} --cpus-per-task=${effectiveCpus}${isGpuSharedRam ? "" : ` --mem=${formatGbCompact(effectiveMemGb)}G`} --time=${effectiveSlurmTime}${chdirSlurmFlag} --wrap="${previewCommand}"`;
 
   const showQueueNotice =
     gpuCount >= 0 &&
@@ -454,7 +460,7 @@ export function LaunchJobModal({
           duration_minutes: walltimeMinutes,
           jupyter,
           ...(parsedCpus !== null && { cpus: parsedCpus }),
-          ...(parsedMem !== null && { mem_gb: parsedMem }),
+          ...(!isGpuSharedRam && parsedMem !== null && { mem_gb: parsedMem }),
           ...(approvalRequired && {
             reason: leaseReason.trim(),
             ...(leaseStart && { earliest_start: new Date(leaseStart).toISOString() }),
@@ -591,8 +597,8 @@ export function LaunchJobModal({
         qos: "normal",
         gpu_count: effectiveGpus,
         cpus: parsedCpus,
-        // For CPU-only without explicit RAM override, omit mem_gb so Slurm DefMemPerCPU governs.
-        mem_gb: parsedMem,
+        // Omit mem_gb for GPU jobs on CR_Core shared-RAM workstations and for CPU-only default requests.
+        mem_gb: isGpuSharedRam ? null : parsedMem,
         walltime_minutes: effectiveWalltimeMinutes,
         work_dir: trimmedWorkDir,
         script_path: trimmedScript,
@@ -889,24 +895,30 @@ export function LaunchJobModal({
                   onChange={(e) => setCpusOverride(e.target.value)}
                 />
               </label>
-              <label className="flex flex-col gap-1.5">
-                <span className="text-[12.5px] font-semibold text-text-secondary">
-                  {dict.launchHostRamOptional}
-                </span>
-                <Input
-                  type="number"
-                  min={1}
-                  max={
-                    isCpuOnly && activeNode.cpu_partition_max_mem_gb !== null
-                      ? activeNode.cpu_partition_max_mem_gb
-                      : allocatableMemGb
-                  }
-                  className="tabular-nums"
-                  value={memOverride}
-                  placeholder={gpuCount >= 0 ? formatGbCompact(defaultMemGb) : undefined}
-                  onChange={(e) => setMemOverride(e.target.value)}
-                />
-              </label>
+              {isGpuSharedRam ? (
+                <div className="flex flex-col justify-center gap-1 rounded-[10px] border border-hairline bg-surface-subtle px-3 py-2 text-[12px] text-text-secondary">
+                  {dict.launchSharedRamNotice}
+                </div>
+              ) : (
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-[12.5px] font-semibold text-text-secondary">
+                    {dict.launchHostRamOptional}
+                  </span>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={
+                      isCpuOnly && activeNode.cpu_partition_max_mem_gb !== null
+                        ? activeNode.cpu_partition_max_mem_gb
+                        : allocatableMemGb
+                    }
+                    className="tabular-nums"
+                    value={memOverride}
+                    placeholder={gpuCount >= 0 ? formatGbCompact(defaultMemGb) : undefined}
+                    onChange={(e) => setMemOverride(e.target.value)}
+                  />
+                </label>
+              )}
             </div>
           )}
 

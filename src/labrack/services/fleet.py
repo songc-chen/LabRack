@@ -12,6 +12,7 @@ from labrack.identity import IdentityResolver
 from labrack.services.fairshare import FairshareService
 from labrack.services.partition_defaults import (
     fetch_node_partition_defaults,
+    is_gpu_shared_ram_mode,
     resolve_partition_preview_defaults,
 )
 from labrack.store import OperationalStore
@@ -35,8 +36,6 @@ from labrack.models import (
     RawSlurmDiagnostics,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
-    ReservationView,
 )
 from labrack.ranking import pending_pool_ranks, sort_pending_same_pool
 from labrack.translator import normalize_slurm_state, translate_job_state
@@ -329,15 +328,11 @@ class FleetService:
         staleness_limit = self._config.policy.telemetry_staleness_seconds
         slurm_node: Optional[RawSlurmNode] = None
         raw_jobs: List[RawSlurmJob] = []
-        raw_reservations: List[RawSlurmReservation] = []
         jobs_loaded = False
         try:
             slurm_node = self._slurm.get_node(node_cfg.node_id)
             raw_jobs = self._slurm.list_jobs(node_cfg.node_id)
             jobs_loaded = True
-            raw_reservations = self._slurm.list_reservations(
-                node_cfg.node_id, jobs=raw_jobs
-            )
         except AdapterError:
             slurm_node = None
 
@@ -406,10 +401,6 @@ class FleetService:
         else:
             health, health_note = "unknown", "Scheduler availability has not been confirmed."
 
-        # Translate active and upcoming scheduled reservations
-        active_reservations = self._build_reservations(raw_reservations, now)
-        upcoming_reservations = self._build_upcoming_reservations(raw_reservations, now)
-
         # Separate running jobs first so GPU slots & remaining capacity are resolved before translating wait reasons
         running_raw = [
             j for j in raw_jobs if normalize_slurm_state(j.raw_state) in _ALLOCATED_STATES
@@ -429,7 +420,6 @@ class FleetService:
             slurm_node=slurm_node,
             telemetry=telemetry,
             running_jobs=running_raw,
-            active_reservations=active_reservations,
         )
 
         # Compute summary counts strictly from resolved GPU slots
@@ -462,6 +452,8 @@ class FleetService:
             free_mem_gb=ctx_free_mem_gb,
         )
 
+        gpu_shared_ram_mode = is_gpu_shared_ram_mode(node_cfg, part_map)
+        fresh_telemetry = telemetry if telemetry is not None and not is_stale else None
         host_resources = HostResourceBreakdown(
             sampled_at=telemetry.sampled_at if telemetry else None,
             observed_cpu_pct=telemetry.cpu_observed_pct if telemetry else None,
@@ -480,6 +472,22 @@ class FleetService:
             allocatable_mem_gb=float(node_cfg.allocatable_mem_gb),
             total_cpus=node_cfg.total_cpus,
             total_mem_gb=float(node_cfg.total_mem_gb),
+            gpu_shared_ram_mode=gpu_shared_ram_mode,
+            shared_pool_mem_live_gb=(
+                fresh_telemetry.shared_pool_mem_live_gb if fresh_telemetry else None
+            ),
+            shared_pool_mem_high_gb=(
+                fresh_telemetry.shared_pool_mem_high_gb if fresh_telemetry else None
+            ),
+            shared_pool_mem_max_gb=(
+                fresh_telemetry.shared_pool_mem_max_gb if fresh_telemetry else None
+            ),
+            shared_pool_swap_used_gb=(
+                fresh_telemetry.shared_pool_swap_used_gb if fresh_telemetry else None
+            ),
+            shared_pool_swap_max_gb=(
+                fresh_telemetry.shared_pool_swap_max_gb if fresh_telemetry else None
+            ),
         )
 
         presets = []
@@ -524,7 +532,6 @@ class FleetService:
             gpu_count=node_cfg.gpu_count,
             gpu_vram_gb=node_cfg.gpu_vram_gb,
             slurm_version=node_cfg.slurm_version,
-            reservation_scope=node_cfg.reservation_scope,
             health=health,  # type: ignore[arg-type]
             health_note=health_note,
             telemetry_sampled_at=telemetry.sampled_at if telemetry else None,
@@ -548,6 +555,7 @@ class FleetService:
                 if telemetry is not None and not is_stale
                 else None
             ),
+            gpu_shared_ram_mode=gpu_shared_ram_mode,
             default_cpus_per_gpu=default_cpus_per_gpu,
             default_mem_gb_per_gpu=default_mem_gb_per_gpu,
             default_mem_gb_per_cpu=default_mem_gb_per_cpu,
@@ -558,8 +566,6 @@ class FleetService:
             dev_qos_max_walltime_minutes=self._config.policy.dev_qos_max_walltime_minutes,
             host_resources=host_resources,
             gpus=gpus,
-            active_reservations=active_reservations,
-            upcoming_reservations=upcoming_reservations,
             running_jobs=running_views,
             queue=queue_views,
             debug_command_presets=presets,
@@ -573,7 +579,6 @@ class FleetService:
         slurm_node: Optional[RawSlurmNode],
         telemetry: Optional[RawNodeTelemetry],
         running_jobs: List[RawSlurmJob],
-        active_reservations: List[ReservationView],
     ) -> List[GpuSlotView]:
         samples: Dict[int, Optional[RawGpuTelemetry]] = {}
         for sample in telemetry.gpus if telemetry else []:
@@ -582,7 +587,6 @@ class FleetService:
 
         count = node_cfg.gpu_count
         jobs: Dict[int, Optional[RawSlurmJob]] = {}
-        reservations: Dict[int, Optional[ReservationView]] = {}
         uncertain = (
             slurm_node is None
             or not slurm_node.allocation_data_known
@@ -600,20 +604,6 @@ class FleetService:
                     jobs[index] = None
                 else:
                     jobs[index] = job
-        for res in active_reservations:
-            indices = range(count) if res.whole_node else res.gpu_indices
-            if not res.whole_node and (
-                node_cfg.reservation_scope == "whole_node_only"
-                or len(indices) != len(set(indices))
-                or len(set(indices)) != res.gpu_count
-            ):
-                uncertain = True
-            for index in indices:
-                if not 0 <= index < count or index in reservations:
-                    uncertain = True
-                    reservations[index] = None
-                else:
-                    reservations[index] = res
 
         slots = []
         for index in range(count):
@@ -630,27 +620,15 @@ class FleetService:
                 continue
 
             job = jobs.get(index)
-            res = reservations.get(index)
-            if res:
-                slot.state = "reserved"
-                slot.owner = res.owners[0] if res.owners else None
-                slot.reservation_name = res.reservation_name
-                slot.reservation = GpuReservationRef(
-                    reservation_name=res.reservation_name, reserved_until=res.end_time,
-                    owners=res.owners, reason=res.reason,
-                )
             if job:
                 slot.state = "busy_dev" if job.lease_id or job.qos == "dev" else "busy_batch"
                 slot.owner = self._identity.resolve(node_cfg.node_id, job.local_username)
                 slot.job_id = job.job_id
                 slot.qos = job.qos
                 slot.enforceable_limit = job.enforced_limit
-                if res is None:
-                    slot.reservation_name = job.reservation_name
-                    slot.reservation = GpuReservationRef(
-                        job_id=job.job_id, qos=job.qos, owners=[slot.owner],
-                        reservation_name=job.reservation_name,
-                    )
+                slot.reservation = GpuReservationRef(
+                    job_id=job.job_id, qos=job.qos, owners=[slot.owner],
+                )
                 if gpu and gpu.suspected_low_compute_minutes >= self._config.policy.idle_squatting_window_minutes:
                     slot.attention_flag = "low_compute"
                     slot.attention_label = f"Low compute ({gpu.suspected_low_compute_minutes}m)"
@@ -659,60 +637,9 @@ class FleetService:
                     slot.state = "externally_occupied"
                 slot.attention_flag = "externally_occupied"
                 slot.attention_label = "Externally occupied (unmanaged GPU process)"
-            elif not job and not res and gpu and not gpu.active_pids and not uncertain:
+            elif not job and gpu and not gpu.active_pids and not uncertain:
                 slot.state = "free"
         return slots
-
-    def _to_reservation_view(
-        self, res: RawSlurmReservation, now: datetime
-    ) -> ReservationView:
-        now_utc = _ensure_utc(now)
-        res_start = _ensure_utc(res.start_time)
-        res_end = _ensure_utc(res.end_time)
-        owners = [
-            self._identity.resolve(res.node_id, local_name)
-            for local_name in res.local_usernames
-        ]
-        remaining_minutes = max(0, int((res_end - now_utc).total_seconds() // 60))
-        return ReservationView(
-            reservation_name=res.reservation_name,
-            node_id=res.node_id,
-            owners=owners,
-            gpu_count=res.gpu_count,
-            gpu_indices=list(res.gpu_indices),
-            whole_node=res.whole_node,
-            start_time=res_start,
-            end_time=res_end,
-            remaining_minutes=remaining_minutes,
-            non_preemptive="IGNORE_JOBS" in res.flags,
-            reason=res.reason,
-        )
-
-    def _build_reservations(
-        self, raw_reservations: List[RawSlurmReservation], now: datetime
-    ) -> List[ReservationView]:
-        now_utc = _ensure_utc(now)
-        active: List[ReservationView] = []
-        for res in raw_reservations:
-            res_start = _ensure_utc(res.start_time)
-            res_end = _ensure_utc(res.end_time)
-            if not res_start <= now_utc < res_end:
-                continue
-            active.append(self._to_reservation_view(res, now_utc))
-        return active
-
-    def _build_upcoming_reservations(
-        self, raw_reservations: List[RawSlurmReservation], now: datetime
-    ) -> List[ReservationView]:
-        now_utc = _ensure_utc(now)
-        upcoming: List[ReservationView] = []
-        for res in raw_reservations:
-            res_start = _ensure_utc(res.start_time)
-            res_end = _ensure_utc(res.end_time)
-            if res_start > now_utc and res_end > res_start:
-                upcoming.append(self._to_reservation_view(res, now_utc))
-        upcoming.sort(key=lambda item: (item.start_time, item.reservation_name))
-        return upcoming
 
     @staticmethod
     def _reconcile_node_allocation_from_jobs(
@@ -988,6 +915,14 @@ class FleetService:
             mem_observed_used_gb=(
                 raw.mem_observed_used_gb
                 if normalized in _ALLOCATED_STATES
+                else None
+            ),
+            mem_limit_gb=raw.mem_limit_gb,
+            mem_swap_used_gb=(
+                raw.mem_swap_used_gb
+                if normalized in _ALLOCATED_STATES
+                and raw.mem_swap_used_gb is not None
+                and raw.mem_swap_used_gb > 0
                 else None
             ),
             requested_cpus=raw.cpus,

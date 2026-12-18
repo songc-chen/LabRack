@@ -40,6 +40,19 @@ class RawPartitionDefaults(BaseModel):
     def_mem_gb_per_cpu: Optional[float] = None
     max_cpus_per_node: Optional[int] = None
     max_time_minutes: Optional[int] = None
+    select_type_parameters: Optional[str] = None
+
+    @property
+    def is_shared_ram(self) -> bool:
+        """True when live Slurm reports ``CR_CORE`` (without ``CR_CORE_MEMORY``)."""
+        if not self.select_type_parameters:
+            return False
+        tokens = {
+            tok.strip().upper()
+            for tok in self.select_type_parameters.split(",")
+            if tok.strip()
+        }
+        return "CR_CORE" in tokens and "CR_CORE_MEMORY" not in tokens
 
 
 class RawSlurmNode(BaseModel):
@@ -83,6 +96,8 @@ class RawSlurmJob(BaseModel):
     allocated_gpu_indices: List[int] = Field(default_factory=list)
     allocated_cpu_cores: List[int] = Field(default_factory=list)
     mem_observed_used_gb: Optional[float] = None
+    mem_limit_gb: Optional[float] = None
+    mem_swap_used_gb: Optional[float] = None
     cpus: int = Field(default=1, ge=1)
     mem_gb: float = Field(default=1.0, gt=0.0)
     walltime_limit_minutes: int = Field(default=60, ge=1)
@@ -120,7 +135,6 @@ class RawJobSubmission(BaseModel):
     work_dir: str = Field(min_length=1)
     script_path: Optional[str] = None
     command: Optional[str] = None
-    reservation_name: Optional[str] = None
     dependency: Optional[str] = None
     hold: bool = False
 
@@ -135,21 +149,6 @@ class OSIdentityAssertion(BaseModel):
     nonce: str = Field(min_length=1)
     proof: str = Field(min_length=1)
     mechanism: Literal["so_peercred", "munge", "fake"] = "fake"
-
-
-class RawSlurmReservation(BaseModel):
-    """Raw native Slurm Reservation (``scontrol show reservation``)."""
-
-    reservation_name: str
-    node_id: str
-    local_usernames: List[str] = Field(default_factory=list)
-    gpu_count: int = Field(ge=1)
-    gpu_indices: List[int] = Field(default_factory=list)
-    whole_node: bool = False
-    start_time: datetime
-    end_time: datetime
-    flags: List[str] = Field(default_factory=lambda: ["IGNORE_JOBS"])
-    reason: Optional[str] = None
 
 
 class RawGpuTelemetry(BaseModel):
@@ -178,6 +177,12 @@ class RawNodeTelemetry(BaseModel):
     cpu_observed_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     mem_observed_used_gb: float = Field(default=0.0, ge=0.0)
     mem_total_gb: float = Field(gt=0.0)
+    shared_pool_mem_live_gb: Optional[float] = Field(default=None, ge=0.0)
+    shared_pool_mem_high_gb: Optional[float] = Field(default=None, ge=0.0)
+    shared_pool_mem_max_gb: Optional[float] = Field(default=None, ge=0.0)
+    shared_pool_swap_used_gb: Optional[float] = Field(default=None, ge=0.0)
+    shared_pool_swap_max_gb: Optional[float] = Field(default=None, ge=0.0)
+    shared_pool_pressure_some_avg10: Optional[float] = Field(default=None, ge=0.0)
     gpus: List[RawGpuTelemetry] = Field(default_factory=list)
 
 
@@ -197,6 +202,7 @@ class NotificationMessage(BaseModel):
         "admin_request",
         "admin_decision",
         "emergency_termination",
+        "memory_pressure",
     ]
     title: str = Field(min_length=1)
     body: str = Field(min_length=1)
@@ -245,11 +251,10 @@ class ObservedGpuUsage(BaseModel):
 
 
 class GpuReservationRef(BaseModel):
-    """Scheduler capacity committed to a running job or Exclusive Reservation."""
+    """Scheduler capacity committed to a running job."""
 
     job_id: Optional[str] = None
     qos: Optional[QosName] = None
-    reservation_name: Optional[str] = None
     reserved_until: Optional[datetime] = None
     owners: List[JobOwnerRef] = Field(default_factory=list)
     reason: Optional[str] = None
@@ -267,6 +272,12 @@ class HostResourceBreakdown(BaseModel):
     allocatable_mem_gb: float
     total_cpus: int
     total_mem_gb: float
+    gpu_shared_ram_mode: bool = False
+    shared_pool_mem_live_gb: Optional[float] = None
+    shared_pool_mem_high_gb: Optional[float] = None
+    shared_pool_mem_max_gb: Optional[float] = None
+    shared_pool_swap_used_gb: Optional[float] = None
+    shared_pool_swap_max_gb: Optional[float] = None
 
 
 class GpuSlotView(BaseModel):
@@ -287,29 +298,12 @@ class GpuSlotView(BaseModel):
     owner: Optional[JobOwnerRef] = None
     job_id: Optional[str] = None
     qos: Optional[QosName] = None
-    reservation_name: Optional[str] = None
     observed_usage: Optional[ObservedGpuUsage] = None
     reservation: Optional[GpuReservationRef] = None
     enforceable_limit: Optional[EnforceableResourceLimit] = None
     attention_flag: Literal["none", "low_compute", "externally_occupied"] = "none"
     attention_label: Optional[str] = None
     sampled_at: Optional[datetime] = None
-
-
-class ReservationView(BaseModel):
-    """Public view of an active or upcoming Exclusive Reservation."""
-
-    reservation_name: str
-    node_id: str
-    owners: List[JobOwnerRef]
-    gpu_count: int
-    gpu_indices: List[int] = Field(default_factory=list)
-    whole_node: bool = False
-    start_time: datetime
-    end_time: datetime
-    remaining_minutes: int
-    non_preemptive: bool = True
-    reason: Optional[str] = None
 
 
 class PublicJobView(BaseModel):
@@ -337,6 +331,8 @@ class PublicJobView(BaseModel):
     allocated_gpu_indices: List[int] = Field(default_factory=list)
     allocated_cpu_cores: List[int] = Field(default_factory=list)
     mem_observed_used_gb: Optional[float] = None
+    mem_limit_gb: Optional[float] = None
+    mem_swap_used_gb: Optional[float] = None
     requested_cpus: int
     requested_mem_gb: float
     enforceable_limit: Optional[EnforceableResourceLimit] = None
@@ -393,7 +389,6 @@ class NodeStatusView(BaseModel):
     gpu_count: int
     gpu_vram_gb: int
     slurm_version: str
-    reservation_scope: Literal["partial_or_whole_node", "whole_node_only"]
     health: Literal["online", "stale", "offline", "unknown"]
     health_note: Optional[str] = None
     telemetry_sampled_at: Optional[datetime] = None
@@ -413,6 +408,7 @@ class NodeStatusView(BaseModel):
     allocatable_mem_gb: float = 0.0
     os_reserved_mem_gb: float = 0.0
     mem_observed_used_gb: Optional[float] = None
+    gpu_shared_ram_mode: bool = False
     default_cpus_per_gpu: int = 1
     default_mem_gb_per_gpu: float = 1.0
     default_mem_gb_per_cpu: float = 1.0
@@ -423,8 +419,6 @@ class NodeStatusView(BaseModel):
     dev_qos_max_walltime_minutes: int = 120
     host_resources: HostResourceBreakdown
     gpus: List[GpuSlotView]
-    active_reservations: List[ReservationView] = Field(default_factory=list)
-    upcoming_reservations: List[ReservationView] = Field(default_factory=list)
     running_jobs: List[PublicJobView] = Field(default_factory=list)
     queue: List[PublicJobView] = Field(default_factory=list)
     debug_command_presets: List[DebugCommandPreset] = Field(default_factory=list)

@@ -126,7 +126,7 @@ def test_no_implicit_creation(session, args):
 def test_preview_and_auto_attach(session):
     code, out, _ = session.invoke("--cpu-only", "--time", "120", "--dry-run")
     assert code == 0 and json.loads(out) == dict(
-        node_id="worker", gpu_count=0, cpu_only=True, duration_minutes=120, jupyter=True,
+        node_id="worker", gpu_count=0, cpu_only=True, duration_minutes=120, jupyter=False,
     )
     assert session.invoke("auto-attach") == (0, "", "")
     assert len(session.steps) == 1 and not session.writes

@@ -24,7 +24,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -172,20 +171,6 @@ def _make_baseline_adapters():
                 voluntary_yield_active=True,
                 swap_consent_tag="Swapped with Bob's consent",
             ),
-        ],
-        reservations=[
-            RawSlurmReservation(
-                reservation_name="deadline-sprint",
-                node_id="node-3",
-                local_usernames=["alice", "bob"],
-                gpu_count=1,
-                gpu_indices=[2],
-                whole_node=False,
-                start_time=FIXED_NOW - timedelta(hours=1),
-                end_time=FIXED_NOW + timedelta(days=2),
-                flags=["IGNORE_JOBS"],
-                reason="Camera-ready ablation run",
-            )
         ],
     )
 
@@ -404,12 +389,12 @@ def test_telemetry_timestamp_and_three_way_resource_distinction():
     client, _, _, _ = _build_client()
     fleet = client.get("/api/fleet").json()
 
-    # Fleet totals: 9 GPUs = 4 free (n1:1, n2:1, n3:2) + 3 busy + 1 reserved + 1 ext occupied
+    # Fleet totals: 9 GPUs = 5 free (n1:1, n2:1, n3:3) + 3 busy + 0 reserved + 1 ext occupied
     summary = fleet["summary"]
     assert summary["total_gpus"] == 9
-    assert summary["free_gpus"] == 4
+    assert summary["free_gpus"] == 5
     assert summary["busy_gpus"] == 3
-    assert summary["reserved_gpus"] == 1
+    assert summary["reserved_gpus"] == 0
     assert summary["externally_occupied_gpus"] == 1
     assert summary["unavailable_gpus"] == 0
 
@@ -450,10 +435,7 @@ def test_telemetry_timestamp_and_three_way_resource_distinction():
     node3 = nodes_by_id["node-3"]
     assert node3["gpus"][0]["attention_flag"] == "low_compute"
     assert "Low compute (45m)" in node3["gpus"][0]["attention_label"]
-    # Reserved GPU 2 on node-3 shows Exclusive Reservation details.
-    assert node3["gpus"][2]["state"] == "reserved"
-    assert node3["gpus"][2]["reservation_name"] == "deadline-sprint"
-    assert node3["gpus"][2]["reservation"]["reason"] == "Camera-ready ablation run"
+    assert node3["gpus"][2]["state"] == "free"
 
 
 def test_stale_telemetry_and_unreachable_nodes_never_shown_as_free():
@@ -484,10 +466,10 @@ def test_stale_telemetry_and_unreachable_nodes_never_shown_as_free():
     assert node2["unavailable_gpu_count"] == 3
     assert all(g["state"] == "offline" for g in node2["gpus"])
 
-    # Only node-3's 2 free GPUs remain counted as free across the fleet.
+    # Only node-3's 3 free GPUs remain counted as free across the fleet.
     assert fleet["summary"]["online_nodes"] == 1
     assert fleet["summary"]["stale_or_offline_nodes"] == 2
-    assert fleet["summary"]["free_gpus"] == 2
+    assert fleet["summary"]["free_gpus"] == 3
     assert fleet["summary"]["unavailable_gpus"] == 5
 
 
@@ -652,45 +634,6 @@ def test_scheduler_total_disagreement_prevents_free_slot():
     node.gpus_allocated = 2
     slurm.upsert_node(node)
     assert client.get("/api/nodes/node-1").json()["gpus"][1]["state"] == "unknown"
-
-
-def test_reservation_lifetime_overlap_and_enforcement():
-    client, slurm, telemetry, _ = _build_client()
-    res = slurm.list_reservations("node-3")[0].model_copy(update={
-        "node_id": "node-1", "gpu_indices": [0], "local_usernames": ["bob"],
-        "start_time": FIXED_NOW, "end_time": FIXED_NOW + timedelta(hours=1),
-    })
-    slurm.create_reservation(res)
-    snap = telemetry.get_node_telemetry("node-1")
-    snap.gpus[0].unmanaged_pids = [123]
-    telemetry.put_snapshot(snap)
-    slot, free = client.get("/api/nodes/node-1").json()["gpus"]
-    assert slot["state"] == "busy_batch" and slot["owner"]["user_id"] == "alice"
-    assert slot["reservation"]["owners"][0]["user_id"] == "bob"
-    assert slot["attention_flag"] == "externally_occupied"
-    assert free["enforceable_limit"] is None
-    pending = client.get("/api/jobs/node-3/302").json()["job"]
-    assert pending["enforceable_limit"] is None and pending["requested_cpus"] == 60
-    assert client.get("/api/nodes/node-3").json()["gpus"][2]["enforceable_limit"] is None
-    for start, end in [(1, 2), (-1, 0)]:
-        slurm.create_reservation(res.model_copy(update={
-            "reservation_name": f"window-{start}", "whole_node": True,
-            "start_time": FIXED_NOW + timedelta(hours=start),
-            "end_time": FIXED_NOW + timedelta(hours=end),
-        }))
-    view = client.get("/api/nodes/node-1").json()
-    assert len(view["active_reservations"]) == 1
-    assert view["free_gpu_count"] == 1
-
-
-@pytest.mark.parametrize(("node", "indices"), [("node-1", []), ("node-2", [0])])
-def test_unknown_or_unsupported_reservation_scope(node, indices):
-    client, slurm, _, _ = _build_client()
-    if node == "node-2":
-        client.app.state.config.get_node("node-2").reservation_scope = "whole_node_only"
-    res = slurm.list_reservations("node-3")[0]
-    slurm.create_reservation(res.model_copy(update={"node_id": node, "gpu_indices": indices}))
-    assert client.get(f"/api/nodes/{node}").json()["free_gpu_count"] == 0
 
 
 def test_job_lookup_distinguishes_outage_from_absence_and_queue_is_partial():

@@ -27,7 +27,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.store import OperationalStore
 from labrack.cli import main as lab_cli_main
@@ -102,7 +101,6 @@ def _make_harness(
     allow_all_paths: bool = False,
     extra_jobs: Sequence[RawSlurmJob] = (),
     completed_jobs: Sequence[RawSlurmJob] = (),
-    extra_reservations: Sequence[RawSlurmReservation] = (),
 ):
     clock = MutableClock()
     config = load_config(EXAMPLE_CONFIG_PATH)
@@ -163,22 +161,6 @@ def _make_harness(
     ]
     all_jobs = base_jobs + list(extra_jobs)
 
-    reservations = [
-        RawSlurmReservation(
-            reservation_name="deadline-sprint",
-            node_id="node-3",
-            local_usernames=["alice", "bob"],
-            gpu_count=1,
-            gpu_indices=[2],
-            whole_node=False,
-            start_time=INITIAL_NOW - timedelta(hours=1),
-            end_time=INITIAL_NOW + timedelta(days=1),
-            flags=["IGNORE_JOBS"],
-            reason="Camera-ready run",
-        ),
-        *extra_reservations,
-    ]
-
     slurm = FakeSlurmAdapter(
         nodes=[
             RawSlurmNode(
@@ -220,7 +202,6 @@ def _make_harness(
         ],
         jobs=all_jobs,
         completed_jobs=completed_jobs,
-        reservations=reservations,
         max_submit_jobs_per_user=10,
         allow_all_paths=allow_all_paths,
         clock=clock,
@@ -1017,100 +998,6 @@ def test_path_validation_owner_private_history_rerun_and_zero_public_leakage(tmp
 
 
 # ---------------------------------------------------------------------------
-# 6. Active Exclusive Reservation auto-attachment
-# ---------------------------------------------------------------------------
-
-
-def test_active_exclusive_reservation_auto_attachment_and_scope_rules(tmp_path):
-    future_res = RawSlurmReservation(
-        reservation_name="future-res",
-        node_id="node-1",
-        local_usernames=["alice_w1"],
-        gpu_count=1,
-        gpu_indices=[1],
-        whole_node=False,
-        start_time=INITIAL_NOW + timedelta(hours=2),
-        end_time=INITIAL_NOW + timedelta(hours=6),
-        flags=["IGNORE_JOBS"],
-    )
-    app, clock, store, slurm, _ = _make_harness(
-        tmp_path, extra_reservations=[future_res]
-    )
-    try:
-        alice_web = _mint_web_client(
-            app, clock, node_id="node-3", local_username="alice", nonce="res-alice"
-        )
-        carol_web = _mint_web_client(
-            app, clock, node_id="node-3", local_username="carol_c", nonce="res-carol"
-        )
-
-        # Alice holds active 1-GPU reservation "deadline-sprint" on node-3 -> auto-attached.
-        r1 = alice_web.post(
-            "/api/v1/jobs",
-            json={
-                "walltime_minutes": 30,
-                "node_id": "node-3",
-                "qos": "normal",
-                "gpu_count": 1,
-                "work_dir": "/home/alice/proj",
-                "script_path": "/home/alice/proj/train.sh",
-            },
-        )
-        assert r1.status_code == 200, r1.text
-        assert r1.json()["reservation_name"] == "deadline-sprint"
-        assert r1.json()["job"]["reservation_name"] == "deadline-sprint"
-        raw1 = slurm.get_job("node-3", r1.json()["job"]["job_id"])
-        assert raw1 is not None and raw1.reservation_name == "deadline-sprint"
-
-        # Requesting 2 GPUs > partial reservation's 1 GPU -> not attached.
-        r2 = alice_web.post(
-            "/api/v1/jobs",
-            json={
-                "walltime_minutes": 30,
-                "node_id": "node-3",
-                "qos": "normal",
-                "gpu_count": 2,
-                "work_dir": "/home/alice/proj",
-                "script_path": "/home/alice/proj/train.sh",
-            },
-        )
-        assert r2.status_code == 200, r2.text
-        assert r2.json()["reservation_name"] is None
-
-        # Carol is not listed on "deadline-sprint" -> not attached.
-        r3 = carol_web.post(
-            "/api/v1/jobs",
-            json={
-                "walltime_minutes": 30,
-                "node_id": "node-3",
-                "qos": "normal",
-                "gpu_count": 1,
-                "work_dir": "/home/carol_c/proj",
-                "script_path": "/home/carol_c/proj/train.sh",
-            },
-        )
-        assert r3.status_code == 200, r3.text
-        assert r3.json()["reservation_name"] is None
-
-        # Future reservation on node-1 is not yet active -> not attached.
-        r4 = alice_web.post(
-            "/api/v1/jobs",
-            json={
-                "walltime_minutes": 30,
-                "node_id": "node-1",
-                "qos": "normal",
-                "gpu_count": 1,
-                "work_dir": "/home/alice_w1/proj",
-                "script_path": "/home/alice_w1/proj/train.sh",
-            },
-        )
-        assert r4.status_code == 200, r4.text
-        assert r4.json()["reservation_name"] is None
-    finally:
-        store.close()
-
-
-# ---------------------------------------------------------------------------
 # 7. Job cancellation & immutable audit log
 # ---------------------------------------------------------------------------
 
@@ -1326,7 +1213,6 @@ def test_cli_run_api_submit_local_sbatch_and_cancel(tmp_path, monkeypatch):
         assert "Submitted #" in out_run
         assert "on node-3 as alice" in out_run
         assert "24 vCPU, 46 GB RAM" in out_run
-        assert "reservation=deadline-sprint" in out_run
 
         # Extract submitted job ID and verify in Slurm, then cancel via `lab cancel` without --node.
         job_id = out_run.split("Submitted #", 1)[1].split(" ", 1)[0]
@@ -1334,7 +1220,6 @@ def test_cli_run_api_submit_local_sbatch_and_cancel(tmp_path, monkeypatch):
         assert raw is not None
         assert raw.command == "python train.py --epochs 5"
         assert raw.work_dir == "/home/alice/proj"
-        assert raw.reservation_name == "deadline-sprint"
 
         # Local bounds check rejects over-capacity before touching API.
         bad_code, _, bad_err = _run_cli(
@@ -1416,7 +1301,6 @@ def test_cli_run_api_submit_local_sbatch_and_cancel(tmp_path, monkeypatch):
         assert len(sbatch_calls) == 1
         assert sbatch_calls[0][0] == "sbatch"
         assert "--wrap=python eval.py" in sbatch_calls[0]
-        assert "--reservation=deadline-sprint" in sbatch_calls[0]
 
         # `lab cancel` auto-discovers node_id and logs audit.
         cancel_code, cancel_out, cancel_err = _run_cli(

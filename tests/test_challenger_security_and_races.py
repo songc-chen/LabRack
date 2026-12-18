@@ -27,7 +27,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.schemas.swaps import SwapCreateRequest
 from labrack.services.auth import SESSION_COOKIE_NAME
@@ -158,7 +157,6 @@ def _build_harness(
     tmp_path: Path,
     *,
     jobs: Sequence[RawSlurmJob] = (),
-    reservations: Sequence[RawSlurmReservation] = (),
     extra_users: Sequence[UserIdentityConfig] = (),
     use_route2_verifier: bool = False,
     allow_web_submit: bool = True,
@@ -173,7 +171,6 @@ def _build_harness(
     slurm = FakeSlurmAdapter(
         nodes=_baseline_nodes(),
         jobs=list(jobs),
-        reservations=list(reservations),
         allow_all_paths=True,
         max_submit_jobs_per_user=10,
         clock=clock,
@@ -519,7 +516,6 @@ def test_admin_agent_token_blocked_from_privileged_routes_cross_user_cancel_and_
             ("POST", "/api/v1/swaps/preview", {"node_id": "node-3", "requester_job_id": "302", "target_job_id": "301"}),
             ("POST", "/api/v1/swaps", {"node_id": "node-3", "requester_job_id": "302", "target_job_id": "301"}),
             ("POST", "/api/v1/requests/priority", {"node_id": "node-3", "job_id": "302", "requested_qos": "priority", "reason": "urgent"}),
-            ("POST", "/api/v1/requests/reservations", {"node_id": "node-3", "gpu_count": 1, "duration_hours": 4, "reason": "sprint"}),
             ("POST", "/api/v1/jobs/node-3/302/yield", {"undo": False}),
             ("GET", "/api/v1/auth/tokens", None),
             ("GET", "/api/v1/auth/sessions", None),
@@ -693,18 +689,6 @@ def test_public_endpoints_privacy_and_stale_future_dup_offline_isolation(
 
 
 def test_fairshare_decay_nice_scope_and_swap_preservation(tmp_path: Path) -> None:
-    res = RawSlurmReservation(
-        reservation_name="sprint-1",
-        node_id="node-3",
-        local_usernames=["alice"],
-        gpu_count=1,
-        gpu_indices=[3],
-        whole_node=False,
-        start_time=INITIAL_NOW - timedelta(hours=1),
-        end_time=INITIAL_NOW + timedelta(hours=12),
-        flags=["IGNORE_JOBS"],
-        reason="Sprint",
-    )
     jobs = [
         RawSlurmJob(job_id="301", node_id="node-3", local_username="alice", qos="normal", raw_state="PENDING", priority=1000, submitted_at=INITIAL_NOW - timedelta(minutes=60)),
         RawSlurmJob(job_id="302", node_id="node-3", local_username="bob", qos="normal", raw_state="PENDING", priority=1000, submitted_at=INITIAL_NOW - timedelta(minutes=50)),
@@ -715,7 +699,7 @@ def test_fairshare_decay_nice_scope_and_swap_preservation(tmp_path: Path) -> Non
         RawSlurmJob(job_id="307", node_id="node-3", local_username="bob", qos="normal", raw_state="RUNNING", gpu_count=1, allocated_gpu_indices=[0], priority=1000, submitted_at=INITIAL_NOW - timedelta(minutes=70), started_at=INITIAL_NOW - timedelta(minutes=65)),
     ]
     app, clock, store, slurm, _, _, _ = _build_harness(
-        tmp_path, jobs=jobs, reservations=[res]
+        tmp_path, jobs=jobs
     )
     try:
         fs: FairshareService = app.state.fairshare_service
@@ -914,88 +898,5 @@ def test_swap_preapply_revalidation_aborts_if_third_party_entered_between_target
         # Alice consents -> must abort safely instead of silently jumping Carol past Bob!
         res = swap_svc.respond_to_swap("alice", created.swap_id, "agree")
         assert res.status == "aborted"
-    finally:
-        store.close()
-
-
-def test_reservation_non_overlapping_gpu_indices_and_early_release_restoration(
-    tmp_path: Path,
-) -> None:
-    app, clock, store, slurm, _, _, _ = _build_harness(tmp_path)
-    try:
-        alice_cli = _mint_token(
-            app, clock, node_id="node-3", local_username="alice", scope="cli", nonce="res-a"
-        )["token"]
-        bob_cli = _mint_token(
-            app, clock, node_id="node-3", local_username="bob", scope="cli", nonce="res-b"
-        )["token"]
-        carol_cli = _mint_token(
-            app, clock, node_id="node-3", local_username="carol_c", scope="cli", nonce="res-c"
-        )["token"]
-
-        client = TestClient(app)
-
-        # Request & approve two 2-GPU partial reservations on 4-GPU node-3 -> non-overlapping indices.
-        r1 = client.post(
-            "/api/v1/requests/reservations",
-            headers={"Authorization": f"Bearer {bob_cli}"},
-            json={"node_id": "node-3", "gpu_count": 2, "duration_hours": 12, "reason": "Part 1"},
-        )
-        assert r1.status_code == 200
-        a1 = client.post(
-            f"/api/v1/admin/requests/{r1.json()['request_id']}/approve",
-            headers={"Authorization": f"Bearer {alice_cli}"},
-            json={},
-        )
-        assert a1.status_code == 200
-        res1_name = a1.json()["created_reservation_name"]
-
-        r2 = client.post(
-            "/api/v1/requests/reservations",
-            headers={"Authorization": f"Bearer {carol_cli}"},
-            json={"node_id": "node-3", "gpu_count": 2, "duration_hours": 12, "reason": "Part 2"},
-        )
-        assert r2.status_code == 200
-        a2 = client.post(
-            f"/api/v1/admin/requests/{r2.json()['request_id']}/approve",
-            headers={"Authorization": f"Bearer {alice_cli}"},
-            json={},
-        )
-        assert a2.status_code == 200
-        res2_name = a2.json()["created_reservation_name"]
-
-        by_name = {r.reservation_name: r for r in slurm.list_reservations("node-3")}
-        assert set(by_name[res1_name].gpu_indices).isdisjoint(
-            set(by_name[res2_name].gpu_indices)
-        )
-        assert (
-            set(by_name[res1_name].gpu_indices) | set(by_name[res2_name].gpu_indices)
-            == {0, 1, 2, 3}
-        )
-
-        # Early release res1 -> GPUs return and can be reserved again without colliding with res2.
-        rel = client.delete(
-            f"/api/v1/reservations/node-3/{res1_name}",
-            headers={"Authorization": f"Bearer {bob_cli}"},
-        )
-        assert rel.status_code == 200
-
-        r3 = client.post(
-            "/api/v1/requests/reservations",
-            headers={"Authorization": f"Bearer {bob_cli}"},
-            json={"node_id": "node-3", "gpu_count": 2, "duration_hours": 6, "reason": "Part 3"},
-        )
-        assert r3.status_code == 200
-        a3 = client.post(
-            f"/api/v1/admin/requests/{r3.json()['request_id']}/approve",
-            headers={"Authorization": f"Bearer {alice_cli}"},
-            json={},
-        )
-        assert a3.status_code == 200
-        res3_name = a3.json()["created_reservation_name"]
-        by_name_after = {r.reservation_name: r for r in slurm.list_reservations("node-3")}
-        assert set(by_name_after[res3_name].gpu_indices).isdisjoint(
-            set(by_name_after[res2_name].gpu_indices)
-        )
     finally:
         store.close()

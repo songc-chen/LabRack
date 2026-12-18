@@ -13,7 +13,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from threading import Event
+from typing import Callable, Sequence
 
 
 def _directory() -> Path:
@@ -110,6 +112,84 @@ def read_status(lease_id: str, job_id: str) -> dict:
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         pass
     return unavailable
+
+
+def stop_jupyter(lease_id: str, job_id: str) -> dict:
+    """Stop only the owner's Jupyter server for this lease without touching the allocation."""
+    path = _directory() / "session.json"
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {"jupyter_status": "disabled", "jupyter_url": None}
+    if state.get("lease_id") != lease_id or state.get("job_id") != job_id:
+        return {"jupyter_status": "unavailable", "jupyter_url": None}
+    pid = state.get("pid")
+    if type(pid) is int and pid > 0:
+        try:
+            if _start_ticks(pid) == state.get("ticks"):
+                os.kill(pid, signal.SIGTERM)
+        except (OSError, ValueError, IndexError):
+            pass
+    _publish({"lease_id": lease_id, "job_id": job_id, "disabled": True})
+    return {"jupyter_status": "disabled", "jupyter_url": None}
+
+
+def jupyter_step_command(lease_id: str, job_id: str) -> list[str]:
+    """Build the overlapping Slurm step command that runs the lease Jupyter server."""
+    return [
+        "srun",
+        f"--jobid={job_id}",
+        "--overlap",
+        "--nodes=1",
+        "--ntasks=1",
+        "--immediate=5",
+        sys.executable,
+        "-m",
+        "labrack.session_runtime",
+        "--lease-id",
+        lease_id,
+    ]
+
+
+def ensure_jupyter_step(
+    lease_id: str,
+    job_id: str,
+    *,
+    launcher: Callable[[Sequence[str]], subprocess.Popen] | None = None,
+    wait_timeout: float = 10.0,
+    poll_interval: float = 0.2,
+) -> dict:
+    """Idempotently start Jupyter inside a running Slurm allocation via an overlap step.
+
+    Never starts a duplicate server when ``read_status`` already reports ``ready``
+    or a port collision. Read-only status inspection remains in ``read_status``.
+    """
+    current = read_status(lease_id, job_id)
+    if current["jupyter_status"] == "ready" or "reason" in current:
+        return current
+
+    cmd = jupyter_step_command(lease_id, job_id)
+    if launcher is None:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    else:
+        proc = launcher(cmd)
+
+    deadline = time.monotonic() + max(0.0, wait_timeout)
+    while True:
+        status = read_status(lease_id, job_id)
+        if status["jupyter_status"] == "ready" or "reason" in status:
+            return status
+        if proc is not None and proc.poll() is not None:
+            return read_status(lease_id, job_id)
+        if time.monotonic() >= deadline:
+            return status
+        time.sleep(poll_interval)
 
 
 def _publish(state: dict) -> None:

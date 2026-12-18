@@ -94,9 +94,9 @@ _PENDING_REASON_MAP: dict[str, Tuple[str, str, str]] = {
         "Check workstation health on the dashboard or consider submitting to another workstation where your data is ready.",
     ),
     "Reservation": (
-        "Held by an active Exclusive Reservation",
-        "GPUs on this workstation are temporarily reserved for a time-bounded sprint or deadline.",
-        "Your job will start once the reservation ends or is released early, or when unreserved GPUs free up.",
+        "Held by a Slurm reservation",
+        "GPUs on this workstation are temporarily held by a Slurm reservation.",
+        "Your job will start once the reservation ends or when unreserved GPUs free up.",
     ),
     "Dependency": (
         "Waiting for a prerequisite job",

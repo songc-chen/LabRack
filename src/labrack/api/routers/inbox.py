@@ -134,7 +134,7 @@ def execute_inbox_card_action(
     auth: AuthContext = Depends(require_non_agent_user),
     notifications: NotificationService = Depends(get_notification_service),
 ) -> InboxMutationResponse:
-    """Execute a card action (cancel_job, release_reservation, or snooze_idle)."""
+    """Execute a card action (cancel_job or snooze_idle)."""
     if payload is not None and not payload.confirm:
         raise HTTPException(status_code=400, detail="Action confirmation required")
     action = payload.action if payload is not None else None

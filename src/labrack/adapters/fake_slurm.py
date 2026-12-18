@@ -11,7 +11,6 @@ from labrack.models import (
     RawPartitionDefaults,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.node_agent import validate_dependency
 from labrack.translator import normalize_slurm_state
@@ -39,7 +38,6 @@ class FakeSlurmAdapter:
         self,
         nodes: Iterable[RawSlurmNode] = (),
         jobs: Iterable[RawSlurmJob] = (),
-        reservations: Iterable[RawSlurmReservation] = (),
         unreachable_nodes: Iterable[str] = (),
         *,
         completed_jobs: Iterable[RawSlurmJob] = (),
@@ -58,11 +56,6 @@ class FakeSlurmAdapter:
         for job in completed_jobs:
             self._completed_jobs.setdefault(job.node_id, []).append(
                 job.model_copy(deep=True)
-            )
-        self._reservations: Dict[str, List[RawSlurmReservation]] = {}
-        for reservation in reservations:
-            self._reservations.setdefault(reservation.node_id, []).append(
-                reservation.model_copy(deep=True)
             )
         self._unreachable_nodes: Set[str] = set(unreachable_nodes)
         self._base_priorities: Dict[Tuple[str, str], int] = {}
@@ -320,24 +313,6 @@ class FakeSlurmAdapter:
                 f"QOSMaxJobsPerUserLimit reached ({self._max_submit_jobs_per_user})"
             )
 
-        if submission.reservation_name is not None:
-            matched_res = next(
-                (
-                    r
-                    for r in self._reservations.get(submission.node_id, [])
-                    if r.reservation_name == submission.reservation_name
-                ),
-                None,
-            )
-            if matched_res is None:
-                raise AdapterError(
-                    f"Reservation {submission.reservation_name} not found on {submission.node_id}"
-                )
-            if submission.local_username not in matched_res.local_usernames:
-                raise AdapterError(
-                    f"User {submission.local_username} is not authorized for reservation {submission.reservation_name}"
-                )
-
         new_dependency: Optional[str] = None
         new_raw_reason = "Resources"
         if submission.dependency is not None:
@@ -396,7 +371,6 @@ class FakeSlurmAdapter:
             submitted_at=self._clock(),
             nice=0,
             priority=base_priority,
-            reservation_name=submission.reservation_name,
             dependency=new_dependency,
             command=submission.command,
             script_path=submission.script_path,
@@ -488,17 +462,6 @@ class FakeSlurmAdapter:
             and j.raw_reason not in {"JobHeldUser", "JobHeldAdmin", "DependencyNeverSatisfied"}
             for j in self.list_jobs(record["node_id"])
         )
-
-    def list_reservations(
-        self,
-        node_id: str,
-        *,
-        jobs: Optional[Sequence[RawSlurmJob]] = None,
-    ) -> List[RawSlurmReservation]:
-        self._ensure_reachable(node_id)
-        return [
-            res.model_copy(deep=True) for res in self._reservations.get(node_id, [])
-        ]
 
     def update_job_nice(self, node_id: str, job_id: str, nice: int) -> None:
         self._ensure_reachable(node_id)
@@ -612,83 +575,6 @@ class FakeSlurmAdapter:
                                 j.raw_reason = "DependencyNeverSatisfied"
                 return
         raise AdapterError(f"Job {job_id} not found on {node_id}")
-
-    def create_reservation(
-        self, reservation: RawSlurmReservation
-    ) -> RawSlurmReservation:
-        self._ensure_reachable(reservation.node_id)
-        node = self._nodes.get(reservation.node_id)
-        if node is None:
-            raise NodeUnreachableError(f"Unknown Slurm node: {reservation.node_id}")
-
-        created = reservation.model_copy(deep=True)
-        if "IGNORE_JOBS" not in created.flags:
-            created.flags.append("IGNORE_JOBS")
-
-        existing = self._reservations.get(created.node_id, [])
-        overlapping = [
-            r
-            for r in existing
-            if r.start_time < created.end_time and created.start_time < r.end_time
-        ]
-
-        if created.whole_node:
-            if overlapping:
-                raise AdapterError(
-                    f"Whole-node reservation conflicts with existing reservation on {created.node_id}"
-                )
-            if created.gpu_count > node.gpus_total:
-                raise AdapterError(
-                    f"Requested {created.gpu_count} GPUs exceeds node capacity ({node.gpus_total})"
-                )
-        else:
-            if any(r.whole_node for r in overlapping):
-                raise AdapterError(
-                    f"Cannot create partial reservation overlapping a whole-node reservation on {created.node_id}"
-                )
-            reserved_indices: Set[int] = {
-                idx for r in overlapping for idx in r.gpu_indices
-            }
-            if created.gpu_indices:
-                if len(set(created.gpu_indices)) != len(created.gpu_indices):
-                    raise AdapterError("Duplicate GPU indices in reservation")
-                if any(not (0 <= idx < node.gpus_total) for idx in created.gpu_indices):
-                    raise AdapterError("Reservation GPU index out of bounds")
-                if any(idx in reserved_indices for idx in created.gpu_indices):
-                    raise AdapterError(
-                        "Requested GPU indices overlap an existing reservation"
-                    )
-            else:
-                available = [
-                    i for i in range(node.gpus_total) if i not in reserved_indices
-                ]
-                if len(available) < created.gpu_count:
-                    raise AdapterError(
-                        f"Insufficient unreserved GPUs on {created.node_id} ({len(available)} available, {created.gpu_count} requested)"
-                    )
-                busy_indices = {
-                    idx
-                    for j in self._jobs.get(created.node_id, [])
-                    if j.raw_state.strip().upper().split("+")[0] in _ALLOCATED_STATES
-                    for idx in j.allocated_gpu_indices
-                }
-                idle_first = [i for i in available if i not in busy_indices] + [
-                    i for i in available if i in busy_indices
-                ]
-                created.gpu_indices = sorted(idle_first[: created.gpu_count])
-
-        self._reservations.setdefault(created.node_id, []).append(created)
-        return created.model_copy(deep=True)
-
-    def delete_reservation(self, node_id: str, reservation_name: str) -> None:
-        self._ensure_reachable(node_id)
-        existing = self._reservations.get(node_id, [])
-        remaining = [r for r in existing if r.reservation_name != reservation_name]
-        if len(remaining) == len(existing):
-            raise AdapterError(
-                f"Reservation {reservation_name} not found on {node_id}"
-            )
-        self._reservations[node_id] = remaining
 
     def drain_node(self, node_id: str, reason: str) -> None:
         self._ensure_reachable(node_id)

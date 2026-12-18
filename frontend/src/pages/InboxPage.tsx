@@ -135,7 +135,7 @@ const COPY_EN: LocalCopy = {
   refresh: "Refresh",
   loadingInbox: "Loading private notifications…",
   emptyInbox:
-    "No active 1-to-1 notifications right now. Idle check-ins, walltime reminders, swap requests, and reservation nudges will appear here.",
+    "No active 1-to-1 notifications right now. Idle check-ins, walltime reminders, swap requests, and lease updates will appear here.",
   actedBadge: "Done",
   actedAtPrefix: "Completed",
   unreadLabel: "Unread",
@@ -200,7 +200,7 @@ const COPY_ZH: LocalCopy = {
   refresh: "刷新",
   loadingInbox: "正在加载一对一私信…",
   emptyInbox:
-    "暂无待处理的一对一通知。温柔低算力提示、到期提醒、换位协商与独占预留通知会显示在这里。",
+    "暂无待处理的一对一通知。温柔低算力提示、到期提醒、换位协商与交互式租期通知会显示在这里。",
   actedBadge: "已处理",
   actedAtPrefix: "完成于",
   unreadLabel: "未读",
@@ -718,9 +718,6 @@ function PrivateInbox({
               const canSnooze = !leaseId && (
                 msg.category === "idle_nudge" || availableActions.includes("snooze_idle")
               );
-              const canReleaseRes =
-                msg.action_type === "release_reservation" ||
-                availableActions.includes("release_reservation");
 
               const swapId =
                 typeof payload.swap_id === "string" ? payload.swap_id : null;
@@ -1042,25 +1039,6 @@ function PrivateInbox({
                       >
                         <Clock size={13} />
                         <span>{copy.btnSnooze}</span>
-                      </Button>
-                    )}
-
-                    {canReleaseRes && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={isActed || isBusy}
-                        onClick={() =>
-                          void handleAction(
-                            msg.message_id,
-                            "release_reservation",
-                          )
-                        }
-                      >
-                        <Check size={13} />
-                        <span>
-                          {isBusy ? copy.working : copy.btnReleaseEarly}
-                        </span>
                       </Button>
                     )}
 

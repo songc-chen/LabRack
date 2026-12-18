@@ -24,7 +24,6 @@ class JobSubmitRequest(BaseModel):
     script_path: Optional[str] = None
     command: Optional[str] = None
     args: Optional[str] = None
-    reservation_name: Optional[str] = None
     partition: Optional[str] = None
 
 
@@ -42,7 +41,6 @@ class JobRerunRequest(BaseModel):
     script_path: Optional[str] = None
     command: Optional[str] = None
     partition: Optional[str] = None
-    reservation_name: Optional[str] = None
 
 
 class JobSubmitResponse(BaseModel):
@@ -55,7 +53,6 @@ class JobSubmitResponse(BaseModel):
     mem_gb: float
     proportional_defaults_applied: bool = False
     warning: Optional[str] = None
-    reservation_name: Optional[str] = None
 
 
 class JobCancelResponse(BaseModel):

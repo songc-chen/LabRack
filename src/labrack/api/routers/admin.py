@@ -1,4 +1,4 @@
-"""Exclusive Reservation, priority/walltime request, and Admin Workspace routes (#09)."""
+"""Priority/walltime request and Admin Workspace routes (#09)."""
 
 from __future__ import annotations
 
@@ -17,8 +17,6 @@ from labrack.schemas.admin import (
     NodeControlResponse,
     NodeDrainRequest,
     PriorityRequestCreate,
-    ReservationReleaseResponse,
-    ReservationRequestCreate,
 )
 from labrack.services.admin import (
     AdminConflictError,
@@ -98,55 +96,6 @@ def submit_priority_request(
         raise  # pragma: no cover
 
 
-@router.post("/requests/reservations", response_model=AdminRequestView)
-def submit_reservation_request(
-    payload: ReservationRequestCreate,
-    auth: AuthContext = Depends(require_non_agent_user),
-    admin_service: AdminService = Depends(get_admin_service),
-) -> AdminRequestView:
-    """Request a strictly time-bounded Exclusive Reservation."""
-    try:
-        return admin_service.submit_reservation_request(auth.user.user_id, payload)
-    except (
-        AdminValidationError,
-        AdminForbiddenError,
-        AdminNotFoundError,
-        AdminConflictError,
-        AdminUnavailableError,
-    ) as exc:
-        _raise_http(exc)
-        raise  # pragma: no cover
-
-
-@router.delete(
-    "/reservations/{node_id}/{reservation_name}",
-    response_model=ReservationReleaseResponse,
-)
-def release_reservation(
-    node_id: str,
-    reservation_name: str,
-    auth: AuthContext = Depends(require_non_agent_user),
-    admin_service: AdminService = Depends(get_admin_service),
-) -> ReservationReleaseResponse:
-    """Early-release an Exclusive Reservation (owner/collaborator or administrator)."""
-    try:
-        return admin_service.release_reservation(
-            auth.user.user_id,
-            auth.is_admin,
-            node_id,
-            reservation_name,
-        )
-    except (
-        AdminValidationError,
-        AdminForbiddenError,
-        AdminNotFoundError,
-        AdminConflictError,
-        AdminUnavailableError,
-    ) as exc:
-        _raise_http(exc)
-        raise  # pragma: no cover
-
-
 @router.get("/admin/inbox", response_model=AdminInboxResponse)
 def get_admin_inbox(
     request: Request,
@@ -185,7 +134,7 @@ def approve_admin_request(
     auth: AuthContext = Depends(require_admin),
     admin_service: AdminService = Depends(get_admin_service),
 ) -> AdminRequestView:
-    """Approve a priority/walltime exception or create a non-preemptive Slurm Reservation."""
+    """Approve a pending priority or walltime exception request."""
     try:
         return admin_service.approve_request(
             auth.user.user_id, request_id, decision=payload
@@ -211,7 +160,7 @@ def decline_admin_request(
     auth: AuthContext = Depends(require_admin),
     admin_service: AdminService = Depends(get_admin_service),
 ) -> AdminRequestView:
-    """Decline a pending priority, walltime, or Exclusive Reservation request."""
+    """Decline a pending priority or walltime request."""
     try:
         return admin_service.decline_request(
             auth.user.user_id, request_id, decision=payload

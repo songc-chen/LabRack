@@ -235,7 +235,7 @@ class FairshareService:
 
         if raw_job.reservation_name:
             return (
-                f"Protected by Exclusive Reservation '{raw_job.reservation_name}' without "
+                f"Protected by Slurm reservation '{raw_job.reservation_name}' without "
                 f"Fairshare Nice adjustments, while your recent {half_life}h-decayed usage "
                 f"is {decayed_hours:.1f} GPU-hours."
             )

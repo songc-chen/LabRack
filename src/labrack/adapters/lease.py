@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import shlex
+import sys
 from datetime import datetime, timedelta, timezone
 import subprocess
 from collections.abc import Callable, Iterator
@@ -38,7 +39,10 @@ def _run(argv: list[str]) -> str:
         argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30
     )
     if result.returncode:
-        command = "sbatch" if argv[0] == "sudo" else argv[0]
+        if argv[0] == "sudo":
+            command = Path(argv[5]).name if len(argv) > 5 else "sbatch"
+        else:
+            command = Path(argv[0]).name
         code = "SLURM_COMMAND_FAILED"
         if command == "scontrol":
             command += " " + argv[1]
@@ -142,8 +146,11 @@ class SchedulerFailure(AdapterError):
 
 def submission_rejected(failure: SchedulerFailure) -> bool:
     """Only explicit scheduler refusals establish that no job was accepted."""
-    reason = (failure.raw_stderr or "").strip().removeprefix("sbatch: error: Batch job submission failed: ")
-    return failure.command == "sbatch" and failure.exit_code == 1 and reason in {
+    raw = (failure.raw_stderr or "").strip()
+    reason = raw.removeprefix("sbatch: error: Batch job submission failed: ").removeprefix(
+        "labrack-allocate: error: "
+    )
+    return failure.command in {"sbatch", "labrack-allocate"} and failure.exit_code == 1 and reason in {
         "Requested node configuration is not available",
         "Invalid qos specification",
         "Invalid account or account/partition combination specified",
@@ -224,40 +231,45 @@ def _observe(record):
     return matches[0] if matches else None
 
 
+def _allocate_binary() -> str:
+    return os.environ.get("LABRACK_ALLOCATE_BIN", "/usr/local/bin/labrack-allocate")
+
+
 def _submit(record):
     account = _account(record)
     if record.get("job_id") or record.get("submitted_at") or _observe(record):
         raise AdapterError("Submission already bound")
     priority = record["qos"] == "priority"
     duration = record["duration_minutes"]
-    initial = min(duration, record["normal_max"]) if priority else duration
-    runtime = ["exec", "/opt/labrack/.venv/bin/python", "-m"]
-    if record["jupyter"]:
-        runtime.extend(["labrack.lease_readiness", str(os.geteuid()), "--lease-id", record["lease_id"]])
-    else:
-        runtime.extend(["labrack.session_runtime", "--lease-id", record["lease_id"], "--no-jupyter"])
+    gpu_count = int(record.get("gpu_count") or 0)
+    # Post-approval hold -> scontrol update -> release:
+    # Regular users never hold 'priority' QOS in slurmdbd, so approved leases
+    # submit held (priority=0) on 'dev' within self-service bounds and are
+    # promoted immediately by admin scontrol update before release.
+    initial_duration = min(duration, 120) if priority else duration
+    initial_gpus = min(gpu_count, 1) if priority else gpu_count
     args = [
-        "sudo", "-n", "-H", "-u", account.pw_name, "sbatch", "--parsable",
+        "sudo", "-n", "-H", "-u", account.pw_name, _allocate_binary(),
         f"--job-name={_NAME}", f"--comment={record['tag']}",
-        f"--chdir={account.pw_dir}", "--output=/dev/null",
-        f"--partition={record['partition']}", f"--time={initial}",
-        "--qos=normal" if priority else "--qos=dev",
+        f"--work-dir={account.pw_dir}",
+        f"--partition={record['partition']}",
+        "--qos=dev",
+        f"--time={initial_duration}",
     ]
     if record.get("earliest_start"):
         start = datetime.fromisoformat(record["earliest_start"]).astimezone()
         if start > datetime.now().astimezone():
             if start.microsecond:
                 start += timedelta(seconds=1)
-            args.append(f"--begin={start:%Y-%m-%dT%H:%M:%S}")
+            args.append(f"--begin={int(start.timestamp())}")
     if priority:
         args.append("--hold")
-    if record["gpu_count"]:
-        args.append(f"--gpus={record['gpu_count']}")
+    if initial_gpus:
+        args.append(f"--gpus={initial_gpus}")
     if record.get("cpus"):
-        args.append(f"--cpus-per-task={record['cpus']}")
-    if record.get("mem_gb"):
-        args.append(f"--mem={math.ceil(record['mem_gb'] * 1024)}M")
-    args.append("--wrap=" + shlex.join(runtime))
+        args.append(f"--cpus={record['cpus']}")
+    if record.get("mem_gb") and not (record.get("shared_ram_mode") and gpu_count > 0):
+        args.append(f"--mem-mb={math.ceil(record['mem_gb'] * 1024)}")
     jid = _run(args).strip().partition(";")[0]
     try:
         obs = _observe(record)
@@ -267,16 +279,59 @@ def _submit(record):
             if obs["state"] != "PENDING":
                 raise AdapterError("Expected a held allocation")
             bound = dict(record, job_id=jid, submitted_at=obs["submitted_at"])
-            _run(["scontrol", "update", f"JobId={jid}", "QOS=priority", f"TimeLimit={duration}"])
-            promoted = _observe(bound)
-            if not promoted or promoted["state"] != "PENDING" or promoted["duration_minutes"] != duration:
-                raise AdapterError("Unconfirmed held allocation")
-            _run(["scontrol", "release", jid])
+            update_cmd = [
+                "scontrol", "update", f"JobId={jid}",
+                "QOS=priority", f"TimeLimit={duration}",
+            ]
+            if gpu_count > initial_gpus:
+                update_cmd.append(f"Partition={record['partition']}")
+                update_cmd.append(f"TresPerNode=gres/gpu:{gpu_count}")
+            try:
+                _run(update_cmd)
+                promoted = _observe(bound)
+                if not promoted or promoted["state"] != "PENDING" or promoted["duration_minutes"] != duration:
+                    raise AdapterError("Unconfirmed held allocation")
+                _run(["scontrol", "release", jid])
+            except (SchedulerFailure, AdapterError):
+                # Best-effort cleanup of the held job so failed promotion never strands a slot.
+                try:
+                    _run(["scancel", jid])
+                except Exception:
+                    pass
+                raise
             obs = _observe(bound)
+        if obs and obs["state"] == "RUNNING" and record.get("jupyter"):
+            _ensure_jupyter_step(account, obs["lease_id"], obs["job_id"])
         return obs
     except SchedulerFailure as exc:
         # Submission already succeeded. Do not mark the slot free on promotion failure.
         raise AdapterError("Accepted job requires reconciliation") from exc
+
+
+def _launch_jupyter_step(account, lease_id: str, job_id: str) -> None:
+    """Launch a detached overlapping Slurm step to run the lease's Jupyter server."""
+    subprocess.Popen(
+        [
+            "sudo", "-n", "-H", "-u", account.pw_name,
+            "srun", f"--jobid={job_id}", "--overlap", "--nodes=1", "--ntasks=1",
+            "--immediate=5", sys.executable, "-m", "labrack.session_runtime",
+            "--lease-id", lease_id,
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _ensure_jupyter_step(account, lease_id: str, job_id: str) -> None:
+    """Idempotently start Jupyter inside a running allocation if not already ready."""
+    try:
+        if ready_port(account.pw_uid, lease_id, job_id) is not None:
+            return
+        _launch_jupyter_step(account, lease_id, job_id)
+    except (AdapterError, OSError, KeyError, ImportError):
+        pass  # Optional Jupyter launch cannot invalidate scheduler evidence.
 
 
 def _with_readiness(record, obs):

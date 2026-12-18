@@ -38,7 +38,6 @@ export interface JobSubmitPayload {
   script_path?: string | null;
   command?: string | null;
   args?: string | null;
-  reservation_name?: string | null;
   partition?: string | null;
 }
 
@@ -50,7 +49,6 @@ export interface JobSubmitResponse {
   mem_gb: number;
   proportional_defaults_applied: boolean;
   warning?: string | null;
-  reservation_name: string | null;
 }
 
 export interface JobCancelResponse {
@@ -128,7 +126,6 @@ export interface JobRerunPayload {
   work_dir?: string;
   script_path?: string | null;
   command?: string | null;
-  reservation_name?: string;
   partition?: string | null;
 }
 

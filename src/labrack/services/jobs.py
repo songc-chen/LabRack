@@ -38,6 +38,7 @@ from labrack.schemas.jobs import (
 )
 from labrack.services.partition_defaults import (
     fetch_node_partition_defaults,
+    is_gpu_shared_ram_mode,
     resolve_partition_preview_defaults,
 )
 from labrack.store import JobTemplateRecord, OperationalStore
@@ -221,7 +222,7 @@ def _translate_submit_adapter_error(
 
 
 class JobsService:
-    """Handles proportional defaults, validation, reservation auto-attach, and private history."""
+    """Handles proportional defaults, validation, and private history."""
 
     def __init__(
         self,
@@ -249,6 +250,7 @@ class JobsService:
         from_rerun: bool = False,
         existing_template_id: Optional[str] = None,
         existing_created_at: Optional[datetime] = None,
+        mem_explicit_override: bool = False,
     ) -> JobSubmitResponse:
         policy = self._config.policy
         if not policy.allow_web_submit and source in {"web", "agent"}:
@@ -283,15 +285,43 @@ class JobsService:
                 )
             req = req.model_copy(update={"gpu_count": 0})
 
-        proportional_defaults_applied = req.cpus is None or req.mem_gb is None
         is_cpu_only = req.gpu_count == 0
         partition = (
             req.partition.strip()
             if req.partition and req.partition.strip()
             else (node.cpu_partition if is_cpu_only else node.partition)
         )
+        part_map = fetch_node_partition_defaults(
+            self._slurm, node, extra_partitions=(partition,)
+        )
+        gpu_shared_ram = not is_cpu_only and is_gpu_shared_ram_mode(
+            node, part_map, gpu_partition=partition
+        )
+        stripped_ram_warning: Optional[str] = None
+        if gpu_shared_ram and req.mem_gb is not None:
+            if from_rerun and not mem_explicit_override:
+                stripped_ram_warning = (
+                    f"Removed saved RAM request ({req.mem_gb:g} GB) because {node.node_id} "
+                    f"uses shared host RAM on '{partition}'."
+                )
+                req = req.model_copy(update={"mem_gb": None})
+            else:
+                raise JobValidationError(
+                    f"GPU jobs on {node.node_id} ('{partition}') use shared host RAM and do not "
+                    "accept explicit memory requests (--mem / --mem-per-cpu / --mem-per-gpu). "
+                    "Remove the RAM option and retry."
+                )
+
+        proportional_defaults_applied = req.cpus is None or (
+            not gpu_shared_ram and req.mem_gb is None
+        )
         def_cpus_per_gpu, def_mem_gb_per_gpu, def_mem_gb_per_cpu = (
-            self._resolve_partition_defaults(node, partition, is_cpu_only=is_cpu_only)
+            resolve_partition_preview_defaults(
+                node,
+                part_map,
+                gpu_partition=node.partition if is_cpu_only else partition,
+                cpu_partition=partition if is_cpu_only else node.cpu_partition,
+            )
         )
         est_cpus, est_mem_gb = node.estimate_job_resources(
             gpu_count=req.gpu_count,
@@ -303,7 +333,9 @@ class JobsService:
         )
         submit_cpus: Optional[int] = est_cpus if is_cpu_only else req.cpus
         submit_mem_gb: Optional[float] = (
-            float(req.mem_gb) if req.mem_gb is not None else None
+            None
+            if gpu_shared_ram
+            else (float(req.mem_gb) if req.mem_gb is not None else None)
         )
 
         # Immediate over-capacity checks against physical / allocatable node bounds.
@@ -323,7 +355,7 @@ class JobsService:
                 f"({node.allocatable_cpus} cores; {node.total_cpus - node.allocatable_cpus} reserved for OS/SSH). "
                 f"Reduce --cpus to <= {node.allocatable_cpus}."
             )
-        if est_mem_gb > node.allocatable_mem_gb:
+        if not gpu_shared_ram and est_mem_gb > node.allocatable_mem_gb:
             raise JobValidationError(
                 f"Requested {est_mem_gb:g} GB RAM exceeds {node.node_id} allocatable memory "
                 f"({node.allocatable_mem_gb} GB). Reduce --mem to <= {node.allocatable_mem_gb} GB."
@@ -403,11 +435,13 @@ class JobsService:
         ceiling = getattr(policy, f"{req.qos}_qos_max_walltime_minutes")
         if is_cpu_only:
             ceiling = min(ceiling, node.cpu_partition_max_walltime_minutes)
-        warning = (
+        walltime_warning = (
             "This time limit is near the maximum. Finishing or releasing early returns resources immediately."
             if walltime_minutes * 10 >= ceiling * 9
             else None
         )
+        warning_parts = [w for w in (stripped_ram_warning, walltime_warning) if w]
+        warning = " ".join(warning_parts) if warning_parts else None
 
         work_dir = req.work_dir.strip()
         if not work_dir:
@@ -453,28 +487,6 @@ class JobsService:
             raise JobValidationError(str(exc)) from exc
 
         now = self._clock()
-        reservation_name = (
-            req.reservation_name.strip()
-            if req.reservation_name and req.reservation_name.strip()
-            else None
-        )
-        if reservation_name is None and not is_cpu_only:
-            try:
-                reservations = self._slurm.list_reservations(req.node_id)
-            except NodeUnreachableError as exc:
-                raise JobUnavailableError(str(exc)) from exc
-            except AdapterError as exc:
-                raise JobValidationError(str(exc)) from exc
-
-            for res in reservations:
-                if (
-                    res.start_time <= now < res.end_time
-                    and local_username in res.local_usernames
-                    and (res.whole_node or req.gpu_count <= res.gpu_count)
-                ):
-                    reservation_name = res.reservation_name
-                    break
-
         submission = RawJobSubmission(
             node_id=req.node_id,
             local_username=local_username,
@@ -488,7 +500,6 @@ class JobsService:
             work_dir=work_dir,
             script_path=script_path,
             command=command,
-            reservation_name=reservation_name,
         )
 
         try:
@@ -591,7 +602,7 @@ class JobsService:
                 work_dir=work_dir,
                 script_path=script_path,
                 command=command,
-                reservation_name=reservation_name,
+                reservation_name=None,
                 partition=partition,
                 min_vram_gb=req.min_vram_gb,
                 requested_cpus=req.cpus,
@@ -635,7 +646,6 @@ class JobsService:
             mem_gb=resolved_mem_gb,
             proportional_defaults_applied=proportional_defaults_applied,
             warning=warning,
-            reservation_name=reservation_name,
         )
 
     def cancel_job(
@@ -855,7 +865,6 @@ class JobsService:
                 overrides.script_path,
                 overrides.command,
                 overrides.partition,
-                overrides.reservation_name,
             )
         )
 
@@ -962,11 +971,6 @@ class JobsService:
             work_dir=new_work_dir,
             script_path=final_script_path,
             command=final_command,
-            reservation_name=(
-                overrides.reservation_name
-                if overrides and overrides.reservation_name is not None
-                else None
-            ),
             partition=final_partition,
         )
         return self.submit_job(
@@ -976,6 +980,7 @@ class JobsService:
             from_rerun=True,
             existing_template_id=None if has_overrides else tpl.template_id,
             existing_created_at=None if has_overrides else tpl.created_at,
+            mem_explicit_override=bool(overrides and overrides.mem_gb is not None),
         )
 
     # ------------------------------------------------------------------
@@ -1102,6 +1107,14 @@ class JobsService:
             mem_observed_used_gb=(
                 raw.mem_observed_used_gb
                 if normalized in _ACTIVE_RUNNING_STATES
+                else None
+            ),
+            mem_limit_gb=raw.mem_limit_gb,
+            mem_swap_used_gb=(
+                raw.mem_swap_used_gb
+                if normalized in _ACTIVE_RUNNING_STATES
+                and raw.mem_swap_used_gb is not None
+                and raw.mem_swap_used_gb > 0
                 else None
             ),
             requested_cpus=raw.cpus,

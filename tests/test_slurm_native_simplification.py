@@ -27,7 +27,6 @@ from labrack.models import (
     RawPartitionDefaults,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.node_agent import create_node_agent_app
 from labrack.services.fleet import FleetService
@@ -607,7 +606,7 @@ def test_alloc_tres_parsing_dedups_typed_gpus_and_reuses_same_poll_snapshot() ->
     assert raw_node.os_reserved_mem_gb == 35.0
     assert dispatch_counts["squeue"] == 0
 
-    # 2. FleetService poll with partial reservation executes squeue (list_jobs) EXACTLY ONCE
+    # 2. FleetService poll executes squeue (list_jobs) EXACTLY ONCE and does not poll reservations
     dispatch_counts["squeue"] = 0
     telemetry = FakeTelemetryAdapter(
         snapshots=[_fresh_telemetry("node-2", clock.current, gpu_count=3)]
@@ -617,24 +616,12 @@ def test_alloc_tres_parsing_dedups_typed_gpus_and_reuses_same_poll_snapshot() ->
     assert view is not None
     assert view.health == "online"
     assert dispatch_counts["squeue"] == 1
+    assert dispatch_counts["res"] == 0
     assert view.busy_gpu_count == 2
-    assert view.reserved_gpu_count == 1
-    assert view.free_gpu_count == 0
+    assert view.reserved_gpu_count == 0
+    assert view.free_gpu_count == 1
 
-    # 3. list_reservations with explicit empty snapshot jobs=[] does NOT call list_jobs()
-    dispatch_counts["squeue"] = 0
-    res_empty = adapter.list_reservations("node-2", jobs=[])
-    assert len(res_empty) == 1
-    assert res_empty[0].gpu_indices == [0]
-    assert dispatch_counts["squeue"] == 0
-
-    # 4. Standalone list_reservations(node_id) (jobs=None) still reads jobs to honor running indices
-    dispatch_counts["squeue"] = 0
-    res_standalone = adapter.list_reservations("node-2")
-    assert len(res_standalone) == 1
-    assert dispatch_counts["squeue"] == 1
-
-    # 5. Missing/malformed AllocTRES falls back to same poll's allocated jobs (including COMPLETING)
+    # 3. Missing/malformed AllocTRES falls back to same poll's allocated jobs (including COMPLETING)
     node_stdout = "NodeName=node-2 State=MIXED CPUTot=32 CPUAlloc=12 AllocTRES=gres/gpu=BAD_INT\n"
     squeue_stdout = (
         "402|alice|main|normal|COMPLETING|None|12|90G|04:00:00|00:30:00|2026-12-12T11:00:00+00:00|2026-12-12T11:30:00+00:00|0|1000|(null)\n"
@@ -702,88 +689,6 @@ def test_alloc_tres_parsing_dedups_typed_gpus_and_reuses_same_poll_snapshot() ->
     assert view_unknown.free_gpu_count == 0
     assert view_unknown.unavailable_gpu_count == 3
     assert view_unknown.host_resources.reserved_mem_gb is None
-
-
-def test_partial_and_whole_node_reservation_approval_notification_copy(
-    tmp_path: Path,
-) -> None:
-    from labrack.schemas.admin import ReservationRequestCreate
-    from labrack.services.admin import AdminService
-    from labrack.services.notifications import NotificationService
-
-    cfg = load_config(EXAMPLE_CONFIG_PATH)
-    clock = MutableClock()
-    store = OperationalStore(tmp_path / "admin.db", clock=clock)
-    notifier = InMemoryPrivateNotifier()
-    try:
-        slurm = FakeSlurmAdapter(
-            nodes=[
-                RawSlurmNode(
-                    node_id="node-2",
-                    slurm_state="idle",
-                    cpus_total=30,
-                    cpus_allocated=0,
-                    mem_total_gb=480.0,
-                    mem_allocated_gb=0.0,
-                    gpus_total=3,
-                    gpus_allocated=0,
-                ),
-                RawSlurmNode(
-                    node_id="node-3",
-                    slurm_state="idle",
-                    cpus_total=120,
-                    cpus_allocated=0,
-                    mem_total_gb=232.0,
-                    mem_allocated_gb=0.0,
-                    gpus_total=4,
-                    gpus_allocated=0,
-                ),
-            ],
-            clock=clock,
-        )
-        notifs = NotificationService(
-            config=cfg, store=store, notifier=notifier, slurm=slurm, clock=clock
-        )
-        admin_svc = AdminService(
-            config=cfg, slurm=slurm, store=store, notifications=notifs, clock=clock
-        )
-
-        # Partial reservation (2 GPUs on node-2) -> copy reports "for 2 GPU(s)", never synthetic indices
-        req_partial = admin_svc.submit_reservation_request(
-            "bob",
-            ReservationRequestCreate(
-                node_id="node-2",
-                gpu_count=2,
-                whole_node=False,
-                duration_hours=6,
-                reason="Ablation sprint",
-            ),
-        )
-        notifier.clear()
-        admin_svc.approve_request("alice", req_partial.request_id)
-        bob_msgs = notifier.messages_for("bob")
-        assert len(bob_msgs) == 1
-        assert "for 2 GPU(s)" in bob_msgs[0].body
-        assert "GPUs [" not in bob_msgs[0].body
-
-        # Whole-node reservation on node-3 -> copy reports "for the whole workstation"
-        req_whole = admin_svc.submit_reservation_request(
-            "bob",
-            ReservationRequestCreate(
-                node_id="node-3",
-                gpu_count=4,
-                whole_node=True,
-                duration_hours=12,
-                reason="Full-node benchmark",
-            ),
-        )
-        notifier.clear()
-        admin_svc.approve_request("alice", req_whole.request_id)
-        bob_whole = notifier.messages_for("bob")
-        assert len(bob_whole) == 1
-        assert "for the whole workstation" in bob_whole[0].body
-    finally:
-        store.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2652,18 +2557,6 @@ def test_http_same_pool_ranking_with_reservations_dev_and_interleaved_queues(
                 priority=1000,
                 nice=0,
             ),
-        ],
-        reservations=[
-            RawSlurmReservation(
-                reservation_name="sprint-res",
-                node_id="node-2",
-                local_usernames=["alice"],
-                gpu_count=1,
-                gpu_indices=[0],
-                whole_node=False,
-                start_time=clock.current - timedelta(minutes=10),
-                end_time=clock.current + timedelta(hours=2),
-            )
         ],
         clock=clock,
         allow_all_paths=True,

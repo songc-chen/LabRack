@@ -32,6 +32,7 @@ from labrack.adapters import (
     SlurmAdapter,
     TelemetryAdapter,
 )
+from labrack.adapters.ilink_clawbot import ILinkClawBotTransport
 from labrack.api import create_app
 from labrack.config import HelperConfig, load_config
 from labrack.logging_setup import ensure_logging_configured
@@ -41,7 +42,6 @@ from labrack.models import (
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
-    RawSlurmReservation,
 )
 from labrack.services.fleet import FleetService
 from labrack.store import OperationalStore
@@ -146,6 +146,7 @@ def build_app_from_config(
     enable_background_loop: bool = True,
     tick_interval_seconds: Optional[float] = None,
     cors_origins: Sequence[str] = (),
+    wechat_transport: Optional[ILinkClawBotTransport] = None,
 ) -> FastAPI:
     """Build a production FastAPI app from a HelperConfig YAML file."""
     ensure_logging_configured()
@@ -182,6 +183,7 @@ def build_app_from_config(
         static_dir=static_dir,
         store=resolved_store,
         identity_verifier=resolved_verifier,
+        wechat_transport=wechat_transport,
     )
 
     interval = float(
@@ -194,6 +196,7 @@ def build_app_from_config(
     async def lifespan(target_app: FastAPI):
         stop_event = asyncio.Event()
         worker_task: Optional[asyncio.Task[None]] = None
+        wechat_task: Optional[asyncio.Task[None]] = None
 
         async def _background_worker() -> None:
             while not stop_event.is_set():
@@ -205,23 +208,31 @@ def build_app_from_config(
 
         if enable_background_loop:
             worker_task = asyncio.create_task(_background_worker())
+            if config.wechat_clawbot.enabled:
+                wechat_task = asyncio.create_task(
+                    target_app.state.wechat_clawbot_service.run_forever(stop_event)
+                )
 
         try:
             yield
         finally:
             stop_event.set()
-            if worker_task is not None:
-                worker_task.cancel()
-                try:
-                    await worker_task
-                except asyncio.CancelledError:
-                    pass
+            for task in (worker_task, wechat_task):
+                if task is not None:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
             if owns_store:
                 resolved_store.close()
             for adapter in (resolved_slurm, resolved_telemetry, resolved_notifier):
                 close_fn = getattr(adapter, "close", None)
                 if callable(close_fn):
                     close_fn()
+            wc_transport = getattr(target_app.state, "wechat_clawbot_transport", None)
+            if wc_transport is not None and callable(getattr(wc_transport, "aclose", None)):
+                await wc_transport.aclose()
 
     app.router.lifespan_context = lifespan
     return app
@@ -436,20 +447,6 @@ def build_demo_app():
                 estimated_start_at=now + timedelta(minutes=30),
                 priority=1020,
             ),
-        ],
-        reservations=[
-            RawSlurmReservation(
-                reservation_name="sprint-cvpr-01",
-                node_id="node-3",
-                local_usernames=["alice", "bob"],
-                gpu_count=1,
-                gpu_indices=[2],
-                whole_node=False,
-                start_time=now - timedelta(hours=2),
-                end_time=now + timedelta(days=2),
-                flags=["IGNORE_JOBS"],
-                reason="Paper camera-ready ablation sprint",
-            )
         ],
     )
 

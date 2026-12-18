@@ -213,11 +213,6 @@ export function WorkstationCard({
               {dict.queuedCount(node.queue.length)}
             </Pill>
           )}
-          {(node.upcoming_reservations?.length ?? 0) > 0 && (
-            <Pill tone="purple" className="tabular-nums">
-              {dict.upcomingReservationBadge(node.upcoming_reservations.length)}
-            </Pill>
-          )}
           {!isOnline && <Pill tone={healthMeta.tone}>{healthMeta.label}</Pill>}
           <ChevronRight size={17} aria-hidden="true" />
         </div>

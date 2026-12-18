@@ -47,13 +47,13 @@ class AuthMeResponse(BaseModel):
     user: Optional[JobOwnerRef] = None
     is_admin: bool = False
     auth_kind: Optional[Literal["session", "bearer"]] = None
-    scope: Optional[Literal["web", "cli", "agent"]] = None
+    scope: Optional[Literal["web", "cli", "agent", "admin_agent"]] = None
 
 
 class TokenCreateRequest(BaseModel):
     """Mint a revocable CLI or AI Agent Bearer token."""
 
-    scope: Literal["cli", "agent"] = "cli"
+    scope: Literal["cli", "agent", "admin_agent"] = "cli"
     label: str = Field(min_length=1, max_length=120)
     assertion: Optional[OSIdentityAssertion] = None
 
@@ -63,7 +63,7 @@ class TokenCreateResponse(BaseModel):
 
     token_id: str
     token: str
-    scope: Literal["cli", "agent"]
+    scope: Literal["cli", "agent", "admin_agent"]
     label: str
     created_at: datetime
     expires_at: Optional[datetime] = None
@@ -75,7 +75,7 @@ class TokenInfoView(BaseModel):
 
     token_id: str
     kind: Literal["session", "bearer"]
-    scope: Literal["web", "cli", "agent"]
+    scope: Literal["web", "cli", "agent", "admin_agent"]
     label: str
     created_at: datetime
     last_used_at: datetime

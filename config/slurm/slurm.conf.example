@@ -7,12 +7,13 @@
 #   - dev:      Priority=2000, MaxWall=02:00:00, MaxJobsPerUser=1, MaxTRESPerJob=gres/gpu=1
 #   - normal:   Priority=1000, MaxWall=3-00:00:00, MaxSubmitJobsPerUser=5 (default user QOS)
 #   - long:     Priority=1000, MaxWall=7-00:00:00, MaxSubmitJobsPerUser=5 (admin-approved >72h; Fairshare Nice applies)
-#   - priority: Priority=5000, MaxWall=7-00:00:00 (admin-approved urgent exception; PreemptMode=OFF)
+#   - priority: Priority=5000, MaxWall=7-00:00:00 (admin-approved urgent exception; PreemptMode=OFF; omitted from regular user associations)
+#   - main_gpu_only: Partition QOS on 'main' with MinTRESPerJob=gres/gpu=1, Flags=DenyOnLimit
 #
-# Signed Nice (-10000..+10000) & Reservations:
+# Signed Nice (-10000..+10000) & Operator Updates:
 #   Register the non-root `labrack` service account in slurmdbd with `AdminLevel=Operator`
 #   (e.g. `sacctmgr -i modify user labrack set AdminLevel=Operator`) or invoke as `SlurmUser`
-#   so Route-2 `scontrol` can apply negative `Nice` offsets for Peer Queue Swaps and manage reservations.
+#   so Route-2 `scontrol` can apply negative `Nice` offsets for Peer Queue Swaps and approved job updates.
 
 ClusterName=lab-<HOSTNAME>
 SlurmctldHost=<HOSTNAME>(127.0.0.1)
@@ -78,21 +79,21 @@ PrivateData=none
 # Node definition (OS & VS Code Remote-SSH CPU/RAM headroom excluded via CoreSpecCount/MemSpecLimit
 # and further bounded by scripts/systemd/user-.slice.d/lab-headroom.conf)
 #
-# Slurm 23.11 Native Defaults (zero custom Slurm plugins):
-# - DefMemPerCPU=<DEF_MEM_PER_CPU_MB> globally (NEVER DefMemPerNode) so bare `sbatch -c` never locks 100% RAM.
-# - Partition `main`: DefCpuPerGPU & DefMemPerGPU sized to ~80% of allocatable CPU/RAM divided by GPU count,
-#   leaving ~20% elastic headroom at full GPU occupancy (explicit `--cpus-per-task`/`--mem` can override up to 100%).
-# - Partition `cpu`: asymmetric CPU-only pool with shorter MaxTime=1-00:00:00, MaxCPUsPerNode=<CPU_PART_MAX_CPUS>,
-#   and automatic Partition QOS `cpu_pool` (`sacctmgr modify qos cpu_pool set GrpTRES=cpu=<CPU_PART_MAX_CPUS>,mem=<CPU_PART_MAX_MEM_MB>M,gres/gpu=0 Flags=DenyOnLimit`)
-#   capping aggregate CPU-only usage at ~45% (40%-50% ceiling) so idle GPUs are never starved and rejecting
-#   GPU requests on `-p cpu` immediately at submission time. Users must never pass `--qos=cpu_pool` manually.
-DefMemPerCPU=<DEF_MEM_PER_CPU_MB>
+# Slurm 23.11 Native Defaults (zero custom Slurm C plugins):
+# - Partition `main` uses `SelectTypeParameters=CR_Core` with `DefCpuPerGPU` and NO `DefMemPerGPU` / global `DefMemPerCPU`
+#   so GPU jobs share host RAM up to `MaxRAMPercent=100` bounded by `slurmstepd.scope` (`memory.high`/`memory.max`).
+#   Partition QOS `main_gpu_only` (`MinTRESPerJob=gres/gpu=1`, `Flags=DenyOnLimit`) blocks 0-GPU bypass on `main`.
+# - Partition `cpu` retains `SelectTypeParameters=CR_Core_Memory`, partition-local `DefMemPerCPU=<DEF_MEM_PER_CPU_MB>`,
+#   MaxTime=1-00:00:00, MaxCPUsPerNode=<CPU_PART_MAX_CPUS>, and Partition QOS `cpu_pool`
+#   (`sacctmgr modify qos cpu_pool set GrpTRES=cpu=<CPU_PART_MAX_CPUS>,mem=<CPU_PART_MAX_MEM_MB>M,gres/gpu=0 Flags=DenyOnLimit`)
+#   capping aggregate CPU-only usage at ~45% (40%-50% ceiling) so idle GPUs are never starved. Users must never pass `--qos=cpu_pool` manually.
 NodeName=<HOSTNAME> NodeAddr=127.0.0.1 Sockets=<SOCKETS> CoresPerSocket=<CORES_PER_SOCKET> ThreadsPerCore=<THREADS_PER_CORE> CoreSpecCount=<RESERVE_CORES> RealMemory=<REAL_MEM_MB> MemSpecLimit=<RESERVE_MEM_MB> Gres=gpu:<GPU_TYPE>:<GPU_COUNT> State=UNKNOWN
 
-# Install the matching Slurm Lua plugin and cli_filter.lua before enabling.
+# Install the matching Slurm Lua plugins, cli_filter.lua, and job_submit.lua before enabling.
 CliFilterPlugins=cli_filter/lua
+JobSubmitPlugins=lua
 
-# Primary GPU partition (100% access when no CPU-only jobs run; ~80% per-GPU elastic defaults)
-PartitionName=main Nodes=<HOSTNAME> Default=YES MaxTime=7-00:00:00 State=UP OverSubscribe=NO DefCpuPerGPU=<DEF_CPU_PER_GPU> DefMemPerGPU=<DEF_MEM_PER_GPU_MB>
-# Asymmetric CPU-only partition (45% GrpTRES ceiling via Partition QOS cpu_pool; gres/gpu=0)
-PartitionName=cpu Nodes=<HOSTNAME> Default=NO MaxTime=1-00:00:00 State=UP OverSubscribe=NO DefMemPerCPU=<DEF_MEM_PER_CPU_MB> MaxCPUsPerNode=<CPU_PART_MAX_CPUS> QOS=cpu_pool
+# Primary GPU partition (CR_Core shared host RAM; whole-GPU exclusive; MinTRESPerJob=gres/gpu=1 via main_gpu_only)
+PartitionName=main Nodes=<HOSTNAME> Default=YES MaxTime=7-00:00:00 State=UP OverSubscribe=NO SelectTypeParameters=CR_Core DefCpuPerGPU=<DEF_CPU_PER_GPU> QOS=main_gpu_only
+# Asymmetric CPU-only partition (CR_Core_Memory; 45% GrpTRES ceiling via Partition QOS cpu_pool; gres/gpu=0)
+PartitionName=cpu Nodes=<HOSTNAME> Default=NO MaxTime=1-00:00:00 State=UP OverSubscribe=NO SelectTypeParameters=CR_Core_Memory DefMemPerCPU=<DEF_MEM_PER_CPU_MB> MaxCPUsPerNode=<CPU_PART_MAX_CPUS> QOS=cpu_pool

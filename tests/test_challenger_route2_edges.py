@@ -23,7 +23,7 @@ from labrack.adapters.telemetry_pynvml import (
     is_slurm_managed_cgroup,
 )
 from labrack.config import HelperConfig, load_config
-from labrack.models import RawJobSubmission, RawSlurmReservation
+from labrack.models import RawJobSubmission
 from labrack.node_agent import create_node_agent_app
 from labrack.store import OperationalStore
 from labrack.translator import translate_job_state
@@ -289,45 +289,6 @@ def test_translator_recognizes_req_node_not_avail_with_unavailable_nodes_suffix(
     assert expl.raw_reason == "ReqNodeNotAvail"
 
 
-def test_route2_partial_reservation_without_idx_respects_running_job_gpu_index() -> None:
-    """An earlier idle reservation without IDX: must not steal the GPU index actively held by a running reservation job."""
-    cfg = _base_config()
-
-    def handler(_node_id: str, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        cmd = Path(argv[0]).name
-        if cmd == "scontrol" and argv[1:3] == ["show", "reservation"]:
-            return _cp(
-                argv,
-                stdout=(
-                    "ReservationName=res-idle-earlier StartTime=2026-12-10T02:00:00 "
-                    "EndTime=2026-12-11T02:00:00 Users=alice Flags=IGNORE_JOBS TRES=gres/gpu=1\n"
-                    "ReservationName=res-running-later StartTime=2026-12-10T03:00:00 "
-                    "EndTime=2026-12-11T03:00:00 Users=bob Flags=IGNORE_JOBS TRES=gres/gpu=1\n"
-                ),
-            )
-        if cmd == "squeue":
-            return _cp(
-                argv,
-                stdout="4001|bob|main|normal|RUNNING|None|30|58G|12:00:00|00:30:00|2026-12-10T03:00:00|2026-12-10T03:01:00|0|1000|res-running-later\n",
-            )
-        if cmd == "scontrol" and argv[1:3] == ["show", "job"]:
-            return _cp(
-                argv,
-                stdout=(
-                    "JobId=4001 UserId=bob(1002) Partition=main QOS=normal JobState=RUNNING Reason=None "
-                    "NumCPUs=30 AllocTRES=cpu=30,mem=58G,gres/gpu=1 GRES_IDX=gpu:rtx6000d:1(IDX:0) "
-                    "ReservationName=res-running-later TimeLimit=12:00:00 RunTime=00:30:00 "
-                    "SubmitTime=2026-12-10T03:00:00 StartTime=2026-12-10T03:01:00\n"
-                ),
-            )
-        return _cp(argv)
-
-    adapter = Route2SlurmAdapter(cfg, runner=handler, clock=lambda: NOW)
-    by_name = {r.reservation_name: r for r in adapter.list_reservations("node-3")}
-    assert by_name["res-running-later"].gpu_indices == [0]
-    assert by_name["res-idle-earlier"].gpu_indices == [1]
-
-
 def test_node_agent_and_route2_reject_injections_relative_paths_and_low_uids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -364,10 +325,9 @@ def test_node_agent_and_route2_reject_injections_relative_paths_and_low_uids(
             )
             assert resp.status_code in (400, 403)
 
-        # Injection in job_id, reservation_name, relative paths
+        # Injection in job_id, relative paths
         assert client.post("/slurm/scancel", headers=headers, json={"job_id": "101; rm -rf /"}).status_code == 400
         assert client.post("/slurm/scancel", headers=headers, json={"job_id": "$(id)"}).status_code == 400
-        assert client.post("/slurm/reservation/delete", headers=headers, json={"reservation_name": "res\nrm"}).status_code == 400
         assert (
             client.post(
                 "/slurm/validate-path",
@@ -414,36 +374,12 @@ def test_node_agent_and_route2_reject_null_bytes_cleanly_without_500_or_raw_valu
         )
         assert r_null_cmd.status_code == 400
 
-        r_null_res = client.post(
+        r_retired_res = client.post(
             "/slurm/reservation/create",
             headers=headers,
-            json={
-                "reservation_name": "sprint-1",
-                "local_usernames": ["alice_w1"],
-                "gpu_count": 1,
-                "whole_node": False,
-                "start_time": NOW.isoformat(),
-                "end_time": (NOW + timedelta(hours=1)).isoformat(),
-                "reason": "sprint\x00bad",
-            },
+            json={},
         )
-        assert r_null_res.status_code == 400
-
-    local_adapter = Route2SlurmAdapter(
-        _base_config(), runner=lambda _n, argv, _t: _cp(argv), clock=lambda: NOW
-    )
-    with pytest.raises(AdapterError):
-        local_adapter.create_reservation(
-            RawSlurmReservation(
-                reservation_name="sprint-1",
-                node_id="node-1",
-                local_usernames=["alice_w1"],
-                gpu_count=1,
-                start_time=NOW,
-                end_time=NOW + timedelta(hours=1),
-                reason="sprint\x00bad",
-            )
-        )
+        assert r_retired_res.status_code == 404
 
 
 # ---------------------------------------------------------------------------

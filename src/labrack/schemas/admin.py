@@ -1,4 +1,4 @@
-"""Pydantic request/response schemas for Exclusive Reservations & Admin Workspace (#09)."""
+"""Pydantic request/response schemas for Admin Workspace and exception requests (#09)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-from labrack.models import PublicJobView, ReservationView
+from labrack.models import PublicJobView
 
 
 class PriorityRequestCreate(BaseModel):
@@ -25,21 +25,8 @@ class PriorityRequestCreate(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
 
 
-class ReservationRequestCreate(BaseModel):
-    """Researcher request for a strictly time-bounded Exclusive Reservation."""
-
-    node_id: str = Field(min_length=1)
-    gpu_count: int = Field(default=1, ge=1)
-    whole_node: bool = False
-    collaborators: List[str] = Field(default_factory=list)
-    start_time: Optional[datetime] = None
-    duration_hours: Optional[int] = None
-    permanent: bool = False
-    reason: str = Field(min_length=1, max_length=500)
-
-
 class AdminRequestView(BaseModel):
-    """Serialized admin approval request (priority, walltime, or reservation)."""
+    """Serialized admin approval request (priority, walltime, or historical reservation)."""
 
     request_id: str
     kind: Literal["priority", "walltime", "reservation"]
@@ -75,8 +62,6 @@ class AdminDrainPreview(BaseModel):
     running_jobs: List[PublicJobView] = Field(default_factory=list)
     estimated_drain_finish_at: Optional[datetime] = None
     estimated_drain_minutes: int = 0
-    active_reservations: List[ReservationView] = Field(default_factory=list)
-    upcoming_reservations: List[ReservationView] = Field(default_factory=list)
 
 
 class AdminInboxResponse(BaseModel):
@@ -128,16 +113,6 @@ class EmergencyTerminateResponse(BaseModel):
     job_id: str
     audit_id: str
     notified_user_id: Optional[str] = None
-
-
-class ReservationReleaseResponse(BaseModel):
-    """Result of an early Exclusive Reservation release."""
-
-    released: bool = True
-    node_id: str
-    reservation_name: str
-    audit_id: str
-    acted_notification_ids: List[str] = Field(default_factory=list)
 
 
 class AuditLogEntryView(BaseModel):

@@ -4,4 +4,6 @@ ConstrainCores=yes
 ConstrainRAMSpace=yes
 ConstrainDevices=yes
 ConstrainSwapSpace=yes
-AllowedSwapSpace=0
+AllowedRAMSpace=100
+AllowedSwapSpace=5
+MaxRAMPercent=100

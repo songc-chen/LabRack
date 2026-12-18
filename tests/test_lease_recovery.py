@@ -121,7 +121,7 @@ def commands(restart, monkeypatch):
 
     def run(args, **kwargs):
         output = ""
-        if "sbatch" in args:
+        if "sbatch" in args or any("labrack-allocate" in str(a) for a in args):
             state.submissions += 1
             tag = next(a.split("=", 1)[1] for a in args if a.startswith("--comment="))
             jid = str(40 + state.submissions)
@@ -140,6 +140,8 @@ def commands(restart, monkeypatch):
             if state.fail_exec:
                 raise FileNotFoundError("scancel")
             state.cancels.append(args[1])
+        elif args[:3] == ["scontrol", "show", "partition"]:
+            output = "PartitionName=main SelectTypeParameters=CR_CORE_MEMORY\n"
         else:
             pytest.fail(str(args))
         return subprocess.CompletedProcess(args, 0, output, "")

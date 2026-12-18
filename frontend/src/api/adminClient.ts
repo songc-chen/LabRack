@@ -1,9 +1,8 @@
 /**
- * Self-contained API client and TypeScript contracts for Exclusive Reservations
- * and the Admin Workspace (#09). Kept decoupled from types/api.ts until M7b wiring.
+ * Self-contained API client and TypeScript contracts for Admin Workspace (#09).
  */
 
-import type { PublicJobView, ReservationView } from "../types/api";
+import type { PublicJobView } from "../types/api";
 
 const API_BASE = "/api/v1";
 
@@ -27,16 +26,6 @@ export interface PriorityRequestPayload {
   job_id: string;
   requested_qos?: "priority" | "long" | null;
   requested_walltime_minutes?: number | null;
-  reason: string;
-}
-
-export interface ReservationRequestPayload {
-  node_id: string;
-  gpu_count: number;
-  whole_node: boolean;
-  collaborators: string[];
-  start_time?: string | null;
-  duration_hours: number;
   reason: string;
 }
 
@@ -73,8 +62,6 @@ export interface AdminDrainPreview {
   running_jobs: PublicJobView[];
   estimated_drain_finish_at: string | null;
   estimated_drain_minutes: number;
-  active_reservations: ReservationView[];
-  upcoming_reservations: ReservationView[];
 }
 
 export interface LeaseReviewHistory {
@@ -124,15 +111,10 @@ export interface EmergencyTerminateResponse {
   notified_user_id: string | null;
 }
 
-export interface ReservationReleaseResponse {
-  released: boolean;
-  node_id: string;
-  reservation_name: string;
-  audit_id: string;
-  acted_notification_ids: string[];
-}
-
 export interface AuditLogEntryView {
+  historical?: boolean;
+  actions?: string[];
+  kind?: string | null;
   audit_id: string;
   actor_user_id: string;
   action: string;
@@ -182,28 +164,6 @@ export function submitPriorityRequest(
     method: "POST",
     body: JSON.stringify(payload),
   });
-}
-
-export function submitReservationRequest(
-  payload: ReservationRequestPayload,
-): Promise<AdminRequestView> {
-  return requestAdminJson<AdminRequestView>(
-    `${API_BASE}/requests/reservations`,
-    {
-      method: "POST",
-      body: JSON.stringify(payload),
-    },
-  );
-}
-
-export function releaseReservation(
-  nodeId: string,
-  reservationName: string,
-): Promise<ReservationReleaseResponse> {
-  return requestAdminJson<ReservationReleaseResponse>(
-    `${API_BASE}/reservations/${encodeURIComponent(nodeId)}/${encodeURIComponent(reservationName)}`,
-    { method: "DELETE" },
-  );
 }
 
 export function fetchAdminInbox(

@@ -9,7 +9,6 @@ import {
   ScrollText,
   ShieldAlert,
   ShieldCheck,
-  Trash2,
   X,
   XCircle,
 } from "lucide-react";
@@ -20,7 +19,6 @@ import {
   emergencyTerminateJob,
   fetchAdminInbox,
   fetchAuditLog,
-  releaseReservation,
   resumeNode,
   type AdminDrainPreview,
   type AdminInboxResponse,
@@ -72,16 +70,6 @@ interface LocalCopy {
   drainReasonPlaceholder: string;
   btnDrain: string;
   btnResume: string;
-  activeResLabel: string;
-  upcomingResLabel: string;
-  btnReleaseEarly: string;
-  btnConfirmRelease: string;
-  btnKeep: string;
-  releaseConfirmPrompt: (
-    resName: string,
-    nodeId: string,
-    isActive: boolean,
-  ) => string;
   btnEmergencyStop: string;
   terminateTitle: string;
   terminateWarning: (nodeId: string, jobId: string, ownerName: string) => string;
@@ -104,14 +92,14 @@ interface LocalCopy {
 const COPY_EN: LocalCopy = {
   title: "Admin Workspace",
   subtitle:
-    "Review priority & Exclusive Reservation requests with live Drain Previews, gently drain nodes without killing jobs, and audit emergency actions.",
+    "Review Interactive Leases, priority, and walltime requests with live Drain Previews, gently drain nodes without killing jobs, and audit emergency actions.",
   restrictedMsg:
     "Administrator allowlist privileges are required to access this workspace.",
   refresh: "Refresh",
   loading: "Loading admin workspace…",
   inboxTitle: "Other approval requests",
   pendingCount: (n) => `${n} pending`,
-  emptyInbox: "No priority, walltime, or Exclusive Reservation requests yet.",
+  emptyInbox: "No priority or walltime requests yet.",
   notePlaceholder: "Optional review note…",
   btnApprove: "Approve",
   btnDecline: "Decline",
@@ -123,15 +111,6 @@ const COPY_EN: LocalCopy = {
   drainReasonPlaceholder: "Maintenance or drain reason (required)…",
   btnDrain: "Gentle Drain",
   btnResume: "Resume Node",
-  activeResLabel: "Active Reservations",
-  upcomingResLabel: "Upcoming Scheduled Reservations",
-  btnReleaseEarly: "Release Early",
-  btnConfirmRelease: "Confirm Release",
-  btnKeep: "Keep",
-  releaseConfirmPrompt: (resName, nodeId, isActive) =>
-    isActive
-      ? `Release active reservation ${resName} on ${nodeId} early? Unused GPUs return to the shared pool immediately.`
-      : `Release scheduled reservation ${resName} on ${nodeId} early?`,
   btnEmergencyStop: "Emergency Stop",
   terminateTitle: "Confirm Emergency Termination",
   terminateWarning: (nodeId, jobId, ownerName) =>
@@ -152,7 +131,7 @@ const COPY_EN: LocalCopy = {
   kindLabels: {
     priority: "Priority QOS",
     walltime: "Extended Walltime",
-    reservation: "Exclusive Reservation",
+    reservation: "Historical Reservation",
   },
   statusLabels: {
     pending: "Pending",
@@ -165,13 +144,13 @@ const COPY_EN: LocalCopy = {
 const COPY_ZH: LocalCopy = {
   title: "管理员工作台",
   subtitle:
-    "结合实时节点排空预览审批高优与独占预留申请，温和排水不强杀运行任务，并全程留存不可变审计日志。",
+    "结合实时节点排空预览审批交互式租期、高优与延长时长申请，温和排水不强杀运行任务，并全程留存不可变审计日志。",
   restrictedMsg: "仅管理员白名单成员可访问此工作台。",
   refresh: "刷新",
   loading: "正在加载管理员工作台…",
   inboxTitle: "其他审批申请",
   pendingCount: (n) => `${n} 条待审批`,
-  emptyInbox: "暂无高优、延长时长或独占预留申请。",
+  emptyInbox: "暂无高优或延长时长申请。",
   notePlaceholder: "可选审批备注…",
   btnApprove: "批准",
   btnDecline: "拒绝",
@@ -183,15 +162,6 @@ const COPY_ZH: LocalCopy = {
   drainReasonPlaceholder: "填写维护或排水原因（必填）…",
   btnDrain: "温和排水",
   btnResume: "恢复调度",
-  activeResLabel: "当前生效的独占预留",
-  upcomingResLabel: "已排程的未来独占预留",
-  btnReleaseEarly: "提前释放",
-  btnConfirmRelease: "确认释放",
-  btnKeep: "保留",
-  releaseConfirmPrompt: (resName, nodeId, isActive) =>
-    isActive
-      ? `确认提前释放 ${nodeId} 上生效中的预留 ${resName}？未占用的 GPU 将立即回归共享池。`
-      : `确认提前释放 ${nodeId} 上已排程的预留 ${resName}？`,
   btnEmergencyStop: "紧急终止",
   terminateTitle: "确认紧急终止任务",
   terminateWarning: (nodeId, jobId, ownerName) =>
@@ -211,7 +181,7 @@ const COPY_ZH: LocalCopy = {
   kindLabels: {
     priority: "高优 QOS",
     walltime: "延长时长",
-    reservation: "独占预留",
+    reservation: "历史预留",
   },
   statusLabels: {
     pending: "待审批",
@@ -270,7 +240,6 @@ export function AdminPage({
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [drainReasons, setDrainReasons] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [confirmReleaseKey, setConfirmReleaseKey] = useState<string | null>(null);
 
   const [terminateTarget, setTerminateTarget] = useState<{
     nodeId: string;
@@ -418,24 +387,6 @@ export function AdminPage({
       setError(err instanceof Error ? err.message : "Resume failed");
     } finally {
       setBusyId(null);
-    }
-  };
-
-  const handleReleaseRes = async (nodeId: string, reservationName: string) => {
-    const key = `res:${nodeId}:${reservationName}`;
-    setBusyId(key);
-    setError(null);
-    setNotice(null);
-    try {
-      await releaseReservation(nodeId, reservationName);
-      setNotice(`Released ${reservationName} on ${nodeId}`);
-      await loadWorkspace();
-      onChanged?.();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Release failed");
-    } finally {
-      setBusyId(null);
-      setConfirmReleaseKey((prev) => (prev === key ? null : prev));
     }
   };
 
@@ -846,112 +797,6 @@ export function AdminPage({
                         </Button>
                       </div>
                     ))}
-                  </div>
-                )}
-
-                {(node.active_reservations.length > 0 ||
-                  node.upcoming_reservations.length > 0) && (
-                  <div className="flex flex-col gap-2">
-                    {[
-                      ...node.active_reservations.map((r) => ({
-                        res: r,
-                        label: copy.activeResLabel,
-                        isActive: true,
-                      })),
-                      ...node.upcoming_reservations.map((r) => ({
-                        res: r,
-                        label: copy.upcomingResLabel,
-                        isActive: false,
-                      })),
-                    ].map(({ res, label, isActive }) => {
-                      const resKey = `res:${node.node_id}:${res.reservation_name}`;
-                      const resBusy = busyId === resKey;
-                      const isConfirming = confirmReleaseKey === resKey;
-                      return (
-                        <div
-                          key={res.reservation_name}
-                          className="flex flex-col gap-2 rounded-[var(--radius-md)] border border-hairline bg-surface px-3.5 py-2.5"
-                        >
-                          <div className="flex items-center justify-between gap-3">
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <Pill tone="purple" className="font-mono">
-                                  {res.reservation_name}
-                                </Pill>
-                                <span className="text-[12px] text-text-secondary">
-                                  {label} ·{" "}
-                                  {res.whole_node
-                                    ? `Whole node (${res.gpu_count} GPU)`
-                                    : `GPUs [${res.gpu_indices.join(", ")}]`}
-                                </span>
-                              </div>
-                              <div className="text-[11.5px] text-text-tertiary tabular-nums">
-                                {res.owners.map((o) => o.display_name).join(", ")}{" "}
-                                · {formatDateTime(res.start_time)} →{" "}
-                                {formatDateTime(res.end_time)}
-                              </div>
-                            </div>
-                            {!isConfirming && (
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                size="sm"
-                                disabled={resBusy}
-                                onClick={() => setConfirmReleaseKey(resKey)}
-                              >
-                                <Trash2 size={13} />
-                                <span>{copy.btnReleaseEarly}</span>
-                              </Button>
-                            )}
-                          </div>
-                          {isConfirming && (
-                            <div
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-tone-red-solid/30 bg-tone-red-soft px-3 py-2 text-[12.5px]"
-                              role="alert"
-                            >
-                              <span className="min-w-0 flex-1 text-tone-red">
-                                {copy.releaseConfirmPrompt(
-                                  res.reservation_name,
-                                  node.node_id,
-                                  isActive,
-                                )}
-                              </span>
-                              <div className="flex items-center gap-1.5">
-                                <Button
-                                  type="button"
-                                  variant="secondary"
-                                  size="sm"
-                                  disabled={resBusy}
-                                  onClick={() => setConfirmReleaseKey(null)}
-                                >
-                                  {copy.btnKeep}
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant="secondary"
-                                  size="sm"
-                                  className="border-tone-red-solid/40 text-tone-red hover:border-tone-red-solid/70 hover:text-tone-red"
-                                  disabled={resBusy}
-                                  onClick={() =>
-                                    void handleReleaseRes(
-                                      node.node_id,
-                                      res.reservation_name,
-                                    )
-                                  }
-                                >
-                                  <Trash2 size={13} />
-                                  <span>
-                                    {resBusy
-                                      ? copy.working
-                                      : copy.btnConfirmRelease}
-                                  </span>
-                                </Button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
                   </div>
                 )}
 
