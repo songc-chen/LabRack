@@ -150,16 +150,18 @@ def release_reservation(
 @router.get("/admin/inbox", response_model=AdminInboxResponse)
 def get_admin_inbox(
     request: Request,
+    include_previews: bool = True,
     auth: AuthContext = Depends(require_admin),
     admin_service: AdminService = Depends(get_admin_service),
 ) -> AdminInboxResponse:
     """List pending/recent admin requests alongside live per-node Drain Previews."""
     try:
-        inbox = admin_service.get_admin_inbox(auth.user.user_id)
+        inbox = admin_service.get_admin_inbox(auth.user.user_id, include_previews=include_previews)
         _, data = request.app.state.lease_service.execute(
             auth.user.user_id, True, "list", None, {}, None, channel=auth.scope,
         )
         inbox.lease_reviews = [lease for lease in data["leases"] if lease["review_id"]]
+        inbox.lease_review_history = request.app.state.lease_service.review_history(auth.user.user_id)
         inbox.pending_count += len(inbox.lease_reviews)
         return inbox
     except (

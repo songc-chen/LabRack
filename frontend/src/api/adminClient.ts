@@ -25,7 +25,7 @@ export type AdminRequestStatus =
 export interface PriorityRequestPayload {
   node_id: string;
   job_id: string;
-  requested_qos: "priority" | "long";
+  requested_qos?: "priority" | "long" | null;
   requested_walltime_minutes?: number | null;
   reason: string;
 }
@@ -77,7 +77,21 @@ export interface AdminDrainPreview {
   upcoming_reservations: ReservationView[];
 }
 
+export interface LeaseReviewHistory {
+  review_id: string;
+  review_kind: "create" | "extension";
+  node_id: string;
+  owner_id: string;
+  requested_at: string;
+  minutes: number;
+  gpu_count: number;
+  cpus: number | null;
+  outcome: "approve" | "deny" | "closed";
+}
+
 export interface AdminInboxResponse {
+  lease_reviews: import("./leaseClient").LeaseView[];
+  lease_review_history: LeaseReviewHistory[];
   generated_at: string;
   requests: AdminRequestView[];
   pending_count: number;
@@ -194,8 +208,10 @@ export function releaseReservation(
 
 export function fetchAdminInbox(
   signal?: AbortSignal,
+  includePreviews = true,
 ): Promise<AdminInboxResponse> {
-  return requestAdminJson<AdminInboxResponse>(`${API_BASE}/admin/inbox`, {
+  const query = includePreviews ? "" : "?include_previews=false";
+  return requestAdminJson<AdminInboxResponse>(`${API_BASE}/admin/inbox${query}`, {
     signal,
   });
 }

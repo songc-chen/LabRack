@@ -94,7 +94,7 @@ export function DetailDrawer({
     "cancel" | "release" | null
   >(null);
   const [priorityFormOpen, setPriorityFormOpen] = useState<boolean>(false);
-  const [requestedQos, setRequestedQos] = useState<"priority" | "long">(
+  const [requestKind, setRequestKind] = useState<"priority" | "walltime">(
     "priority",
   );
   const [requestedWalltime, setRequestedWalltime] = useState<string>("");
@@ -277,6 +277,7 @@ export function DetailDrawer({
   );
   const interactiveLease = job?.badges.includes("Interactive Lease");
   const isPendingJob = job?.state === "pending";
+  const walltimeOnly = !isPendingJob || requestKind === "walltime";
   const isRunningJob = job?.state === "running" || job?.state === "starting";
   const isActiveJob = Boolean(
     job &&
@@ -361,13 +362,13 @@ export function DetailDrawer({
       return;
     }
     const parsedWall = requestedWalltime.trim()
-      ? Number.parseInt(requestedWalltime.trim(), 10)
+      ? Number(requestedWalltime.trim())
       : null;
     if (
-      requestedWalltime.trim() &&
-      (!Number.isFinite(parsedWall) || (parsedWall ?? 0) < 1)
+      (walltimeOnly && parsedWall === null) ||
+      (parsedWall !== null && (!Number.isInteger(parsedWall) || parsedWall < 1 || parsedWall > 10080))
     ) {
-      setActionError("Requested walltime must be a positive integer (minutes).");
+      setActionError(dict.drawerWalltimeError);
       return;
     }
 
@@ -378,7 +379,7 @@ export function DetailDrawer({
       const created = await submitPriorityRequest({
         node_id: node.node_id,
         job_id: job.job_id,
-        requested_qos: requestedQos,
+        requested_qos: walltimeOnly ? null : "priority",
         requested_walltime_minutes: parsedWall,
         reason: cleanReason,
       });
@@ -983,7 +984,7 @@ export function DetailDrawer({
                           size="sm"
                           disabled={actionBusy}
                           onClick={() => {
-                            setRequestedQos(isPendingJob ? "priority" : "long");
+                            setRequestKind(isPendingJob ? "priority" : "walltime");
                             setPriorityFormOpen((prev) => !prev);
                             setConfirmAction(null);
                             setActionError(null);
@@ -1061,7 +1062,7 @@ export function DetailDrawer({
                         onSubmit={(e) => void handleSubmitPriority(e)}
                       >
                         <strong className="text-[12.5px] text-foreground">
-                          {dict.drawerPriorityFormTitle}
+                          {isPendingJob ? dict.drawerPriorityFormTitle : dict.actionWalltimeExtension}
                         </strong>
                         {isPendingJob && (
                           <div className="flex flex-col gap-1">
@@ -1069,8 +1070,8 @@ export function DetailDrawer({
                               {dict.drawerRequestedQosLabel}
                             </span>
                             <SegmentedControl
-                              value={requestedQos}
-                              onChange={setRequestedQos}
+                              value={requestKind}
+                              onChange={setRequestKind}
                               ariaLabel={dict.drawerRequestedQosLabel}
                               options={[
                                 {
@@ -1078,8 +1079,8 @@ export function DetailDrawer({
                                   label: dict.actionPriorityPendingOpt,
                                 },
                                 {
-                                  value: "long",
-                                  label: dict.actionWalltimeLongOpt,
+                                  value: "walltime",
+                                  label: dict.actionWalltimeExtension,
                                 },
                               ]}
                             />
@@ -1088,7 +1089,7 @@ export function DetailDrawer({
 
                         <label className="flex flex-col gap-1">
                           <span className="text-[12px] font-semibold text-text-secondary">
-                            {dict.drawerRequestedWalltimeLabel}
+                            {walltimeOnly ? dict.drawerTotalWalltimeLabel : dict.drawerRequestedWalltimeLabel}
                           </span>
                           <Input
                             type="number"
@@ -1096,7 +1097,8 @@ export function DetailDrawer({
                             max={10080}
                             className="tabular-nums"
                             value={requestedWalltime}
-                            placeholder={requestedQos === "long" ? "5760" : ""}
+                            required={walltimeOnly}
+                            placeholder={walltimeOnly ? "1440" : ""}
                             onChange={(e) =>
                               setRequestedWalltime(e.target.value)
                             }

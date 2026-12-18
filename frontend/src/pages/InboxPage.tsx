@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Bell,
   Check,
@@ -29,6 +29,9 @@ import {
   type NotificationPrefsView,
 } from "@/api/inboxClient";
 import {
+  fetchSwaps,
+  type SwapRequestView,
+  type SwapStatus,
   respondToSwap,
   type AffectedOwnJob,
   type SwapDecision,
@@ -65,6 +68,15 @@ export interface InboxPageProps {
 }
 
 interface LocalCopy {
+  history: string;
+  dismissed: string;
+  swaps: string;
+  sent: string;
+  received: string;
+  progress: string;
+  waiting: string;
+  agreed: string;
+  swapStates: Record<SwapStatus, string>;
   unreadBadge: (n: number) => string;
   allCaughtUp: string;
   refresh: string;
@@ -109,6 +121,15 @@ interface LocalCopy {
 }
 
 const COPY_EN: LocalCopy = {
+  history: "Include dismissed",
+  dismissed: "Dismissed",
+  swaps: "My swap requests",
+  sent: "Sent",
+  received: "Received",
+  progress: "Consent progress",
+  waiting: "Waiting for running owner",
+  agreed: "agreed",
+  swapStates: { pending: "Pending", applied: "Applied", declined: "Declined", expired: "Expired", aborted: "Aborted" },
   unreadBadge: (n) => `${n} unread`,
   allCaughtUp: "All caught up",
   refresh: "Refresh",
@@ -165,6 +186,15 @@ const COPY_EN: LocalCopy = {
 };
 
 const COPY_ZH: LocalCopy = {
+  history: "显示已忽略的通知",
+  dismissed: "已忽略",
+  swaps: "我的换位请求",
+  sent: "已发出",
+  received: "已收到",
+  progress: "同意进度",
+  waiting: "等待运行方确认",
+  agreed: "已同意",
+  swapStates: { pending: "等待中", applied: "已生效", declined: "已拒绝", expired: "已过期", aborted: "已中止" },
   unreadBadge: (n) => `${n} 条未读`,
   allCaughtUp: "已全部处理",
   refresh: "刷新",
@@ -214,7 +244,7 @@ const COPY_ZH: LocalCopy = {
     externally_occupied: "外部占用",
     swap_request: "换位请求",
     swap_update: "换位进度",
-    admin_request: "审批待办",
+    admin_request: "审批申请",
     admin_decision: "审批结果",
     emergency_termination: "紧急终止",
   },
@@ -289,7 +319,21 @@ function parsePhase1OwnerNames(raw: unknown): string[] {
   return names;
 }
 
-export function InboxPage({
+function swapTone(status: SwapStatus) {
+  switch (status) {
+    case "applied": return "green";
+    case "declined": return "gray";
+    case "aborted": return "red";
+    case "expired": return "amber";
+    default: return "blue";
+  }
+}
+
+export function InboxPage(props: InboxPageProps) {
+  return <PrivateInbox key={props.user?.user_id ?? "guest"} {...props} />;
+}
+
+function PrivateInbox({
   dict,
   isAuthenticated,
   authenticated,
@@ -303,9 +347,14 @@ export function InboxPage({
     language ?? (dict.navInbox === "信箱" ? "zh" : "en");
   const copy = useMemo(() => (lang === "zh" ? COPY_ZH : COPY_EN), [lang]);
 
+  const [history, setHistory] = useState(false);
+  const [swaps, setSwaps] = useState<SwapRequestView[]>([]);
+  const [swapError, setSwapError] = useState<string | null>(null);
+  const request = useRef<AbortController | null>(null);
   const [messages, setMessages] = useState<InboxMessageView[]>([]);
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const [loadingInbox, setLoadingInbox] = useState<boolean>(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [inboxError, setInboxError] = useState<string | null>(null);
   const [busyMessageId, setBusyMessageId] = useState<string | null>(null);
   const [handoverSwapId, setHandoverSwapId] = useState<string | null>(null);
@@ -321,72 +370,108 @@ export function InboxPage({
   const [prefsError, setPrefsError] = useState<string | null>(null);
   const [prefsSavedNotice, setPrefsSavedNotice] = useState<boolean>(false);
 
-  const loadInboxAndPrefs = useCallback(
-    (signal?: AbortSignal) => {
-      if (!authed) return;
+  useEffect(() => {
+    if (!authed) return;
+    const controller = new AbortController();
+    fetchNotificationPrefs(controller.signal).then((next) => {
+      if (controller.signal.aborted) return;
+      setPrefs(next);
+      setEnabledChannels(next.enabled_channels);
+      setWecomUserId(next.wecom_user_id ?? "");
+      setWxpusherUid(next.wxpusher_uid ?? "");
+      setEmail(next.email ?? "");
+    }).catch((err) => {
+      if (!controller.signal.aborted) setPrefsError(err.message);
+    });
+    return () => controller.abort();
+  }, [authed]);
+
+  const refreshInboxQuietly = useCallback(async (manual = false) => {
+    if (!authed) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
+    if (manual) {
       setLoadingInbox(true);
       setInboxError(null);
-      Promise.all([fetchInbox(false, signal), fetchNotificationPrefs(signal)])
-        .then(([inboxRes, prefsRes]) => {
-          setMessages(inboxRes.messages);
-          setUnreadCount(inboxRes.unread_count);
-          setPrefs(prefsRes);
-          setEnabledChannels(prefsRes.enabled_channels);
-          setWecomUserId(prefsRes.wecom_user_id ?? "");
-          setWxpusherUid(prefsRes.wxpusher_uid ?? "");
-          setEmail(prefsRes.email ?? "");
-        })
-        .catch((err) => {
-          if (err instanceof DOMException && err.name === "AbortError") return;
-          setInboxError(
-            err instanceof InboxApiError || err instanceof Error
-              ? err.message
-              : "Failed to load inbox",
-          );
-        })
-        .finally(() => setLoadingInbox(false));
-    },
-    [authed],
-  );
+    }
+    await Promise.all([
+      fetchInbox(history, signal).then((next) => {
+        if (signal.aborted) return;
+        setRefreshError(null);
+        setMessages(next.messages);
+        setUnreadCount(next.unread_count);
+      }).catch((err) => {
+        if (signal.aborted) return;
+        if (err instanceof InboxApiError && [401, 403].includes(err.status)) {
+          setMessages([]);
+          setUnreadCount(0);
+          setSwaps([]);
+        }
+        setRefreshError(err.message);
+      }),
+      fetchSwaps(signal).then((next) => {
+        if (signal.aborted) return;
+        setSwaps(next.swaps);
+        setSwapError(null);
+      }).catch((err) => {
+        if (signal.aborted) return;
+        setSwaps([]);
+        setSwapError(err.message);
+      }),
+    ]);
+    if (!signal.aborted) {
+      request.current = null;
+      setLoadingInbox(false);
+    }
+  }, [authed, history]);
 
   useEffect(() => {
-    if (!authed) {
-      setMessages([]);
-      setUnreadCount(0);
-      setPrefs(null);
-      return;
-    }
-    const controller = new AbortController();
-    loadInboxAndPrefs(controller.signal);
-    return () => controller.abort();
-  }, [authed, loadInboxAndPrefs]);
+    void refreshInboxQuietly(true);
+    return () => request.current?.abort();
+  }, [refreshInboxQuietly]);
+
+  useEffect(() => {
+    if (!authed || busyMessageId || handoverSwapId) return;
+    const poll = () => {
+      if (!document.hidden && !request.current) void refreshInboxQuietly();
+    };
+    const timer = window.setInterval(poll, 10000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [authed, busyMessageId, handoverSwapId, refreshInboxQuietly]);
+
+  const startMutation = (id: string) => {
+    request.current?.abort();
+    request.current = null;
+    setLoadingInbox(false);
+    setBusyMessageId(id);
+    setInboxError(null);
+  };
 
   const applyUpdatedCard = (updated: InboxMessageView) => {
+    const previous = messages.find((row) => row.message_id === updated.message_id);
+    if (previous?.status === "unread" && updated.status !== "unread") {
+      setUnreadCount((count) => Math.max(0, count - 1));
+    }
+    onChanged?.();
     setMessages((prev) => {
       const next =
-        updated.status === "dismissed"
+        updated.status === "dismissed" && !history
           ? prev.filter((m) => m.message_id !== updated.message_id)
           : prev.map((m) =>
               m.message_id === updated.message_id ? updated : m,
             );
-      setUnreadCount(next.filter((m) => m.status === "unread").length);
       return next;
     });
   };
 
-  const refreshInboxQuietly = async () => {
-    try {
-      const refreshed = await fetchInbox(false);
-      setMessages(refreshed.messages);
-      setUnreadCount(refreshed.unread_count);
-    } catch {
-      // Ignore transient follow-up refresh error.
-    }
-  };
-
   const handleMarkRead = async (messageId: string) => {
-    setBusyMessageId(messageId);
-    setInboxError(null);
+    startMutation(messageId);
     try {
       const updated = await markInboxRead(messageId);
       applyUpdatedCard(updated);
@@ -398,8 +483,7 @@ export function InboxPage({
   };
 
   const handleSnooze = async (messageId: string) => {
-    setBusyMessageId(messageId);
-    setInboxError(null);
+    startMutation(messageId);
     try {
       const updated = await snoozeInboxMessage(messageId);
       applyUpdatedCard(updated);
@@ -411,8 +495,7 @@ export function InboxPage({
   };
 
   const handleDismiss = async (messageId: string) => {
-    setBusyMessageId(messageId);
-    setInboxError(null);
+    startMutation(messageId);
     try {
       const updated = await dismissInboxMessage(messageId);
       applyUpdatedCard(updated);
@@ -424,12 +507,10 @@ export function InboxPage({
   };
 
   const handleAction = async (messageId: string, action: string) => {
-    setBusyMessageId(messageId);
-    setInboxError(null);
+    startMutation(messageId);
     try {
       const updated = await executeInboxAction(messageId, action);
       applyUpdatedCard(updated);
-      onChanged?.();
     } catch (err) {
       setInboxError(err instanceof Error ? err.message : "Action failed");
     } finally {
@@ -442,8 +523,7 @@ export function InboxPage({
     swapId: string,
     decision: SwapDecision,
   ) => {
-    setBusyMessageId(messageId);
-    setInboxError(null);
+    startMutation(messageId);
     try {
       await respondToSwap(swapId, decision);
       await refreshInboxQuietly();
@@ -552,20 +632,50 @@ export function InboxPage({
             type="button"
             variant="secondary"
             size="sm"
-            disabled={loadingInbox}
-            onClick={() => loadInboxAndPrefs()}
+            disabled={loadingInbox || Boolean(busyMessageId)}
+            onClick={() => void refreshInboxQuietly(true)}
           >
             <RefreshCw size={13} />
             <span>{copy.refresh}</span>
           </Button>
         </div>
 
-        {inboxError && (
+        <label className="flex items-center gap-2 text-[13px] text-text-secondary">
+          <input type="checkbox" checked={history} disabled={Boolean(busyMessageId)}
+            onChange={(event) => setHistory(event.target.checked)} />
+          {copy.history}
+        </label>
+        {(swaps.length > 0 || swapError) && (
+          <details open className="min-w-0 rounded-[var(--radius-md)] border border-hairline p-3">
+            <summary className="cursor-pointer text-[14px] font-semibold">{copy.swaps} · {swaps.length}</summary>
+            {swapError && <p role="alert" className="text-tone-red">{swapError}</p>}
+            <div className="max-h-72 overflow-y-auto">
+              {swaps.map((swap) => {
+                const votes = Object.values(swap.phase1_consents ?? swap.consents);
+                const agreed = votes.filter((vote) => vote === "agree").length;
+                return (
+                  <div key={swap.swap_id} className="mt-3 flex flex-wrap items-center gap-2 text-[13px] tabular-nums">
+                    <Pill tone={swapTone(swap.status)}>{copy.swapStates[swap.status]}</Pill>
+                    <strong>{swap.requester_user_id === user?.user_id ? copy.sent : copy.received}</strong>
+                    <span>{swap.node_id} · #{swap.requester_job_id} → #{swap.target_job_id}</span>
+                    {votes.length > 0 && <span>{agreed}/{votes.length} {copy.agreed}</span>}
+                    {swap.kind === "running_handover" && swap.status === "pending" && (
+                      <span>{swap.stage === "running_owner" ? `${copy.phase2Badge} · ${copy.waiting}` : copy.phase1Badge}</span>
+                    )}
+                    <span className="text-text-secondary">{formatTimestamp(swap.resolved_at ?? swap.phase2_started_at ?? swap.created_at)}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </details>
+        )}
+
+        {(inboxError || refreshError) && (
           <div
             role="alert"
             className="rounded-[10px] bg-tone-red-soft px-3 py-2 text-[13px] text-tone-red"
           >
-            {inboxError}
+            {inboxError ?? refreshError}
           </div>
         )}
 
@@ -578,15 +688,24 @@ export function InboxPage({
         ) : (
           <div className="flex flex-col gap-3">
             {messages.map((msg) => {
-              const isActed = msg.status === "acted";
+              const dismissed = msg.status === "dismissed";
+              const isActed = msg.status === "acted" || dismissed;
+              const outcome = msg.action_type === "swap_applied" ? "applied"
+                : msg.action_type === "swap_declined" ? "declined"
+                : msg.action_type === "swap_expired" ? "expired" : null;
               const isUnread = msg.status === "unread";
-              const isBusy = busyMessageId === msg.message_id;
+              const isBusy = Boolean(busyMessageId);
               const payload = msg.action_payload ?? {};
               const leaseId = typeof payload.lease_id === "string" ? payload.lease_id : null;
               const eventData = payload.data;
               const leaseActions = eventData && typeof eventData === "object" && "actions" in eventData ? eventData.actions : null;
               const canReleaseLease = leaseId && Array.isArray(leaseActions) && leaseActions.includes("release");
               const reviewLease = leaseId && payload.type === "lease.review_requested";
+              const review = reviewLease ? eventData as {
+                owner_id?: string; reason?: string; review_kind?: string;
+                requested?: { gpu_count: number; cpus?: number; total_minutes?: number; duration_minutes: number };
+              } : null;
+              const terms = review?.requested;
               const leaseTitle = leaseId ? leaseEventTitle(dict, payload.type) : null;
               const remaining = eventData && typeof eventData === "object" && "remaining_minutes" in eventData
                 && typeof eventData.remaining_minutes === "number" ? eventData.remaining_minutes : null;
@@ -676,7 +795,7 @@ export function InboxPage({
                   className={cn(
                     "flex flex-col gap-2.5 rounded-[var(--radius-lg)] border border-hairline px-[18px] py-4 transition-all duration-150",
                     isActed
-                      ? "bg-surface-subtle opacity-70"
+                      ? "bg-surface-subtle"
                       : "bg-surface",
                   )}
                 >
@@ -699,6 +818,9 @@ export function InboxPage({
                       {isSwapHandover && !isActed && (
                         <Pill tone="purple">{copy.phase2Badge}</Pill>
                       )}
+                      {outcome && <Pill tone={swapTone(outcome)}>{copy.swapStates[outcome]}</Pill>}
+                      {msg.action_type === "swap_progress" && <Pill tone="blue">{copy.progress}</Pill>}
+                      {msg.action_type === "swap_phase2_started" && <Pill tone="blue">{copy.phase2Badge}</Pill>}
                       {isSwapAborted && (
                         <Pill tone="red">{copy.abortedBadge}</Pill>
                       )}
@@ -708,7 +830,7 @@ export function InboxPage({
                       {isActed && (
                         <Pill tone="gray">
                           <CheckCheck size={12} aria-hidden="true" />
-                          <span>{copy.actedBadge}</span>
+                          <span>{dismissed ? copy.dismissed : copy.actedBadge}</span>
                         </Pill>
                       )}
                     </div>
@@ -726,10 +848,20 @@ export function InboxPage({
                     <p className="mt-1 mb-0 text-[13px] leading-[1.5] text-text-secondary">
                       {leaseTitle && typeof payload.node_id === "string"
                         ? `${payload.node_id}${remaining === null ? "" : ` · ${remaining} min`}`
-                        : msg.body}
+                        : msg.action_type === "swap_progress"
+                          ? `${payload.agreed}/${payload.total} ${copy.agreed}`
+                          : msg.action_type === "swap_phase2_started" ? copy.waiting : msg.body}
                     </p>
                   </div>
 
+                  {terms && (
+                    <div className="break-words text-[13px] text-text-secondary">
+                      {review?.owner_id && `${review.owner_id} · `}{review?.review_kind === "extension" && (lang === "zh" ? "续期 · " : "Extension · ")}
+                      {terms.gpu_count ? `${terms.gpu_count} GPU` : `${terms.cpus ?? ""} CPU`}
+                      {terms.gpu_count > 0 && terms.cpus && ` · ${terms.cpus} CPU`} · {terms.total_minutes ?? terms.duration_minutes} min
+                      {review?.reason && <p className="mt-1 mb-0">{review.reason}</p>}
+                    </div>
+                  )}
                   {showSwapCompare && (
                     <div className="grid grid-cols-2 gap-3 rounded-[var(--radius-md)] border border-hairline bg-surface-subtle p-3 text-[12.5px] tabular-nums max-[640px]:grid-cols-1">
                       <div className="flex flex-col gap-0.5">
@@ -814,11 +946,11 @@ export function InboxPage({
                     </div>
                   )}
 
-                  {canReleaseLease && <LeasePanel dict={dict} ownerId={user?.user_id} leaseId={leaseId} onChanged={onChanged} />}
-                  {reviewLease && onNavigate && <Button type="button" size="sm" variant="secondary" onClick={() => onNavigate("/admin")}>{leaseCopy(dict).reviews}</Button>}
+                  {!isActed && canReleaseLease && <LeasePanel dict={dict} ownerId={user?.user_id} leaseId={leaseId} onChanged={onChanged} />}
+                  {reviewLease && !isActed && Array.isArray(leaseActions) && leaseActions.includes("decisions") && onNavigate && <Button type="button" size="sm" variant="secondary" onClick={() => onNavigate("/admin")}>{leaseCopy(dict).reviews}</Button>}
 
                   {/* Primary 1-to-1 decision actions (2 equal columns on <= 640px mobile) */}
-                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  {!dismissed && <div className="flex flex-wrap items-center gap-2 pt-0.5">
                     {isSwapRespond && swapId && (
                       <div className="flex flex-wrap items-center gap-2 max-[640px]:grid max-[640px]:w-full max-[640px]:grid-cols-2">
                         <Button
@@ -956,7 +1088,7 @@ export function InboxPage({
                       <span>{copy.btnDismiss}</span>
                     </Button>
 
-                    {msg.deep_link && (
+                    {msg.deep_link && !(isActed && msg.category === "admin_request") && (
                       <Button
                         asChild
                         variant="secondary"
@@ -977,7 +1109,7 @@ export function InboxPage({
                         </a>
                       </Button>
                     )}
-                  </div>
+                  </div>}
                 </article>
               );
             })}

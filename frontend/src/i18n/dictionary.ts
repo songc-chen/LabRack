@@ -294,7 +294,8 @@ export interface Dictionary {
   badgeYieldedRequeued: string;
   actionPriority: string;
   actionPriorityPendingOpt: string;
-  actionWalltimeLongOpt: string;
+  drawerTotalWalltimeLabel: string;
+  drawerWalltimeError: string;
   actionCancel: string;
   actionReleaseEarly: string;
   drawerPriorityFormTitle: string;
@@ -720,11 +721,12 @@ const en: Dictionary = {
   badgeYieldedRequeued: "Yielded & re-queued",
   actionPriority: "Priority / Walltime",
   actionPriorityPendingOpt: "Priority QOS",
-  actionWalltimeLongOpt: "Extended Walltime (Long)",
+  drawerTotalWalltimeLabel: "New total time limit (minutes)",
+  drawerWalltimeError: "Enter a whole number from 1 to 10080 minutes.",
   actionCancel: "Cancel Job",
   actionReleaseEarly: "Release Early",
   drawerPriorityFormTitle: "Request Priority QOS or Extended Walltime",
-  drawerRequestedQosLabel: "Requested QOS",
+  drawerRequestedQosLabel: "Request type",
   drawerRequestedWalltimeLabel: "Requested Walltime (minutes, optional)",
   drawerRequestReasonPlaceholder: "Reason (e.g. paper deadline or >72h run)…",
   drawerSubmitRequest: "Submit Request",
@@ -1174,11 +1176,12 @@ const zh: Dictionary = {
   badgeYieldedRequeued: "已让位顺延",
   actionPriority: "高优 / 延长时长",
   actionPriorityPendingOpt: "高优 QOS (Priority)",
-  actionWalltimeLongOpt: "延长时长 (Long)",
+  drawerTotalWalltimeLabel: "新的总时限（分钟）",
+  drawerWalltimeError: "请输入 1 到 10080 之间的整数分钟数。",
   actionCancel: "取消任务",
   actionReleaseEarly: "提前释放",
   drawerPriorityFormTitle: "申请高优 QOS 或延长运行时间",
-  drawerRequestedQosLabel: "目标 QOS",
+  drawerRequestedQosLabel: "申请类型",
   drawerRequestedWalltimeLabel: "申请时长（分钟，可选）",
   drawerRequestReasonPlaceholder: "请填写原因（例如：论文截稿冲刺或长周期训练）…",
   drawerSubmitRequest: "提交申请",

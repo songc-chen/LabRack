@@ -802,6 +802,27 @@ class SwapService:
     # Respond, Re-validate, Apply, Decline, Abort & Expire
     # ------------------------------------------------------------------
 
+    def _notify_progress(self, rec: SwapRequestRecord) -> None:
+        phase_two = rec.stage == "running_owner"
+        event = "swap_phase2_started" if phase_two else "swap_progress"
+        agreed = sum(value == "agree" for value in rec.consents.values())
+        total = len(rec.consents)
+        self._notifications.send_private_notification(
+            recipient_user_id=rec.requester_user_id,
+            category="swap_update",
+            title=f"Swap request #{rec.requester_job_id} on {rec.node_id}",
+            body=(
+                "All queued peers agreed. Waiting for the running job owner."
+                if phase_two else f"{agreed}/{total} queued peers agreed. Waiting for the others."
+            ),
+            deep_link="/inbox",
+            action_type=event,
+            action_payload={
+                "swap_id": rec.swap_id, "node_id": rec.node_id, "event": event,
+                "status": "pending", "stage": rec.stage, "agreed": agreed, "total": total,
+            },
+        )
+
     def respond_to_swap(
         self,
         actor_user_id: str,
@@ -929,6 +950,8 @@ class SwapService:
                 self._mark_swap_notifications_acted(
                     swap_id, recipient_user_id=actor_user_id, rec=rec, now=now
                 )
+                if current_rec.consents[actor_user_id] == "pending":
+                    self._notify_progress(rec)
                 return self._to_swap_view(rec)
 
             # Running-handover Phase 1 unanimous -> validate and advance to Phase 2 (#0 owner)
@@ -1037,6 +1060,7 @@ class SwapService:
                     phase1_owners=phase1_owners,
                     expires_at=new_expires_at,
                 )
+                self._notify_progress(phase2_rec)
 
                 audit_id = f"aud_{secrets.token_hex(8)}"
                 self._store.append_audit_log(

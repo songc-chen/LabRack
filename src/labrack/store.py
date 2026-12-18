@@ -482,6 +482,7 @@ class OperationalStore:
                         with self._conn:
                             self._conn.executescript(_SCHEMA_SQL)
                             self._run_migrations()
+                            self._resolve_admin_cards()
                         break
                     except sqlite3.OperationalError as exc:
                         if "locked" not in str(exc).lower() or attempt == 4:
@@ -1698,6 +1699,18 @@ class OperationalStore:
                 ).fetchall()
         return [self._row_to_admin_request(r) for r in rows]
 
+    def _resolve_admin_cards(self, request_id: Optional[str] = None) -> None:
+        self._conn.execute(
+            """
+            UPDATE notifications AS n SET status='acted', acted_at=a.reviewed_at
+            FROM admin_requests AS a
+            WHERE n.category='admin_request' AND n.status IN ('unread','read')
+              AND a.request_id=json_extract(n.action_payload_json,'$.request_id')
+              AND a.status!='pending' AND (? IS NULL OR a.request_id=?)
+            """,
+            (request_id, request_id),
+        )
+
     def update_admin_request(
         self,
         request_id: str,
@@ -1727,6 +1740,8 @@ class OperationalStore:
                     request_id,
                 ),
             )
+            if status != "pending":
+                self._resolve_admin_cards(request_id)
         return self.get_admin_request(request_id)
 
     # ------------------------------------------------------------------
@@ -1843,6 +1858,8 @@ class OperationalStore:
                     _to_iso(record.acted_at) if record.acted_at else None,
                 ),
             )
+            if record.category == "admin_request" and record.action_payload.get("request_id"):
+                self._resolve_admin_cards(record.action_payload["request_id"])
         return record
 
     def get_notification(self, message_id: str) -> Optional[NotificationRecord]:
@@ -1853,18 +1870,40 @@ class OperationalStore:
             ).fetchone()
         return self._row_to_notification(row) if row is not None else None
 
+    def review_card_owner(self, message_id: str, recipient: str) -> Optional[str]:
+        """Read only the lease owner bound to this recipient's original review card."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT l.owner FROM notifications n
+                JOIN lease_requests l ON l.id=json_extract(n.action_payload_json,'$.lease_id')
+                  AND l.node=json_extract(n.action_payload_json,'$.node_id')
+                WHERE n.message_id=? AND n.recipient_user_id=? AND n.category='admin_request'
+                  AND json_extract(n.action_payload_json,'$.recipient_id')=n.recipient_user_id
+                  AND json_extract(n.action_payload_json,'$.type')='lease.review_requested'
+                """, (message_id, recipient),
+            ).fetchone()
+        return row[0] if row else None
+
+    def count_unread(self, recipient_user_id: str) -> int:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE recipient_user_id=? AND status='unread'",
+                (recipient_user_id,),
+            ).fetchone()[0]
+
     def list_notifications(
-        self, recipient_user_id: str, *, limit: int = 100
+        self, recipient_user_id: str, *, limit: int = 100, include_dismissed: bool = True
     ) -> List[NotificationRecord]:
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT * FROM notifications
-                WHERE recipient_user_id = ?
-                ORDER BY created_at DESC
+                WHERE recipient_user_id = ? AND (? OR status != 'dismissed')
+                ORDER BY created_at DESC, rowid DESC
                 LIMIT ?
                 """,
-                (recipient_user_id, limit),
+                (recipient_user_id, include_dismissed, limit),
             ).fetchall()
         return [self._row_to_notification(r) for r in rows]
 
@@ -1880,9 +1919,9 @@ class OperationalStore:
                 """
                 UPDATE notifications
                 SET status = ?, acted_at = COALESCE(?, acted_at)
-                WHERE message_id = ?
+                WHERE message_id = ? AND (? != 'read' OR status = 'unread')
                 """,
-                (status, _to_iso(acted_at) if acted_at else None, message_id),
+                (status, _to_iso(acted_at) if acted_at else None, message_id, status),
             )
         return self.get_notification(message_id)
 

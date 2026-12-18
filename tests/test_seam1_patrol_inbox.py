@@ -1202,6 +1202,20 @@ def test_inbox_http_api_dual_route_parity_isolation_agent_rejection_and_actions(
         }
         assert extra_card.message_id not in default_ids
         assert extra_card.message_id in all_ids
+
+        # Dismissed rows never consume active slots or change the global unread count.
+        service = h["notifications"]
+        before = service.list_inbox("bob").unread_count
+        for title in ("First", "Second", "Hidden"):
+            latest = service.send_private_notification(
+                recipient_user_id="bob", category="swap_update", title=title, body="Update",
+            )
+        service.dismiss_message("bob", latest.message_id)
+        active = service.list_inbox("bob", limit=1)
+        history = service.list_inbox("bob", include_dismissed=True, limit=1)
+        assert active.messages[0].title == "Second"
+        assert history.messages[0].title == "Hidden"
+        assert active.unread_count == history.unread_count == before + 2
     finally:
         h["store"].close()
 

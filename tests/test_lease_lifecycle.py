@@ -68,6 +68,44 @@ def case():
     scenario.store.close()
 
 
+@pytest.mark.parametrize("outcome", ["approve", "deny", "release"])
+def test_review_closes_for_every_recipient(case, outcome):
+    case.config.users[-1].is_admin = True
+    request = case.call("create", duration_minutes=180, reason="Training", status=202)
+    card = case.store.list_notifications("alice")[0]
+    assert card.action_payload["data"]["owner_id"] == "bob"
+    case.store.update_notification_status(card.message_id, status="read")
+    assert case.store.list_notifications("carol")[0].status == "unread"
+    if outcome == "release":
+        case.call("release", request)
+    elif outcome == "deny":
+        case.decide(request, decision="deny", reason="Busy")
+    else:
+        case.decide(request, status=202)
+    for user in ("alice", "carol"):
+        note = case.store.list_notifications(user)[0]
+        assert note.status == "acted" and note.acted_at
+        assert case.service.review_history(user)[0]["outcome"] == (
+            "closed" if outcome == "release" else outcome
+        )
+    assert not case.service.review_history("bob")
+
+
+def test_delayed_delivery_and_startup_repair_preserve_new_pending_review(case, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(case.service, "deliver", lambda: None)
+        first = case.call("create", duration_minutes=180, reason="Training", status=202)
+        case.call("release", first)
+    case.service.deliver()
+    old = case.store.list_notifications("alice")[0]
+    assert old.status == "acted"
+    case.store.update_notification_status(old.message_id, status="unread")
+    case.call("create", duration_minutes=180, reason="Retry", status=202)
+    LeaseService(case.config, case.store, case.slurm, case.clock)
+    assert case.store.get_notification(old.message_id).status == "acted"
+    assert sum(n.status == "unread" for n in case.store.list_notifications("alice")) == 1
+
+
 def test_reduced_grant_stays_priority_and_uses_actual_start(case):
     request = case.call("create", gpu_count=2, duration_minutes=240, reason="Demo", status=202)
     assert request["state"] == "awaiting_approval"
@@ -104,6 +142,9 @@ def test_cpu_only_extension_review_superseded_and_release_replay(case):
     case.call("adjustments", pending, actor="alice", total_minutes=30, reason="Elapsed", status=422)
     adjusted = case.call("adjustments", pending, actor="alice", total_minutes=75, reason="Reduce")
     assert not adjusted.get("review_id")
+    assert all(n.status == "acted" for n in case.store.list_notifications("alice")
+               if n.category == "admin_request")
+    assert [r["outcome"] for r in case.service.review_history("alice")] == ["closed"]
     case.decide(pending, status=409)
     for actor in ("alice", "carol"):
         assert case.call("release", adjusted, actor=actor, status=403)["error_code"] == "NOT_OWNER"
@@ -124,6 +165,9 @@ def test_contention_denial_and_expiry_close_review(case):
     case.now += timedelta(minutes=90)
     expired = case.call("get", pending)
     assert expired["state"] == "expired" and not expired.get("review_id")
+    assert [r["outcome"] for r in case.service.review_history("alice")] == ["closed", "deny"]
+    assert all(n.status == "acted" for n in case.store.list_notifications("alice")
+               if n.category == "admin_request")
     case.decide(pending, status=409)
     assert case.call("get", peer, actor="carol")["state"] == "queued"
 

@@ -73,8 +73,60 @@ class LeaseService:
     def __init__(self, config, store, slurm, clock):
         self.config, self.store, self.slurm, self.clock = config, store, slurm, clock
         self.db = store._conn
-        with store._lock:
+        with store._lock, self.db:
             self.db.executescript(_SCHEMA)
+            self._resolve_reviews()
+
+    def _resolve_reviews(self, lease_id=None):
+        # Also repair earlier cards on startup, without disturbing an open extension.
+        self.db.execute(
+            """
+            UPDATE notifications AS n SET status='acted', acted_at=?
+            FROM lease_requests AS l
+            WHERE n.category='admin_request' AND n.status IN ('unread','read')
+              AND json_extract(n.action_payload_json,'$.type')='lease.review_requested'
+              AND l.id=json_extract(n.action_payload_json,'$.lease_id')
+              AND json_extract(l.payload,'$.review_id') IS NOT
+                  json_extract(n.action_payload_json,'$.data.review_id')
+              AND (? IS NULL OR l.id=?)
+            """, (_iso(self.clock()), lease_id, lease_id),
+        )
+
+    def review_history(self, recipient):
+        """Project only the recipient's recent closed reviews and their outcomes."""
+        with self.store._lock:
+            rows = self.db.execute(
+                """
+                SELECT n.action_payload_json, l.owner, n.created_at,
+                       json_extract(d.payload,'$.data.decision')
+                FROM notifications n
+                JOIN lease_requests l ON l.id=json_extract(n.action_payload_json,'$.lease_id')
+                LEFT JOIN (
+                    SELECT json_extract(payload,'$.data.review_id') AS review_id, payload
+                    FROM lease_events WHERE json_extract(payload,'$.type')='lease.decided'
+                    LIMIT -1
+                ) d ON d.review_id=
+                      json_extract(n.action_payload_json,'$.data.review_id')
+                WHERE n.recipient_user_id=? AND n.category='admin_request'
+                  AND json_extract(n.action_payload_json,'$.type')='lease.review_requested'
+                  AND json_extract(l.payload,'$.review_id') IS NOT
+                      json_extract(n.action_payload_json,'$.data.review_id')
+                ORDER BY n.rowid DESC LIMIT 20
+                """, (recipient,),
+            ).fetchall()
+        history = []
+        for payload, owner, created, decision in rows:
+            event = json.loads(payload)
+            data = event["data"]
+            requested = data["requested"]
+            history.append(dict(
+                review_id=data["review_id"], review_kind=data["review_kind"],
+                owner_id=owner, node_id=event["node_id"], requested_at=created,
+                gpu_count=requested["gpu_count"], cpus=requested["cpus"],
+                minutes=requested.get("total_minutes") or requested["duration_minutes"],
+                outcome=decision or "closed",
+            ))
+        return history
 
     def _one(self, sql, args=()):
         with self.store._lock:
@@ -88,12 +140,15 @@ class LeaseService:
         return _LOCKS[hash((owner, node)) % len(_LOCKS)]
 
     def _save(self, r):
+        previous = self._load(r["lease_id"])
         self.db.execute(
             "INSERT INTO lease_requests VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE "
             "SET active=excluded.active,payload=excluded.payload",
             (r["lease_id"], r["owner_id"], r["node_id"], r["state"] not in _TERMINAL,
              json.dumps(_persistent(r))),
         )
+        if previous and previous.get("review_id") and previous["review_id"] != r["review_id"]:
+            self._resolve_reviews(r["lease_id"])
 
     def _intent(self, r):
         # Commit the slot before crossing the process boundary, even if the reply is lost.
@@ -135,6 +190,13 @@ class LeaseService:
                     (eid, event["recipient_id"], category, kind,
                      f"{event['node_id']} · {kind}", payload, event["occurred_at"]),
                 )
+                if kind == "lease.review_requested":
+                    current = self._load(event["lease_id"])
+                    if not current or current.get("review_id") != event["data"]["review_id"]:
+                        self.db.execute(
+                            "UPDATE notifications SET status='acted', acted_at=? WHERE message_id=? AND status IN ('unread','read')",
+                            (_iso(self.clock()), eid),
+                        )
                 self.db.execute("UPDATE lease_events SET delivered=1 WHERE id=?", (eid,))
 
     def _flush(self):
@@ -303,7 +365,7 @@ class LeaseService:
             for user in self.config.users:
                 if user.is_admin:
                     self._event(r, "review_requested", dict(
-                        review_id=r["review_id"], review_kind=r["review_kind"],
+                        review_id=r["review_id"], review_kind=r["review_kind"], owner_id=r["owner_id"],
                         requested=_terms(r), reason=r.get("review_reason", r["reason"]),
                         actions=["decisions"],
                     ), user.user_id)

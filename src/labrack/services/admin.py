@@ -121,7 +121,7 @@ class AdminService:
             raise AdminValidationError(
                 "Priority QOS requests apply only to queued (PENDING) jobs."
             )
-        if req.requested_qos == "long" and normalized_state not in {
+        if req.requested_qos != "priority" and normalized_state not in {
             "pending",
             "running",
         }:
@@ -129,24 +129,18 @@ class AdminService:
                 f"Extended walltime requests require a pending or running job (got {raw_job.raw_state})."
             )
 
-        policy = self._config.policy
-        max_wall = (
-            policy.priority_qos_max_walltime_minutes
-            if req.requested_qos == "priority"
-            else policy.long_qos_max_walltime_minutes
-        )
-        if req.requested_walltime_minutes is not None:
-            if (
-                req.requested_walltime_minutes < 1
-                or req.requested_walltime_minutes > max_wall
-            ):
-                raise AdminValidationError(
-                    f"Requested walltime ({req.requested_walltime_minutes}m) exceeds the "
-                    f"{req.requested_qos} QOS maximum of {max_wall}m (7 days)."
-                )
+        kind = "priority" if req.requested_qos == "priority" else "walltime"
+        self._validate_walltime(kind, req.requested_walltime_minutes)
+        if (
+            kind == "walltime" and normalized_state == "running"
+            and req.requested_walltime_minutes is not None
+            and req.requested_walltime_minutes <= raw_job.walltime_limit_minutes
+        ):
+            raise AdminValidationError(
+                f"Request more than the current limit of {raw_job.walltime_limit_minutes}m."
+            )
 
         now = self._clock()
-        kind = "priority" if req.requested_qos == "priority" else "walltime"
         request_id = f"req_{secrets.token_hex(8)}"
         record = AdminRequestRecord(
             request_id=request_id,
@@ -154,7 +148,7 @@ class AdminService:
             requester_user_id=actor_user_id,
             node_id=node.node_id,
             job_id=raw_job.job_id,
-            requested_qos=req.requested_qos,
+            requested_qos="priority" if kind == "priority" else None,
             requested_walltime_minutes=req.requested_walltime_minutes,
             collaborators=[],
             gpu_count=raw_job.gpu_count,
@@ -174,21 +168,19 @@ class AdminService:
 
         requester_ref = self._identity.resolve_user_ref(actor_user_id)
         requester_name = requester_ref.display_name if requester_ref else actor_user_id
-        wall_note = (
-            f" and {req.requested_walltime_minutes}m walltime"
-            if req.requested_walltime_minutes is not None
-            else ""
-        )
+        target = "Priority QOS" if kind == "priority" else "Walltime"
+        if req.requested_walltime_minutes is not None:
+            target += f" (TimeLimit → {req.requested_walltime_minutes}m)"
         for admin in self._identity.list_admins():
             self._notifications.send_private_notification(
                 recipient_user_id=admin.user_id,
                 category="admin_request",
                 title=(
-                    f"{req.requested_qos.capitalize()} QOS request from "
+                    f"{target} request from "
                     f"{requester_name} ({node.node_id} #{raw_job.job_id})"
                 ),
                 body=(
-                    f"{requester_name} requested {req.requested_qos} QOS{wall_note} "
+                    f"{requester_name} requested {target} "
                     f"for job #{raw_job.job_id} on {node.display_name}. Reason: {reason}"
                 ),
                 deep_link="/admin",
@@ -340,13 +332,16 @@ class AdminService:
     # Admin Inbox & Drain Preview
     # ------------------------------------------------------------------
 
-    def get_admin_inbox(self, actor_user_id: str) -> AdminInboxResponse:
+    def get_admin_inbox(self, actor_user_id: str, *, include_previews: bool = True) -> AdminInboxResponse:
         self._require_admin(actor_user_id)
         now = self._clock()
         records = self._store.list_admin_requests()
         requests = [self._to_request_view(r) for r in records]
         pending_count = sum(1 for r in records if r.status == "pending")
-        previews = [self._build_drain_preview(node, now) for node in self._config.nodes]
+        previews = (
+            [self._build_drain_preview(node, now) for node in self._config.nodes]
+            if include_previews else []
+        )
         return AdminInboxResponse(
             generated_at=now,
             requests=requests,
@@ -454,6 +449,20 @@ class AdminService:
             now=now,
         )
 
+    def _validate_walltime(self, kind: str, minutes: Optional[int]) -> None:
+        if minutes is None:
+            if kind == "walltime":
+                raise AdminValidationError("Specify the target walltime in minutes.")
+            return
+        policy = self._config.policy
+        maximum = (
+            policy.priority_qos_max_walltime_minutes
+            if kind == "priority"
+            else policy.long_qos_max_walltime_minutes
+        )
+        if not 1 <= minutes <= maximum:
+            raise AdminValidationError(f"Requested walltime must be between 1 and {maximum}m.")
+
     def _approve_priority_or_walltime(
         self,
         *,
@@ -473,14 +482,31 @@ class AdminService:
                 f"Job #{record.job_id} is already in terminal state ({raw_job.raw_state})."
             )
 
-        policy = self._config.policy
+        if normalized_state not in {"pending", "running"} or (
+            record.kind == "priority" and normalized_state != "pending"
+        ):
+            raise AdminConflictError(
+                f"Cannot approve {record.kind} for a job in state {raw_job.raw_state}."
+            )
+        minutes = record.requested_walltime_minutes
+        self._validate_walltime(record.kind, minutes)
+        if (
+            record.kind == "walltime" and normalized_state == "running"
+            and minutes is not None and minutes <= raw_job.walltime_limit_minutes
+        ):
+            raise AdminConflictError(
+                f"The current limit is already {raw_job.walltime_limit_minutes}m. "
+                "Decline this outdated extension."
+            )
         target_qos: Optional[str] = None
-        if record.requested_qos == "priority":
+        if record.kind == "priority":
             target_qos = "priority"
         elif (
-            record.requested_walltime_minutes is not None
-            and record.requested_walltime_minutes > policy.normal_qos_max_walltime_minutes
-        ) or record.requested_qos == "long":
+            normalized_state == "pending"
+            and minutes is not None
+            and minutes > self._config.policy.normal_qos_max_walltime_minutes
+            and raw_job.qos not in {"long", "priority"}
+        ):
             target_qos = "long"
 
         try:

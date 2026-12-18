@@ -256,6 +256,18 @@ def test_cli_request_priority_long_and_reservation_end_to_end(
         assert "Submitted priority request req_" in out1
         assert "job #501 on node-2" in out1
 
+        alice_cli = _mint_bearer_token(
+            app, node_id="node-1", local_username="alice_w1", scope="cli", nonce="inbox-cli"
+        )
+        message = store.list_notifications("alice")[0]
+        assert _run_cli(app, ["inbox", "--dismiss", message.message_id], token=alice_cli)[0] == 0
+        assert message.message_id not in _run_cli(app, ["inbox"], token=alice_cli)[1]
+        code, history, error = _run_cli(app, ["inbox", "--all", "--json"], token=alice_cli)
+        assert code == 0, error
+        archived = json.loads(history)["messages"][0]
+        assert archived["status"] == "dismissed" and archived["message_id"] == message.message_id
+        assert message.message_id not in _run_cli(app, ["inbox", "--all"], token=bob_cli)[1]
+
         # 2. `labrack request long 502 --walltime 5d --reason ... --json`
         c2, out2, err2 = _run_cli(
             app,
@@ -274,9 +286,19 @@ def test_cli_request_priority_long_and_reservation_end_to_end(
         assert c2 == 0, err2
         long_data = json.loads(out2)
         assert long_data["kind"] == "walltime"
-        assert long_data["requested_qos"] == "long"
+        assert long_data["requested_qos"] is None
         assert long_data["requested_walltime_minutes"] == 7200
         assert long_data["node_id"] == "node-3"
+
+        code, output, error = _run_cli(
+            app,
+            ["request", "walltime", "502", "--walltime", "25h",
+             "--reason", "Finish training", "--json"],
+            token=bob_cli,
+        )
+        assert code == 0, error
+        assert json.loads(output)["requested_qos"] is None
+        assert json.loads(output)["requested_walltime_minutes"] == 1500
 
         # 3. `labrack request reservation --node node-3 --gpus 2 --hours 24 --collaborators alice,carol ...`
         start_iso = (INITIAL_NOW + timedelta(hours=2)).isoformat()

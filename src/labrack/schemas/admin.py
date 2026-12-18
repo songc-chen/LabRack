@@ -15,8 +15,13 @@ class PriorityRequestCreate(BaseModel):
 
     node_id: str = Field(min_length=1)
     job_id: str = Field(min_length=1)
-    requested_qos: Literal["priority", "long"] = "priority"
     requested_walltime_minutes: Optional[int] = Field(default=None, ge=1)
+    # Preserve priority-only clients that omit both fields.
+    requested_qos: Optional[Literal["priority", "long"]] = Field(
+        default_factory=lambda data: (
+            "priority" if data.get("requested_walltime_minutes") is None else None
+        )
+    )
     reason: str = Field(min_length=1, max_length=500)
 
 
@@ -79,6 +84,7 @@ class AdminInboxResponse(BaseModel):
 
     generated_at: datetime
     requests: List[AdminRequestView] = Field(default_factory=list)
+    lease_review_history: list[dict] = Field(default_factory=list)
     lease_reviews: list[dict] = Field(default_factory=list)
     pending_count: int = 0
     drain_previews: List[AdminDrainPreview] = Field(default_factory=list)

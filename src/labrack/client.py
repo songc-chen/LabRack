@@ -433,8 +433,9 @@ class LabApiClient:
     def get_fairshare_me(self) -> Dict[str, Any]:
         return self.request("GET", "/api/v1/fairshare/me")
 
-    def get_inbox(self) -> Dict[str, Any]:
-        return self.request("GET", "/api/v1/inbox")
+    def get_inbox(self, *, include_dismissed: bool = False) -> Dict[str, Any]:
+        params = {"include_dismissed": "true"} if include_dismissed else None
+        return self.request("GET", "/api/v1/inbox", params=params)
 
     def mark_inbox_read(self, message_id: str) -> Dict[str, Any]:
         return self.request("POST", f"/api/v1/inbox/{message_id}/read")

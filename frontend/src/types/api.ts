@@ -660,7 +660,7 @@ export type AdminRequestStatus =
 export interface PriorityRequestPayload {
   node_id: string;
   job_id: string;
-  requested_qos: "priority" | "long";
+  requested_qos?: "priority" | "long" | null;
   requested_walltime_minutes?: number | null;
   reason: string;
 }

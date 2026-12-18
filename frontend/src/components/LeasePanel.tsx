@@ -13,6 +13,7 @@ interface Props {
   dict: Dictionary;
   ownerId?: string | null;
   review?: boolean;
+  reviews?: LeaseView[];
   job?: { node_id: string; job_id: string };
   leaseId?: string;
   refreshVersion?: number;
@@ -173,14 +174,14 @@ function LeaseCard({ lease, copy, review, onChanged }: {
   );
 }
 
-export function LeasePanel({ dict, ownerId, review = false, job, leaseId, refreshVersion, onChanged }: Props) {
+export function LeasePanel({ dict, ownerId, review = false, reviews, job, leaseId, refreshVersion, onChanged }: Props) {
   const copy = leaseCopy(dict);
   const [rows, setRows] = useState<LeaseView[]>([]);
   const [reload, setReload] = useState(0);
   const jobId = job?.job_id;
   const nodeId = job?.node_id;
   useEffect(() => {
-    if (!ownerId && !review) return;
+    if (review || !ownerId) return;
     const controller = new AbortController();
     async function update() {
       try {
@@ -200,8 +201,8 @@ export function LeasePanel({ dict, ownerId, review = false, job, leaseId, refres
     return () => { controller.abort(); window.clearInterval(timer); };
   }, [ownerId, review, reload, refreshVersion]);
 
-  const visible = rows.filter((lease) => activeLease(lease) &&
-    (review ? lease.actions.includes("decisions") : Boolean(ownerId && lease.owner_id === ownerId)) &&
+  const visible = (review ? reviews ?? [] : rows).filter((lease) => activeLease(lease) &&
+    (review ? Boolean(lease.review_id) : Boolean(ownerId && lease.owner_id === ownerId)) &&
     (!jobId || (lease.job_id === jobId && lease.node_id === nodeId)) &&
     (!leaseId || lease.lease_id === leaseId));
   if (!visible.length) return null;

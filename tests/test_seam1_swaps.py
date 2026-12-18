@@ -818,6 +818,17 @@ def test_multihop_swap_previews_all_bypassed_owners_and_requires_unanimous_conse
         assert store.get_notification(alice_card.message_id).status == "acted"
         assert store.get_notification(bob_card.message_id).status == "unread"
 
+        outgoing = carol.get("/api/v1/swaps").json()["swaps"][0]
+        assert outgoing["swap_id"] == swap_id and outgoing["status"] == "pending"
+        assert outgoing["consents"] == part.json()["consents"]
+        assert bob.get("/api/v1/swaps").json()["swaps"][0]["swap_id"] == swap_id
+        assert alice.post(f"/api/v1/swaps/{swap_id}/respond", json={"decision": "agree"}).is_success
+        progress = [m for m in notifier.messages if m.action_type == "swap_progress"]
+        assert [m.recipient_user_id for m in progress] == ["carol"]
+        assert progress[0].action_payload["agreed"] == 1
+        assert progress[0].action_payload["total"] == 2
+        assert "consents" not in progress[0].action_payload
+
         # Unanimous consent: Bob agrees -> applies immediately!
         clock.advance(minutes=2)
         final = bob.post(f"/api/v1/swaps/{swap_id}/respond", json={"decision": "agree"})
@@ -825,6 +836,7 @@ def test_multihop_swap_previews_all_bypassed_owners_and_requires_unanimous_conse
         fdata = final.json()
         assert fdata["status"] == "applied"
         assert fdata["consents"] == {"alice": "agree", "bob": "agree"}
+        assert carol.get("/api/v1/swaps").json()["swaps"][0]["status"] == "applied"
         assert fdata["consent_tag"] == "Swapped with Alice & Bob's consent"
         assert _queue_job_ids(carol, "node-3") == ["704", "701", "702", "703", "705"]
         assert store.get_notification(bob_card.message_id).status == "acted"

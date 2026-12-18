@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -23,6 +23,7 @@ import {
   releaseReservation,
   resumeNode,
   type AdminDrainPreview,
+  type AdminInboxResponse,
   type AdminRequestView,
   type AuditLogEntryView,
 } from "@/api/adminClient";
@@ -108,7 +109,7 @@ const COPY_EN: LocalCopy = {
     "Administrator allowlist privileges are required to access this workspace.",
   refresh: "Refresh",
   loading: "Loading admin workspace…",
-  inboxTitle: "Approval Inbox",
+  inboxTitle: "Other approval requests",
   pendingCount: (n) => `${n} pending`,
   emptyInbox: "No priority, walltime, or Exclusive Reservation requests yet.",
   notePlaceholder: "Optional review note…",
@@ -168,7 +169,7 @@ const COPY_ZH: LocalCopy = {
   restrictedMsg: "仅管理员白名单成员可访问此工作台。",
   refresh: "刷新",
   loading: "正在加载管理员工作台…",
-  inboxTitle: "审批收件箱",
+  inboxTitle: "其他审批申请",
   pendingCount: (n) => `${n} 条待审批`,
   emptyInbox: "暂无高优、延长时长或独占预留申请。",
   notePlaceholder: "可选审批备注…",
@@ -257,7 +258,9 @@ export function AdminPage({
   const copy = useMemo(() => (lang === "zh" ? COPY_ZH : COPY_EN), [lang]);
 
   const [requests, setRequests] = useState<AdminRequestView[]>([]);
-  const [pendingCount, setPendingCount] = useState<number>(0);
+  const [inbox, setInbox] = useState<AdminInboxResponse | null>(null);
+  const pendingCount = inbox?.pending_count ?? 0;
+  const generation = useRef(0);
   const [drainPreviews, setDrainPreviews] = useState<AdminDrainPreview[]>([]);
   const [auditEntries, setAuditEntries] = useState<AuditLogEntryView[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
@@ -280,6 +283,7 @@ export function AdminPage({
   const loadWorkspace = useCallback(
     async (signal?: AbortSignal) => {
       if (!isAuthenticated || !isAdmin) return;
+      const version = ++generation.current;
       setLoading(true);
       setError(null);
       try {
@@ -287,8 +291,9 @@ export function AdminPage({
           fetchAdminInbox(signal),
           fetchAuditLog(100, signal),
         ]);
+        if (signal?.aborted || version !== generation.current) return;
         setRequests(inboxRes.requests);
-        setPendingCount(inboxRes.pending_count);
+        setInbox(inboxRes);
         setDrainPreviews(inboxRes.drain_previews);
         setAuditEntries(auditRes.entries);
       } catch (err) {
@@ -308,13 +313,36 @@ export function AdminPage({
       setRequests([]);
       setDrainPreviews([]);
       setAuditEntries([]);
-      setPendingCount(0);
+      setInbox(null);
       return;
     }
     const controller = new AbortController();
     void loadWorkspace(controller.signal);
     return () => controller.abort();
   }, [isAuthenticated, isAdmin, loadWorkspace]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !isAdmin || loading || busyId || terminating) return;
+    const controller = new AbortController();
+    let polling = false;
+    const timer = window.setInterval(async () => {
+      if (document.hidden || polling) return;
+      polling = true;
+      const version = generation.current;
+      try {
+        const next = await fetchAdminInbox(controller.signal, false);
+        if (!controller.signal.aborted && generation.current === version) {
+          setInbox(next);
+          setRequests(next.requests);
+        }
+      } catch {
+        // Keep the last snapshot until the next refresh.
+      } finally {
+        polling = false;
+      }
+    }, 10000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [isAuthenticated, isAdmin, loading, busyId, terminating]);
 
   const previewByNode = useMemo(() => {
     const map = new Map<string, AdminDrainPreview>();
@@ -484,7 +512,6 @@ export function AdminPage({
 
   return (
     <>
-      {dict && <LeasePanel dict={dict} review onChanged={onChanged} />}
       <section
         className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-hairline bg-surface p-6 shadow-[var(--shadow-card)]"
         aria-label={copy.title}
@@ -536,6 +563,32 @@ export function AdminPage({
           </div>
         )}
       </section>
+
+      {dict && <LeasePanel dict={dict} review reviews={inbox?.lease_reviews} onChanged={() => {
+        void loadWorkspace();
+        onChanged?.();
+      }} />}
+      <details open className="min-w-0 rounded-[var(--radius-lg)] border border-hairline bg-surface p-4">
+        <summary className="cursor-pointer text-[15px] font-semibold">
+          {lang === "zh" ? "近期交互式租约审批记录" : "Recent interactive lease reviews"}
+        </summary>
+        {inbox && !inbox.lease_review_history?.length && (
+          <p className="text-[13px] text-text-secondary">{lang === "zh" ? "暂无已处理的租约申请" : "No resolved lease requests yet"}</p>
+        )}
+        {inbox?.lease_review_history?.map((row) => (
+          <div key={row.review_id} className="mt-3 flex flex-wrap items-center gap-2 text-[13px] tabular-nums">
+            <Pill tone={row.outcome === "approve" ? "green" : "gray"}>
+              {row.outcome === "approve" ? copy.statusLabels.approved : row.outcome === "deny"
+                ? copy.statusLabels.declined : lang === "zh" ? "已关闭" : "Closed"}
+            </Pill>
+            <strong className="break-all">{row.owner_id} · {row.node_id}</strong>
+            <span>{row.review_kind === "extension" && (lang === "zh" ? "续期 · " : "Extension · ")}
+              {row.gpu_count ? `${row.gpu_count} GPU` : `${row.cpus ?? ""} CPU`} · {row.minutes} min
+            </span>
+            <span className="text-text-secondary">{formatDateTime(row.requested_at)}</span>
+          </div>
+        ))}
+      </details>
 
       {/* Approval Inbox */}
       <section
@@ -618,10 +671,14 @@ export function AdminPage({
                       </span>
                     ) : (
                       <span>
-                        QOS → {req.requested_qos ?? "priority"}
-                        {req.requested_walltime_minutes
-                          ? ` · ${req.requested_walltime_minutes}m`
-                          : ""}
+                        {req.kind === "priority" && "QOS → priority"}
+                        {req.requested_walltime_minutes != null && (
+                          <>
+                            {req.kind === "priority" && " · "}
+                            {lang === "zh" ? "总时限" : "TimeLimit"} → {req.requested_walltime_minutes}m
+                          </>
+                        )}
+                        {req.kind === "walltime" && req.requested_walltime_minutes == null && "—"}
                       </span>
                     )}
                   </div>

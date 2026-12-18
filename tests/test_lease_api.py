@@ -121,6 +121,88 @@ def test_policy_and_revocation_apply_before_replay(client):
     assert client.post(API, headers=web, json=REQUEST).status_code == 401
 
 
+def test_legacy_review_requester_is_private_on_open_and_closed_cards(client):
+    admin = identity(client, "alice_w1")
+    owner = identity(client)
+    outsider = identity(client, "carol")
+    store = client.app.state.store
+    path = "/api/v1/inbox"
+    baseline = client.get(path, headers=admin).json()["unread_count"]
+    closed = client.post(API, headers=owner, json=REQUEST).json()
+    release = client.post(f"{API}/{closed['lease_id']}/release", headers=owner,
+                          json={"expected_version": closed["version"]})
+    assert release.status_code == 200
+    pending = client.post(API, headers={**owner, "Idempotency-Key": "next"}, json=REQUEST).json()
+    with store._lock, store._conn:
+        store._conn.execute(
+            """UPDATE notifications SET action_payload_json =
+                   json_remove(action_payload_json, '$.data.owner_id')
+               WHERE category='admin_request' AND recipient_user_id='alice'
+                 AND json_extract(action_payload_json,'$.type')='lease.review_requested'"""
+        )
+
+    def cards(headers):
+        inbox = client.get(path + "?include_dismissed=true", headers=headers).json()
+        return {m["action_payload"]["lease_id"]: m for m in inbox["messages"]
+                if m["action_payload"].get("type") == "lease.review_requested"}
+
+    reviews = cards(admin)
+    assert set(reviews) == {pending["lease_id"], closed["lease_id"]}
+    assert client.get(path, headers=admin).json()["unread_count"] == baseline + 1
+    assert client.get("/api/v1/admin/inbox", headers=admin).json()["pending_count"] == 1
+    for lease, status in ((pending, "unread"), (closed, "acted")):
+        card = reviews[lease["lease_id"]]
+        assert card["status"] == status
+        payload = card["action_payload"]
+        assert payload["data"]["owner_id"] == "bob"
+        assert payload["data"]["actions"] == (["decisions"] if status == "unread" else [])
+        assert payload["data"]["requested"]["gpu_count"] == 2
+        assert payload["data"]["reason"] == REQUEST["reason"]
+        assert "owner_id" not in store.get_notification(card["message_id"]).action_payload["data"]
+        for caller in (outsider, owner):
+            assert not cards(caller)
+            for operation in ("read", "dismiss"):
+                assert client.post(f"{path}/{card['message_id']}/{operation}", headers=caller).status_code == 403
+
+    message_id = reviews[pending["lease_id"]]["message_id"]
+    read = client.post(f"{path}/{message_id}/read", headers=admin).json()
+    assert read["action_payload"]["data"]["owner_id"] == "bob"
+    assert read["action_payload"]["data"]["actions"] == ["decisions"]
+    assert client.get(path, headers=admin).json()["unread_count"] == baseline
+    dismissed = client.post(f"{path}/{message_id}/dismiss", headers=admin).json()
+    assert dismissed["action_payload"]["data"]["owner_id"] == "bob"
+    assert dismissed["action_payload"]["data"]["actions"] == []
+    assert cards(admin)[pending["lease_id"]]["status"] == "dismissed"
+
+
+@pytest.mark.parametrize("mismatch", ["recipient", "node", "role"])
+def test_legacy_owner_lookup_requires_matching_admin_card(client, mismatch):
+    admin = identity(client, "alice_w1")
+    owner = identity(client)
+    client.post(API, headers=owner, json=REQUEST)
+    store = client.app.state.store
+    card = next(n for n in store.list_notifications("alice") if n.category == "admin_request")
+    with store._lock, store._conn:
+        store._conn.execute(
+            """UPDATE notifications SET action_payload_json =
+                   json_remove(action_payload_json, '$.data.owner_id') WHERE message_id=?""",
+            (card.message_id,),
+        )
+        if mismatch == "role":
+            next(u for u in client.app.state.config.users if u.user_id == "alice").is_admin = False
+        else:
+            field = "$.recipient_id" if mismatch == "recipient" else "$.node_id"
+            store._conn.execute(
+                """UPDATE notifications SET action_payload_json =
+                       json_set(action_payload_json, ?, 'other') WHERE message_id=?""",
+                (field, card.message_id),
+            )
+    messages = client.get("/api/v1/inbox", headers=admin).json()["messages"]
+    view = next(m for m in messages if m["message_id"] == card.message_id)
+    assert "owner_id" not in view["action_payload"]["data"]
+    assert view["action_payload"]["data"]["actions"] == []
+
+
 def test_admin_inbox_and_owner_binding(client):
     owner = identity(client)
     admin = identity(client, "alice_w1")
@@ -128,6 +210,11 @@ def test_admin_inbox_and_owner_binding(client):
     inbox = client.get("/api/v1/admin/inbox", headers=admin)
     assert inbox.status_code == 200
     assert inbox.json()["lease_reviews"][0]["lease_id"] == request["lease_id"]
+    light = client.get("/api/v1/admin/inbox?include_previews=false", headers=admin).json()
+    assert light["drain_previews"] == []
+    assert light["pending_count"] == inbox.json()["pending_count"]
+    pending = inbox.json()["pending_count"]
+    assert pending > 0
     path = API + "/" + request["lease_id"]
     response = client.post(path + "/decisions", headers=admin, json={
         "decision": "approve", "review_id": request["review_id"], "expected_version": 1,
@@ -135,6 +222,11 @@ def test_admin_inbox_and_owner_binding(client):
     })
     assert response.status_code == 202, response.text
     queued = response.json()
+    resolved = client.get("/api/v1/admin/inbox", headers=admin).json()
+    assert resolved["pending_count"] == pending - 1
+    assert resolved["lease_review_history"][0]["outcome"] == "approve"
+    assert resolved["lease_review_history"][0]["review_id"] == request["review_id"]
+    assert client.get("/api/v1/admin/inbox", headers=owner).status_code == 403
     assert queued["qos"] == "priority" and queued["submitted_at"]
     client.app.state.slurm.start_job("node-1", queued["job_id"], allocated_gpu_indices=[1])
     assert "ssh" not in client.get(path, headers=admin).json()

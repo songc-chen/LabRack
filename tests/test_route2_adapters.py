@@ -2112,3 +2112,57 @@ def test_route2_maint_reservation_without_gpu_tres_parses_as_whole_node():
     assert partial.whole_node is False
     assert partial.gpu_count == 1
     assert partial.gpu_indices == [0]
+
+
+@pytest.mark.parametrize("gpus", [1, 2])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_pending_gpu_resources_follow_slurm_per_gpu_defaults(gpus, explicit):
+    def handler(argv, _stdin):
+        cmd = Path(argv[0]).name
+        if cmd == "squeue":
+            return _cp(argv, stdout="5001|bob|main|normal|PENDING|Resources|1|1930M|12:00:00|00:00|2026-12-10T03:50:00|N/A|0|1000|(null)\n")
+        if cmd == "scontrol" and argv[1:3] == ["show", "job"]:
+            explicit_fields = "NumCPUs=8 MinCPUsNode=8 TresPerTask=cpu:8 MinMemoryNode=16G" if explicit else "NumCPUs=1 MinMemoryNode=0"
+            return _cp(argv, stdout=(
+                f"JobId=5001 UserId=bob(1002) Partition=main QOS=normal JobState=PENDING Reason=Resources "
+                f"{explicit_fields} ReqTRES=cpu=1,mem=1930M,gres/gpu={gpus} AllocTRES=(null) "
+                f"CpusPerTres=gpu:24 MemPerTres=gpu:46321 TresPerJob=gres/gpu:{gpus} "
+                "SubmitTime=2026-12-10T03:50:00 StartTime=N/A TimeLimit=12:00:00 RunTime=00:00:00\n"
+            ))
+        return _cp(argv)
+    adapter = Route2SlurmAdapter(_route2_config(), runner=RecordingRunner(handler), clock=MutableClock())
+    job = adapter.list_jobs("node-3")[0]
+    assert job.gpu_count == gpus
+    assert job.cpus == (8 if explicit else 24 * gpus)
+    assert job.mem_gb == pytest.approx(16 if explicit else 46321 * gpus / 1024, abs=0.002)
+
+
+def test_running_gpu_resources_ignore_pending_per_gpu_defaults():
+    adapter = Route2SlurmAdapter(_route2_config(), clock=MutableClock())
+    result = adapter._parse_scontrol_job_line_with_presence(
+        "node-3", "JobId=5001 UserId=bob(1002) Partition=main JobState=RUNNING "
+        "NumCPUs=8 AllocTRES=cpu=8,mem=16G,gres/gpu=1 "
+        "CpusPerTres=gpu:24 MemPerTres=gpu:46321"
+    )
+    job, _ = result
+    assert (job.cpus, job.mem_gb) == (8, 16)
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ("TresPerTask=cpu:1", (1, 32)),
+        ("MinCPUsNode=6", (6, 32)),
+        ("MinMemoryNode=8G", (48, 8)),
+        ("AllocTRES=cpu=1,mem=4G,gres/gpu=2", (1, 4)),
+    ],
+)
+def test_pending_gpu_overrides_are_independent(overrides, expected):
+    adapter = Route2SlurmAdapter(_route2_config(), clock=MutableClock())
+    job, _ = adapter._parse_scontrol_job_line_with_presence(
+        "node-3", "JobId=5001 UserId=bob(1002) Partition=main JobState=PENDING "
+        "NumCPUs=1 ReqTRES=cpu=1,mem=1930M,gres/gpu=2 "
+        f"CpusPerTres=gpu:24 MemPerTres=gpu:16G {overrides}"
+    )
+    assert (job.cpus, job.mem_gb) == expected
+    assert job.enforced_limit is None

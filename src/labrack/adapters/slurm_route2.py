@@ -2247,6 +2247,32 @@ class Route2SlurmAdapter:
         else:
             gpu_count = 0
 
+        # Pending Slurm jobs can report one CPU and DefMemPerCPU in ReqTRES
+        # until allocation. Expand each GPU default independently for display.
+        if norm == "pending" and not alloc_tres_str and gpu_count > 0:
+            def gpu_default(field: str) -> str:
+                for token in kv.get(field, "").split(","):
+                    name, _, value = token.partition(":")
+                    if name in {"gpu", "gres/gpu"}:
+                        return value
+                return ""
+
+            per_gpu_cpus = _pos_int(gpu_default("CpusPerTres"))
+            explicit_cpu = re.search(r"(?:^|,)cpu:(\d+)(?:,|$)", kv.get("TresPerTask", ""))
+            min_cpus = _pos_int(kv.get("MinCPUsNode")) or 1
+            if per_gpu_cpus and cpus == 1:
+                if explicit_cpu or min_cpus > 1:
+                    cpus = max(min_cpus, int(explicit_cpu[1]) if explicit_cpu else 1)
+                else:
+                    cpus = per_gpu_cpus * gpu_count
+                present.add("cpus")
+
+            per_gpu_mem = _parse_slurm_mem_gb(gpu_default("MemPerTres"))
+            if per_gpu_mem > 0:
+                node_mem = _parse_slurm_mem_gb(kv.get("MinMemoryNode", ""))
+                mem_gb = node_mem or per_gpu_mem * gpu_count
+                present.add("mem_gb")
+
         submitted_at = _parse_slurm_datetime(kv.get("SubmitTime", "")) or self._clock()
         start_dt = _parse_slurm_datetime(kv.get("StartTime", ""))
         started_at = start_dt if norm in _ALLOCATED_STATES else None

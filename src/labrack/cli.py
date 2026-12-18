@@ -644,7 +644,7 @@ def _handle_inbox(
         return 0
 
     try:
-        inbox = client.get_inbox()
+        inbox = client.get_inbox(include_dismissed=args.all)
     except LabApiError as exc:
         if exc.status_code == 404:
             out.write("Inbox endpoint is not enabled on this server yet.\n")
@@ -713,7 +713,7 @@ def _handle_request(
     err: TextIO,
 ) -> int:
     sub = getattr(args, "request_cmd", None)
-    if sub in ("priority", "long"):
+    if sub in ("priority", "walltime", "long"):
         walltime_minutes: Optional[int] = None
         if getattr(args, "walltime", None):
             try:
@@ -728,7 +728,7 @@ def _handle_request(
         payload: Dict[str, Any] = {
             "node_id": node_id,
             "job_id": args.job_id,
-            "requested_qos": sub,
+            "requested_qos": "priority" if sub == "priority" else None,
             "requested_walltime_minutes": walltime_minutes,
             "reason": args.reason,
         }
@@ -957,6 +957,7 @@ def build_parser(
         parents=[common],
         help="View or acknowledge 1-to-1 private notifications",
     )
+    inbox_p.add_argument("--all", action="store_true", help="Include dismissed notifications")
     inbox_p.add_argument("--ack", metavar="MESSAGE_ID", help="Mark message read")
     inbox_p.add_argument("--snooze", metavar="MESSAGE_ID", help="Snooze notification")
     inbox_p.add_argument("--dismiss", metavar="MESSAGE_ID", help="Dismiss notification")
@@ -966,20 +967,22 @@ def build_parser(
     req_p = subparsers.add_parser(
         "request",
         parents=[common],
-        help="Submit admin-approval requests (priority QOS, long walltime, or Exclusive Reservation)",
+        help="Submit admin-approval requests (priority QOS, batch walltime, or Exclusive Reservation)",
     )
     req_sub = req_p.add_subparsers(dest="request_cmd", metavar="<request-type>")
 
     for req_kind, req_help in (
         ("priority", "Request admin-approved priority QOS for a queued job"),
-        ("long", "Request extended (>72h) walltime via long QOS for a job"),
+        ("walltime", "Request a new total time limit for a pending or running job"),
+        ("long", "Alias for walltime"),
     ):
         rp = req_sub.add_parser(req_kind, parents=[common], help=req_help)
         rp.add_argument("job_id", help="Slurm Job ID to elevate/extend")
         rp.add_argument("--node", help="Target workstation ID (auto-detected if omitted)")
         rp.add_argument(
             "--walltime",
-            help="Requested walltime (e.g. 4d, 96h, 5760m)",
+            required=req_kind != "priority",
+            help="Requested total walltime (e.g. 24h, 4d, 5760m)",
         )
         rp.add_argument(
             "--reason", required=True, help="Concise justification for administrator review"

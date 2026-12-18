@@ -200,13 +200,10 @@ class NotificationService:
         include_dismissed: bool = False,
         limit: int = 100,
     ) -> InboxListResponse:
-        records = self._store.list_notifications(user_id, limit=limit)
-        unread_count = sum(1 for r in records if r.status == "unread")
-        visible = (
-            records
-            if include_dismissed
-            else [r for r in records if r.status != "dismissed"]
+        visible = self._store.list_notifications(
+            user_id, limit=limit, include_dismissed=include_dismissed
         )
+        unread_count = self._store.count_unread(user_id)
         return InboxListResponse(
             messages=[self._to_view(r) for r in visible],
             unread_count=unread_count,
@@ -545,8 +542,23 @@ class NotificationService:
     # Mapping helpers
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _to_view(record: NotificationRecord) -> InboxMessageView:
+    def _card_payload(self, record: NotificationRecord) -> Dict[str, Any]:
+        payload = dict(record.action_payload)
+        if record.category != "admin_request" or payload.get("type") != "lease.review_requested":
+            return payload
+
+        data = dict(payload.get("data") or {})
+        if not data.get("owner_id") and any(
+            user.user_id == record.recipient_user_id and user.is_admin for user in self._config.users
+        ):
+            owner = self._store.review_card_owner(record.message_id, record.recipient_user_id)
+            if owner:
+                data["owner_id"] = owner
+        if not data.get("owner_id") or record.status in {"acted", "dismissed"}:
+            data["actions"] = []
+        return {**payload, "data": data}
+
+    def _to_view(self, record: NotificationRecord) -> InboxMessageView:
         return InboxMessageView(
             message_id=record.message_id,
             recipient_user_id=record.recipient_user_id,
@@ -556,14 +568,14 @@ class NotificationService:
             body=record.body,
             deep_link=record.deep_link,
             action_type=record.action_type,
-            action_payload=dict(record.action_payload),
+            action_payload=self._card_payload(record),
             status=record.status,
             created_at=record.created_at,
             acted_at=record.acted_at,
         )
 
-    @staticmethod
     def _to_mutation_response(
+        self,
         record: NotificationRecord,
         *,
         snoozed_until: Optional[datetime] = None,
@@ -579,7 +591,7 @@ class NotificationService:
             body=record.body,
             deep_link=record.deep_link,
             action_type=record.action_type,
-            action_payload=dict(record.action_payload),
+            action_payload=self._card_payload(record),
             status=record.status,
             created_at=record.created_at,
             acted_at=record.acted_at,

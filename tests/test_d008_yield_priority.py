@@ -609,6 +609,13 @@ def test_running_handover_two_phase_multihop_flow_and_phase1_decline_isolation(t
         assert p1_ok.json()["status"] == "pending"
         assert p1_ok.json()["stage"] == "running_owner"
         assert p1_ok.json()["phase2_started_at"] is not None
+        progress = [
+            n for uid in ("alice", "bob", "carol") for n in store.list_notifications(uid)
+            if n.action_type == "swap_phase2_started"
+        ]
+        assert [n.recipient_user_id for n in progress] == ["carol"]
+        assert progress[0].action_payload["swap_id"] == s2_id
+        assert progress[0].action_payload["stage"] == "running_owner"
 
         # Advance 25m (45m total, 25m into Phase 2 -> NOT expired!)
         clock.advance(minutes=25)
