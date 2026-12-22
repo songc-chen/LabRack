@@ -161,11 +161,26 @@ export interface Dictionary {
   legendDev: string;
   legendReserved: string;
   legendProjected: string;
+  legendMaintenance: string;
   legendExternal: string;
   timelineNow: string;
   timelineEmpty: string;
   timelineUnscheduledTitle: string;
   timelineOffScreenTitle: string;
+  maintActiveBadge: string;
+  maintScheduledBadge: string;
+  maintStartsIn: (duration: string) => string;
+  maintTimeLeft: (duration: string) => string;
+  maintInShort: (duration: string) => string;
+  maintPillLabel: (dateTime: string) => string;
+  maintImpactTitle: string;
+  maintImpactActive: string;
+  maintImpactRunningSafe: string;
+  maintImpactShortBackfill: (duration: string) => string;
+  maintImpactLongDeferred: string;
+  maintBlockedZoneTitle: string;
+  maintTimelineHint: (startDateTime: string, duration: string) => string;
+  maintTimelineActiveHint: (endDateTime: string) => string;
   sparklineCaption: (count: number) => string;
   sparklineUnavailable: string;
   vramLabel: string;
@@ -782,11 +797,31 @@ const en: Dictionary = {
   legendDev: "Dev",
   legendReserved: "Exclusive",
   legendProjected: "Projected",
+  legendMaintenance: "Maintenance",
   legendExternal: "External",
   timelineNow: "Now",
   timelineEmpty: "All GPUs are currently free across this window.",
   timelineUnscheduledTitle: "Unscheduled",
   timelineOffScreenTitle: "Not on timeline",
+  maintActiveBadge: "Maintenance Active",
+  maintScheduledBadge: "Scheduled Maintenance",
+  maintStartsIn: (dur) => `Starts in ${dur}`,
+  maintTimeLeft: (dur) => `${dur} left`,
+  maintInShort: (dur) => `Maint in ${dur}`,
+  maintPillLabel: (dt) => `Maint ${dt}`,
+  maintImpactTitle: "Scheduling impact",
+  maintImpactActive:
+    "Node is in maintenance; normal jobs pause and resume automatically after.",
+  maintImpactRunningSafe: "Running jobs are not interrupted",
+  maintImpactShortBackfill: (dur) =>
+    `Short jobs (≤ ${dur}) still backfill before maintenance`,
+  maintImpactLongDeferred:
+    "Longer jobs crossing the window start automatically after",
+  maintBlockedZoneTitle: "Maintenance Blocked Zone (MAINT)",
+  maintTimelineHint: (dt, dur) =>
+    `Due to the ${dt} maintenance window, queued jobs longer than ${dur} will start after maintenance.`,
+  maintTimelineActiveHint: (dt) =>
+    `Node is currently in maintenance until ${dt}; queued jobs will resume automatically after.`,
   sparklineCaption: (n) => `Last ${n} poll${n === 1 ? "" : "s"}`,
   sparklineUnavailable: "Live trend unavailable",
   vramLabel: "VRAM",
@@ -1470,11 +1505,28 @@ const zh: Dictionary = {
   legendDev: "交互调试",
   legendReserved: "独占预留",
   legendProjected: "预计开始",
+  legendMaintenance: "维护窗口",
   legendExternal: "外部占用",
   timelineNow: "现在",
   timelineEmpty: "该时间窗口内全部 GPU 均为空闲。",
   timelineUnscheduledTitle: "暂未排定时间",
   timelineOffScreenTitle: "未在时间轴上显示",
+  maintActiveBadge: "维护进行中",
+  maintScheduledBadge: "已预约维护",
+  maintStartsIn: (dur) => `${dur} 后开始`,
+  maintTimeLeft: (dur) => `剩余 ${dur}`,
+  maintInShort: (dur) => `距维护 ${dur}`,
+  maintPillLabel: (dt) => `维护 ${dt}`,
+  maintImpactTitle: "对当前调度的影响",
+  maintImpactActive: "节点处于维护窗口，普通作业暂停调度，结束后自动恢复。",
+  maintImpactRunningSafe: "运行中的任务不会被打断",
+  maintImpactShortBackfill: (dur) => `时限 ≤ ${dur} 的短作业仍可插空运行`,
+  maintImpactLongDeferred: "跨越维护窗口的长作业将自动顺延至维护后启动",
+  maintBlockedZoneTitle: "维护阻塞区 (MAINT)",
+  maintTimelineHint: (dt, dur) =>
+    `受 ${dt} 维护窗口约束，时限超出 ${dur} 的排队作业将在维护结束后自动启动。`,
+  maintTimelineActiveHint: (dt) =>
+    `节点正在维护中（预计 ${dt} 结束），排队作业将在维护结束后自动恢复。`,
   sparklineCaption: (n) => `近 ${n} 次采样`,
   sparklineUnavailable: "暂无实时趋势",
   vramLabel: "显存",

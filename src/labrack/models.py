@@ -420,6 +420,17 @@ class DebugCommandPreset(BaseModel):
     slurm_command: str
 
 
+class PublicMaintenanceWindowView(BaseModel):
+    """Public-safe view of an active or upcoming Slurm MAINT reservation."""
+
+    reservation_name: str
+    start_time: datetime
+    end_time: datetime
+    duration_minutes: int = Field(ge=1)
+    state: Literal["INACTIVE", "ACTIVE"]
+    reason: Optional[str] = None
+
+
 class NodeStatusView(BaseModel):
     """Public status card and queue strip for a single workstation."""
 
@@ -463,6 +474,7 @@ class NodeStatusView(BaseModel):
     gpus: List[GpuSlotView]
     running_jobs: List[PublicJobView] = Field(default_factory=list)
     queue: List[PublicJobView] = Field(default_factory=list)
+    maintenance_windows: List[PublicMaintenanceWindowView] = Field(default_factory=list)
     debug_command_presets: List[DebugCommandPreset] = Field(default_factory=list)
 
 

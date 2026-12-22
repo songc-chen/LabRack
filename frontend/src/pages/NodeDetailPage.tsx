@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, ArrowLeft, Plus } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Plus, Wrench } from "lucide-react";
 import { GpuLiveCard } from "@/components/GpuLiveCard";
 import { GpuTimeline } from "@/components/GpuTimeline";
 import { HostResourcesCard } from "@/components/HostResourcesCard";
@@ -16,7 +16,12 @@ import type {
   FleetStatusResponse,
   NodeStatusView,
 } from "@/types/api";
-import { cleanNodeTitle } from "@/utils/format";
+import { cleanNodeTitle, formatMinutes } from "@/utils/format";
+import {
+  formatMaintRange,
+  minutesUntilIso,
+  selectPrimaryMaintenanceWindow,
+} from "@/utils/maintenance";
 
 interface NodeDetailPageProps {
   nodeId: string;
@@ -63,6 +68,17 @@ export function NodeDetailPage({
         : node.health === "unknown"
           ? dict.unknownUnavailableBanner
           : null;
+
+  const maintWindow = selectPrimaryMaintenanceWindow(
+    node.maintenance_windows,
+    fleet.generated_at,
+  );
+  const minsUntilMaint = maintWindow
+    ? minutesUntilIso(maintWindow.start_time, fleet.generated_at)
+    : 0;
+  const minsLeftMaint = maintWindow
+    ? minutesUntilIso(maintWindow.end_time, fleet.generated_at)
+    : 0;
 
   return (
     <>
@@ -130,6 +146,57 @@ export function NodeDetailPage({
           <AlertTriangle size={15} className="shrink-0" aria-hidden="true" />
           <span>{unavailableBanner}</span>
         </div>
+      )}
+
+      {maintWindow && (
+        <section
+          role="status"
+          className="grid grid-cols-[1.2fr_1fr] gap-4 rounded-[var(--radius-lg)] border border-tone-purple-solid/30 bg-surface px-5 py-4 shadow-[var(--shadow-card)] max-[760px]:grid-cols-1"
+        >
+          <div className="flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Pill tone="purple">
+                <Wrench size={12} aria-hidden="true" />
+                {maintWindow.state === "ACTIVE"
+                  ? dict.maintActiveBadge
+                  : dict.maintScheduledBadge}
+              </Pill>
+              <span className="text-[12px] font-semibold text-tone-purple tabular-nums">
+                {maintWindow.state === "ACTIVE"
+                  ? dict.maintTimeLeft(formatMinutes(minsLeftMaint))
+                  : dict.maintStartsIn(formatMinutes(minsUntilMaint))}
+              </span>
+            </div>
+            <div className="font-mono text-[13.5px] font-semibold text-foreground tabular-nums">
+              {formatMaintRange(maintWindow.start_time, maintWindow.end_time)}{" "}
+              <span className="font-sans text-[12.5px] font-normal text-text-secondary">
+                ({formatMinutes(maintWindow.duration_minutes)})
+              </span>
+            </div>
+            {maintWindow.reason && (
+              <p className="m-0 text-[12.5px] text-text-secondary">
+                {maintWindow.reason}
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-col justify-center gap-1.5 rounded-[12px] bg-surface-subtle px-3.5 py-2.5 text-[12px] text-text-secondary">
+            <span className="font-semibold text-foreground">
+              {dict.maintImpactTitle}
+            </span>
+            {maintWindow.state === "ACTIVE" ? (
+              <span>• {dict.maintImpactActive}</span>
+            ) : (
+              <>
+                <span>• {dict.maintImpactRunningSafe}</span>
+                <span className="tabular-nums">
+                  • {dict.maintImpactShortBackfill(formatMinutes(minsUntilMaint))}
+                </span>
+                <span>• {dict.maintImpactLongDeferred}</span>
+              </>
+            )}
+          </div>
+        </section>
       )}
 
       {/* Upper band: nvitop-style horizontal live GPU cards with browser-RAM sparklines */}

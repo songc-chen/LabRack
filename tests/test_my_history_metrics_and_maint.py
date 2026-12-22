@@ -1070,3 +1070,78 @@ def test_demo_app_preseeds_node3_maintenance_and_supports_live_create_cancel() -
     assert [w["reservation_name"] for w in by_node2["node-1"]["maintenance_windows"]] == [
         created_name
     ]
+
+
+def test_public_fleet_and_node_detail_expose_maintenance_windows_with_audit_reason() -> None:
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+    win = RawMaintenanceWindow(
+        reservation_name="labrack_maint_node3_202612241055",
+        node_id="node-3",
+        start_time=now + timedelta(hours=18),
+        end_time=now + timedelta(hours=19, minutes=30),
+        duration_minutes=90,
+        state="INACTIVE",
+        reason=None,
+        is_labrack_managed=True,
+    )
+    app, _, store = _make_app(now=now, maintenance_windows=[win])
+    store.append_audit_log(
+        audit_id="aud-maint-pub-1",
+        actor_user_id="u-alice",
+        action="node_maintenance_create",
+        node_id="node-3",
+        target_id=win.reservation_name,
+        reason="Update GPU shared memory pool",
+        details={"node_id": "node-3"},
+        created_at=now,
+    )
+
+    client = TestClient(app)
+    fleet_res = client.get("/api/v1/fleet")
+    assert fleet_res.status_code == 200
+    nodes = {n["node_id"]: n for n in fleet_res.json()["nodes"]}
+    assert nodes["node-1"]["maintenance_windows"] == []
+    assert len(nodes["node-3"]["maintenance_windows"]) == 1
+    pub_win = nodes["node-3"]["maintenance_windows"][0]
+    assert set(pub_win.keys()) == {
+        "reservation_name",
+        "start_time",
+        "end_time",
+        "duration_minutes",
+        "state",
+        "reason",
+    }
+    assert pub_win["reservation_name"] == win.reservation_name
+    assert pub_win["duration_minutes"] == 90
+    assert pub_win["state"] == "INACTIVE"
+    assert pub_win["reason"] == "Update GPU shared memory pool"
+
+    node_res = client.get("/api/v1/nodes/node-3")
+    assert node_res.status_code == 200
+    assert node_res.json()["maintenance_windows"] == [pub_win]
+
+
+def test_public_fleet_maintenance_query_failure_degrades_gracefully(monkeypatch) -> None:
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+    app, slurm, _ = _make_app(now=now)
+
+    def _boom(node_id: str):
+        raise AdapterError(f"scontrol reservation timeout on {node_id}")
+
+    monkeypatch.setattr(slurm, "list_maintenance_windows", _boom)
+
+    res = TestClient(app).get("/api/v1/fleet")
+    assert res.status_code == 200
+    nodes = {n["node_id"]: n for n in res.json()["nodes"]}
+    assert nodes["node-3"]["health"] == "online"
+    assert nodes["node-3"]["maintenance_windows"] == []
+
+
+def test_demo_app_exposes_preseeded_node3_maintenance_on_public_fleet() -> None:
+    app = build_demo_app()
+    res = TestClient(app).get("/api/v1/fleet")
+    assert res.status_code == 200
+    nodes = {n["node_id"]: n for n in res.json()["nodes"]}
+    assert nodes["node-1"]["maintenance_windows"] == []
+    assert len(nodes["node-3"]["maintenance_windows"]) == 1
+    assert nodes["node-3"]["maintenance_windows"][0]["reason"] == "C1/C2 Slurm cutover"

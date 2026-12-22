@@ -30,8 +30,10 @@ from labrack.models import (
     OnboardingGuideResponse,
     OnboardingStep,
     PublicJobView,
+    PublicMaintenanceWindowView,
     QueueResponse,
     RawGpuTelemetry,
+    RawMaintenanceWindow,
     RawNodeTelemetry,
     RawSlurmDiagnostics,
     RawSlurmJob,
@@ -142,9 +144,25 @@ class FleetService:
                 health_note or "none",
             )
 
+    def _load_maintenance_reasons(self) -> Dict[str, str]:
+        """Map LabRack maintenance reservation_name -> latest audited reason."""
+        if self._store is None:
+            return {}
+        reasons: Dict[str, str] = {}
+        for row in self._store.list_audit_log(limit=500):
+            if row.action != "node_maintenance_create":
+                continue
+            if row.target_id and row.reason and row.target_id not in reasons:
+                reasons[row.target_id] = row.reason
+        return reasons
+
     def get_fleet_status(self) -> FleetStatusResponse:
         now = self._clock()
-        node_views = [self._build_node_view(node, now) for node in self._config.nodes]
+        maint_reasons = self._load_maintenance_reasons()
+        node_views = [
+            self._build_node_view(node, now, maint_reasons=maint_reasons)
+            for node in self._config.nodes
+        ]
         final_now = max(now, self._clock())
         node_views = [
             self._revalidate_node_freshness(view, final_now) for view in node_views
@@ -181,7 +199,10 @@ class FleetService:
         node_cfg = self._config.get_node(node_id)
         if node_cfg is None:
             return None
-        view = self._build_node_view(node_cfg, self._clock())
+        maint_reasons = self._load_maintenance_reasons()
+        view = self._build_node_view(
+            node_cfg, self._clock(), maint_reasons=maint_reasons
+        )
         self._record_health_transition(view.node_id, view.health, view.health_note)
         return view
 
@@ -324,7 +345,13 @@ class FleetService:
     # Internal node aggregation helpers
     # ------------------------------------------------------------------
 
-    def _build_node_view(self, node_cfg: NodeConfig, now: datetime) -> NodeStatusView:
+    def _build_node_view(
+        self,
+        node_cfg: NodeConfig,
+        now: datetime,
+        *,
+        maint_reasons: Optional[Dict[str, str]] = None,
+    ) -> NodeStatusView:
         staleness_limit = self._config.policy.telemetry_staleness_seconds
         slurm_node: Optional[RawSlurmNode] = None
         raw_jobs: List[RawSlurmJob] = []
@@ -348,6 +375,31 @@ class FleetService:
             if slurm_node is not None
             else {}
         )
+
+        raw_windows: List[RawMaintenanceWindow] = []
+        if slurm_node is not None:
+            try:
+                raw_windows = self._slurm.list_maintenance_windows(node_cfg.node_id)
+            except AdapterError as exc:
+                logger.warning(
+                    "Public maintenance window query failed for %s (fail-soft): %s",
+                    node_cfg.node_id,
+                    exc,
+                )
+                raw_windows = []
+
+        reason_map = maint_reasons if maint_reasons is not None else {}
+        maintenance_windows = [
+            PublicMaintenanceWindowView(
+                reservation_name=win.reservation_name,
+                start_time=_ensure_utc(win.start_time),
+                end_time=_ensure_utc(win.end_time),
+                duration_minutes=win.duration_minutes,
+                state=win.state,
+                reason=win.reason or reason_map.get(win.reservation_name),
+            )
+            for win in raw_windows
+        ]
         (
             default_cpus_per_gpu,
             default_mem_gb_per_gpu,
@@ -568,6 +620,7 @@ class FleetService:
             gpus=gpus,
             running_jobs=running_views,
             queue=queue_views,
+            maintenance_windows=maintenance_windows,
             debug_command_presets=presets,
         )
 

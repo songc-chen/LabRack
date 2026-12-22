@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { Clock, ShieldAlert, Wrench } from "lucide-react";
 import { gpuStatePillMeta } from "@/components/WorkstationCard";
 import { Pill } from "@/components/ui/pill";
 import { SimpleTooltip } from "@/components/ui/tooltip";
@@ -11,6 +12,11 @@ import type {
   PublicJobView,
 } from "@/types/api";
 import { formatClockTime, formatEtaWindow, formatMinutes } from "@/utils/format";
+import {
+  formatMaintDateTime,
+  formatMaintRange,
+  selectPrimaryMaintenanceWindow,
+} from "@/utils/maintenance";
 import { isCpuOnlyJob } from "@/utils/resourceColors";
 
 const HORIZON_LADDER_HOURS = [
@@ -117,7 +123,14 @@ export function GpuTimeline({
     return Number.isNaN(parsed) ? Date.now() : parsed;
   }, [referenceTimeIso]);
 
-  const { laneSegments, offTimelineJobs, ticks } = useMemo(() => {
+  const maintWindow = useMemo(
+    () =>
+      selectPrimaryMaintenanceWindow(node.maintenance_windows, referenceTimeIso),
+    [node.maintenance_windows, referenceTimeIso],
+  );
+
+  const { laneSegments, offTimelineJobs, ticks, maintGeometry, minsUntilMaint } =
+    useMemo(() => {
     const segmentsByGpu = new Map<number, TimelineSegment[]>();
     const laneBusyUntilMin = new Map<number, number>();
     const planned: PlannedSegment[] = [];
@@ -244,6 +257,22 @@ export function GpuTimeline({
       }
     }
 
+      // Include active/upcoming maintenance window (within 7d) in auto-scaling horizon
+      let maintStartMin: number | null = null;
+      let maintEndMin: number | null = null;
+      if (maintWindow) {
+        const sMin = minutesBetween(nowMs, new Date(maintWindow.start_time).getTime());
+        const eMin = minutesBetween(nowMs, new Date(maintWindow.end_time).getTime());
+        if (Number.isFinite(eMin) && eMin > 0) {
+          maintStartMin = Math.max(0, Number.isFinite(sMin) ? sMin : 0);
+          maintEndMin = eMin;
+          if (maintStartMin <= 7 * 24 * 60) {
+            hasTimedActivity = true;
+            maxSpanMin = Math.max(maxSpanMin, eMin + 60);
+          }
+        }
+      }
+
     const horizonHours = pickHorizonHours(maxSpanMin, hasTimedActivity);
     const horizonMinutes = horizonHours * 60;
 
@@ -299,40 +328,79 @@ export function GpuTimeline({
       });
     }
 
+    let geometry: { startPct: number; widthPct: number } | null = null;
+    if (
+      maintStartMin !== null &&
+      maintEndMin !== null &&
+      maintStartMin < horizonMinutes
+    ) {
+      const startPct = Math.min(
+        98,
+        Math.max(0, (maintStartMin / horizonMinutes) * 100),
+      );
+      const endPct = Math.min(100, (maintEndMin / horizonMinutes) * 100);
+      geometry = {
+        startPct,
+        widthPct: Math.max(1.8, endPct - startPct),
+      };
+    }
+
     return {
       laneSegments: segmentsByGpu,
       offTimelineJobs: gpuQueue.filter((job) => !projected.has(job)),
       ticks: buildTimelineTicks(horizonHours, dict.timelineNow),
+      maintGeometry: geometry,
+      minsUntilMaint: maintStartMin !== null ? Math.round(maintStartMin) : null,
     };
-  }, [node, nowMs, referenceTimeIso, dict]);
+  }, [node, nowMs, referenceTimeIso, dict, maintWindow]);
 
   return (
     <section
       className="flex flex-col gap-[18px] rounded-[var(--radius-xl)] border border-hairline bg-surface px-6 pt-[22px] pb-5 shadow-[var(--shadow-card)]"
       aria-label={dict.timelineTitle}
     >
-      {/* Calm header: title and legend only (single auto-scaling horizon, no manual switcher) */}
-      <div className="flex flex-wrap items-center gap-3.5">
-        <h2 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
-          {dict.timelineTitle}
-        </h2>
-        <div className="flex flex-wrap items-center gap-4 text-[12px] text-text-secondary">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-3 rounded-[3px] bg-tone-blue-solid" aria-hidden="true" />
-            {dict.legendRunning}
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-3 rounded-[3px] bg-tone-teal-solid" aria-hidden="true" />
-            {dict.legendDev}
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span
-              className="h-2 w-3 rounded-[3px] border-[1.5px] border-dashed border-tone-blue bg-tone-blue-soft"
-              aria-hidden="true"
-            />
-            {dict.legendProjected}
-          </span>
+      {/* Calm header: title, legend, and on-demand maintenance countdown pill */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3.5">
+          <h2 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
+            {dict.timelineTitle}
+          </h2>
+          <div className="flex flex-wrap items-center gap-4 text-[12px] text-text-secondary">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2 w-3 rounded-[3px] bg-tone-blue-solid" aria-hidden="true" />
+              {dict.legendRunning}
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2 w-3 rounded-[3px] bg-tone-teal-solid" aria-hidden="true" />
+              {dict.legendDev}
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className="h-2 w-3 rounded-[3px] border-[1.5px] border-dashed border-tone-blue bg-tone-blue-soft"
+                aria-hidden="true"
+              />
+              {dict.legendProjected}
+            </span>
+            {maintWindow && (
+              <span className="inline-flex items-center gap-1.5 font-medium text-tone-purple">
+                <span
+                  className="h-2 w-3 rounded-[3px] border border-tone-purple-solid bg-tone-purple-fill"
+                  aria-hidden="true"
+                />
+                {dict.legendMaintenance}
+              </span>
+            )}
+          </div>
         </div>
+
+        {maintWindow && (
+          <Pill tone="purple" className="tabular-nums">
+            <Clock size={12} aria-hidden="true" />
+            {maintWindow.state === "ACTIVE"
+              ? dict.maintActiveBadge
+              : dict.maintInShort(formatMinutes(minsUntilMaint ?? 0))}
+          </Pill>
+        )}
       </div>
 
       <div className="grid grid-cols-[92px_1fr] items-end gap-3.5 max-[640px]:grid-cols-[68px_1fr] max-[640px]:gap-2.5">
@@ -396,10 +464,45 @@ export function GpuTimeline({
                   />
                 ))}
 
+                {maintWindow && maintGeometry && (
+                  <SimpleTooltip
+                    content={
+                      <div className="flex flex-col gap-0.5 tabular-nums">
+                        <span className="font-semibold text-tone-purple">
+                          {dict.maintBlockedZoneTitle}
+                        </span>
+                        <span className="text-foreground">
+                          {formatMaintRange(
+                            maintWindow.start_time,
+                            maintWindow.end_time,
+                          )}{" "}
+                          ({formatMinutes(maintWindow.duration_minutes)})
+                        </span>
+                        {maintWindow.reason && (
+                          <span className="text-text-secondary">
+                            {maintWindow.reason}
+                          </span>
+                        )}
+                      </div>
+                    }
+                  >
+                    <div
+                      className="absolute inset-y-0 z-[1] border-l-2 border-dashed border-tone-purple-solid"
+                      style={{
+                        left: `${maintGeometry.startPct}%`,
+                        width: `${maintGeometry.widthPct}%`,
+                        minWidth: "10px",
+                        backgroundImage:
+                          "repeating-linear-gradient(-45deg, rgba(175,82,222,0.22), rgba(175,82,222,0.22) 5px, rgba(175,82,222,0.06) 5px, rgba(175,82,222,0.06) 10px)",
+                      }}
+                    />
+                  </SimpleTooltip>
+                )}
+
                 {segments.length === 0 ? (
                   <button
                     type="button"
-                    className="absolute inset-0 flex w-full items-center border-0 bg-transparent pl-3.5 text-left text-[12.5px] font-medium text-tone-green"
+                    className="absolute inset-0 z-0 flex w-full items-center border-0 bg-transparent pl-3.5 text-left text-[12.5px] font-medium text-tone-green"
                     onClick={() =>
                       onSelect({
                         kind: "gpu",
@@ -438,7 +541,7 @@ export function GpuTimeline({
                           type="button"
                           aria-label={seg.tooltipLines.join(" · ")}
                           className={cn(
-                            "absolute inset-y-1.5 flex items-center justify-between gap-2 overflow-hidden rounded-[9px] text-[12.5px] font-semibold whitespace-nowrap transition-[transform,filter] duration-150 hover:-translate-y-px hover:brightness-[1.04]",
+                            "absolute inset-y-1.5 z-[2] flex items-center justify-between gap-2 overflow-hidden rounded-[9px] text-[12.5px] font-semibold whitespace-nowrap transition-[transform,filter] duration-150 hover:-translate-y-px hover:brightness-[1.04]",
                             showLabel ? "px-[11px]" : "px-1",
                             SEGMENT_KIND_CLASSES[seg.kind],
                           )}
@@ -464,6 +567,69 @@ export function GpuTimeline({
           );
         })}
       </div>
+
+      {/* On-demand maintenance footer: Maint pill aligned to cutoff + aligned scheduling hint below */}
+      {maintWindow && (
+        <div className="-mt-1.5 flex flex-col gap-1.5">
+          {maintGeometry && (
+            <div className="grid grid-cols-[92px_1fr] items-start gap-3.5 max-[640px]:grid-cols-[68px_1fr] max-[640px]:gap-2.5">
+              <div />
+              <div className="relative h-[24px] tabular-nums">
+                <SimpleTooltip
+                  content={
+                    <div className="flex flex-col gap-0.5 tabular-nums">
+                      <span className="font-semibold text-tone-purple">
+                        {dict.maintBlockedZoneTitle}
+                      </span>
+                      <span className="text-foreground">
+                        {formatMaintRange(
+                          maintWindow.start_time,
+                          maintWindow.end_time,
+                        )}{" "}
+                        ({formatMinutes(maintWindow.duration_minutes)})
+                      </span>
+                      {maintWindow.reason && (
+                        <span className="text-text-secondary">
+                          {maintWindow.reason}
+                        </span>
+                      )}
+                    </div>
+                  }
+                >
+                  <span
+                    className="absolute top-0 inline-flex -translate-x-1/2 cursor-default items-center gap-1 rounded-full bg-tone-purple-solid px-2 py-0.5 text-[10.5px] font-semibold whitespace-nowrap text-white shadow-xs"
+                    style={{
+                      left: `${Math.min(90, Math.max(10, maintGeometry.startPct))}%`,
+                    }}
+                  >
+                    <Wrench size={10} aria-hidden="true" />
+                    {dict.maintPillLabel(
+                      formatMaintDateTime(maintWindow.start_time),
+                    )}
+                  </span>
+                </SimpleTooltip>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-[92px_1fr] items-start gap-3.5 max-[640px]:grid-cols-[68px_1fr] max-[640px]:gap-2.5">
+            <div />
+            <div className="inline-flex items-start gap-1.5 text-[12px] text-tone-purple tabular-nums">
+              <ShieldAlert size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+              <span>
+                {maintWindow.state === "ACTIVE"
+                  ? dict.maintTimelineActiveHint(
+                      formatMaintDateTime(maintWindow.end_time),
+                    )
+                  : dict.maintTimelineHint(
+                      formatMaintDateTime(maintWindow.start_time),
+                      formatMinutes(minsUntilMaint ?? 0),
+                    )}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
 
       {offTimelineJobs.length > 0 && (
         <div className="flex flex-wrap items-center gap-2.5 border-t border-hairline pt-3.5">

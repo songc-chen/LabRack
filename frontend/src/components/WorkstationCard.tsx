@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import { AlertTriangle, ChevronRight } from "lucide-react";
+import { AlertTriangle, ChevronRight, Wrench } from "lucide-react";
 import { Pill, type PillTone } from "@/components/ui/pill";
 import { StatusDot } from "@/components/ui/status-dot";
 import { SimpleTooltip } from "@/components/ui/tooltip";
@@ -12,7 +12,11 @@ import type {
   NodeHealth,
   NodeStatusView,
 } from "@/types/api";
-import { clampPct, cleanNodeTitle } from "@/utils/format";
+import { clampPct, cleanNodeTitle, formatMinutes } from "@/utils/format";
+import {
+  formatMaintRange,
+  selectPrimaryMaintenanceWindow,
+} from "@/utils/maintenance";
 import {
   isCpuOnlyJob,
   resolveJobCpuLimit,
@@ -176,6 +180,11 @@ export function WorkstationCard({
           ? dict.unknownUnavailableBanner
           : null;
 
+  const maintWindow = selectPrimaryMaintenanceWindow(
+    node.maintenance_windows,
+    node.telemetry_sampled_at ?? new Date().toISOString(),
+  );
+
   return (
     <article
       className={cn(
@@ -183,6 +192,29 @@ export function WorkstationCard({
         hasMyActivity ? "border-tone-blue-solid/35" : "border-hairline",
       )}
     >
+      {maintWindow && (
+        <div
+          className={cn(
+            "-mx-6 -mt-[22px] mb-4 flex flex-wrap items-center justify-between gap-2 rounded-t-[var(--radius-xl)] border-b px-6 py-2.5 text-[12px] font-medium",
+            maintWindow.state === "ACTIVE"
+              ? "border-tone-purple-solid/30 bg-tone-purple-fill text-tone-purple"
+              : "border-tone-purple-solid/20 bg-tone-purple-soft text-tone-purple",
+          )}
+          role="status"
+        >
+          <span className="inline-flex items-center gap-1.5 font-semibold">
+            <Wrench size={13} aria-hidden="true" />
+            {maintWindow.state === "ACTIVE"
+              ? dict.maintActiveBadge
+              : dict.maintScheduledBadge}
+          </span>
+          <span className="tabular-nums opacity-90">
+            {formatMaintRange(maintWindow.start_time, maintWindow.end_time)} (
+            {formatMinutes(maintWindow.duration_minutes)})
+            {maintWindow.reason ? ` · ${maintWindow.reason}` : ""}
+          </span>
+        </div>
+      )}
       <button
         type="button"
         className="group flex w-full cursor-pointer items-start justify-between gap-3 border-0 bg-transparent p-0 text-left"

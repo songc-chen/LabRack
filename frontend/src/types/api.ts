@@ -164,6 +164,15 @@ export interface DebugCommandPreset {
   slurm_command: string;
 }
 
+export interface PublicMaintenanceWindowView {
+  reservation_name: string;
+  start_time: string;
+  end_time: string;
+  duration_minutes: number;
+  state: "INACTIVE" | "ACTIVE";
+  reason: string | null;
+}
+
 export interface NodeStatusView {
   node_id: string;
   display_name: string;
@@ -202,6 +211,7 @@ export interface NodeStatusView {
   gpus: GpuSlotView[];
   running_jobs: PublicJobView[];
   queue: PublicJobView[];
+  maintenance_windows?: PublicMaintenanceWindowView[];
   debug_command_presets: DebugCommandPreset[];
 }
 
