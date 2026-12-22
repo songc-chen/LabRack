@@ -100,11 +100,34 @@ class CompletedJobView(BaseModel):
     elapsed_minutes: int
     submitted_at: datetime
     started_at: Optional[datetime] = None
+    ended_at: Optional[datetime] = None
     reservation_name: Optional[str] = None
     work_dir: Optional[str] = None
     script_path: Optional[str] = None
     command: Optional[str] = None
     template_id: Optional[str] = None
+
+    # Owner-private self-reflection efficiency metrics (backward-compatible optional fields).
+    is_interactive: bool = False
+    gpu_model: Optional[str] = None
+    walltime_fill_pct: Optional[float] = None
+    is_severe_over_request: bool = False
+    avg_gpu_util_pct: Optional[float] = None
+    active_gpu_ratio_pct: Optional[float] = None
+    avg_vram_used_gb: Optional[float] = None
+    vram_total_gb: Optional[float] = None
+    avg_vram_pct: Optional[float] = None
+    avg_cpu_util_pct: Optional[float] = None
+    effective_cpu_cores: Optional[float] = None
+    max_rss_gb: Optional[float] = None
+
+
+class PrivateJobView(PublicJobView):
+    """Owner-private active/pending job summary exposed only on /api/v1/my/jobs."""
+
+    command: Optional[str] = None
+    script_path: Optional[str] = None
+    work_dir: Optional[str] = None
 
 
 class MyJobsResponse(BaseModel):
@@ -112,9 +135,9 @@ class MyJobsResponse(BaseModel):
 
     generated_at: datetime
     owner: JobOwnerRef
-    jobs: List[PublicJobView]
-    running_jobs: List[PublicJobView]
-    pending_jobs: List[PublicJobView]
+    jobs: List[PrivateJobView]
+    running_jobs: List[PrivateJobView]
+    pending_jobs: List[PrivateJobView]
     templates: List[JobTemplateView]
     unavailable_node_ids: List[str] = Field(default_factory=list)
 

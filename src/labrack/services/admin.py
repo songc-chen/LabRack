@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from labrack.adapters.ports import AdapterError, NodeUnreachableError, SlurmAdapter
 from labrack.config import HelperConfig, NodeConfig
 from labrack.identity import IdentityResolver
 from labrack.models import (
     PublicJobView,
+    RawMaintenanceWindow,
     RawSlurmJob,
     RawSlurmNode,
 )
+from labrack.node_agent import MAINT_RESERVATION_NAME_RE
 from labrack.schemas.admin import (
     AdminDecisionRequest,
     AdminDrainPreview,
     AdminInboxResponse,
+    AdminMaintenanceCreateRequest,
+    AdminMaintenanceDeleteResponse,
+    AdminMaintenanceResponse,
+    AdminMaintenanceWindowView,
     AdminRequestView,
     AuditLogEntryView,
     AuditLogResponse,
@@ -49,6 +56,10 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 class AdminValidationError(ValueError):
     """Raised when a request or control command fails validation (HTTP 400)."""
+
+
+class AdminUnprocessableError(AdminValidationError):
+    """Raised when request semantics violate field constraints (HTTP 422)."""
 
 
 class AdminForbiddenError(PermissionError):
@@ -200,9 +211,14 @@ class AdminService:
         records = self._store.list_admin_requests()
         requests = [self._to_request_view(r) for r in records]
         pending_count = sum(1 for r in records if r.status == "pending")
+        maint_reasons = self._load_maintenance_reasons() if include_previews else {}
         previews = (
-            [self._build_drain_preview(node, now) for node in self._config.nodes]
-            if include_previews else []
+            [
+                self._build_drain_preview(node, now, maint_reasons=maint_reasons)
+                for node in self._config.nodes
+            ]
+            if include_previews
+            else []
         )
         return AdminInboxResponse(
             generated_at=now,
@@ -211,8 +227,22 @@ class AdminService:
             drain_previews=previews,
         )
 
+    def _load_maintenance_reasons(self) -> Dict[str, str]:
+        """Map LabRack maintenance reservation_name -> latest audited reason."""
+        reasons: Dict[str, str] = {}
+        for row in self._store.list_audit_log(limit=500):
+            if row.action != "node_maintenance_create":
+                continue
+            if row.target_id and row.reason and row.target_id not in reasons:
+                reasons[row.target_id] = row.reason
+        return reasons
+
     def _build_drain_preview(
-        self, node: NodeConfig, now: datetime
+        self,
+        node: NodeConfig,
+        now: datetime,
+        *,
+        maint_reasons: Optional[Dict[str, str]] = None,
     ) -> AdminDrainPreview:
         slurm_node: Optional[RawSlurmNode] = None
         raw_jobs: List[RawSlurmJob] = []
@@ -221,6 +251,34 @@ class AdminService:
             raw_jobs = self._slurm.list_jobs(node.node_id)
         except AdapterError:
             slurm_node = None
+
+        raw_windows: List[RawMaintenanceWindow] = []
+        if slurm_node is not None:
+            try:
+                raw_windows = self._slurm.list_maintenance_windows(node.node_id)
+            except AdapterError as exc:
+                logger.warning(
+                    "Maintenance window query failed for %s (fail-soft): %s",
+                    node.node_id,
+                    exc,
+                )
+                raw_windows = []
+
+        reason_map = maint_reasons if maint_reasons is not None else {}
+        maintenance_windows = [
+            AdminMaintenanceWindowView(
+                reservation_name=win.reservation_name,
+                node_id=node.node_id,
+                start_time=_ensure_utc(win.start_time),
+                end_time=_ensure_utc(win.end_time),
+                duration_minutes=win.duration_minutes,
+                state=win.state,
+                reason=win.reason or reason_map.get(win.reservation_name),
+                flags=list(win.flags),
+                is_labrack_managed=win.reservation_name.startswith("labrack_maint_"),
+            )
+            for win in raw_windows
+        ]
 
         running_raw = [
             j
@@ -256,6 +314,7 @@ class AdminService:
             running_jobs=running_views,
             estimated_drain_finish_at=estimated_finish,
             estimated_drain_minutes=estimated_minutes,
+            maintenance_windows=maintenance_windows,
         )
 
     # ------------------------------------------------------------------
@@ -559,6 +618,167 @@ class AdminService:
             slurm_state=slurm_node.slurm_state,
             reason=slurm_node.reason,
             audit_id=audit_id,
+        )
+
+    def create_maintenance_window(
+        self,
+        admin_user_id: str,
+        node_id: str,
+        req: AdminMaintenanceCreateRequest,
+    ) -> AdminMaintenanceResponse:
+        self._require_admin(admin_user_id)
+        node = self._require_node(node_id)
+        now = _ensure_utc(self._clock())
+
+        start_utc = _ensure_utc(req.start_time).replace(microsecond=0)
+        if start_utc <= now:
+            raise AdminUnprocessableError(
+                "Maintenance start_time must be strictly in the future."
+            )
+        if not 15 <= req.duration_minutes <= 10080:
+            raise AdminUnprocessableError(
+                "Maintenance duration_minutes must be between 15 and 10080 (7 days)."
+            )
+        clean_reason = req.reason.strip()
+        if not clean_reason or len(clean_reason) > 200 or "\n" in clean_reason or "\r" in clean_reason:
+            raise AdminUnprocessableError(
+                "Maintenance reason must be a single-line string (1..200 chars)."
+            )
+
+        try:
+            existing = self._slurm.list_maintenance_windows(node.node_id)
+        except NodeUnreachableError as exc:
+            raise AdminUnavailableError(str(exc)) from exc
+        except AdapterError as exc:
+            raise AdminValidationError(str(exc)) from exc
+
+        if any(
+            win.reservation_name.startswith("labrack_maint_")
+            and _ensure_utc(win.end_time) > now
+            for win in existing
+        ):
+            raise AdminConflictError(
+                f"Workstation {node.node_id} already has an active or upcoming LabRack maintenance window."
+            )
+
+        slug = re.sub(r"[^A-Za-z0-9]", "", node.node_id).lower() or "node"
+        reservation_name = f"labrack_maint_{slug}_{start_utc.strftime('%Y%m%d%H%M')}"
+
+        try:
+            created = self._slurm.create_maintenance_window(
+                node.node_id,
+                reservation_name=reservation_name,
+                start_time=start_utc,
+                duration_minutes=req.duration_minutes,
+                reason=clean_reason,
+            )
+        except NodeUnreachableError as exc:
+            raise AdminUnavailableError(str(exc)) from exc
+        except AdapterError as exc:
+            lowered = str(exc).lower()
+            if "already exists" in lowered or "duplicate" in lowered:
+                raise AdminConflictError(str(exc)) from exc
+            raise AdminValidationError(str(exc)) from exc
+
+        audit_id = f"aud_{secrets.token_hex(8)}"
+        self._store.append_audit_log(
+            audit_id=audit_id,
+            actor_user_id=admin_user_id,
+            action="node_maintenance_create",
+            node_id=node.node_id,
+            target_id=reservation_name,
+            reason=clean_reason,
+            details={
+                "reservation_name": reservation_name,
+                "start_time": start_utc.isoformat(),
+                "end_time": _ensure_utc(created.end_time).isoformat(),
+                "duration_minutes": req.duration_minutes,
+                "flags": list(created.flags),
+            },
+            created_at=now,
+        )
+        view = AdminMaintenanceWindowView(
+            reservation_name=created.reservation_name,
+            node_id=node.node_id,
+            start_time=_ensure_utc(created.start_time),
+            end_time=_ensure_utc(created.end_time),
+            duration_minutes=created.duration_minutes,
+            state=created.state,
+            reason=clean_reason,
+            flags=list(created.flags),
+            is_labrack_managed=True,
+        )
+        logger.info(
+            "Scheduled maintenance window: node_id=%s reservation=%s admin=%s start=%s duration=%dm",
+            node.node_id,
+            reservation_name,
+            admin_user_id,
+            start_utc.isoformat(),
+            req.duration_minutes,
+        )
+        return AdminMaintenanceResponse(
+            node_id=node.node_id,
+            action="create",
+            maintenance_window=view,
+            audit_id=audit_id,
+            message=f"Scheduled maintenance window {reservation_name} on {node.node_id}.",
+        )
+
+    def delete_maintenance_window(
+        self,
+        admin_user_id: str,
+        node_id: str,
+        reservation_name: str,
+    ) -> AdminMaintenanceDeleteResponse:
+        self._require_admin(admin_user_id)
+        node = self._require_node(node_id)
+        cleaned_name = reservation_name.strip()
+        if not cleaned_name.startswith("labrack_maint_") or not MAINT_RESERVATION_NAME_RE.match(
+            cleaned_name
+        ):
+            raise AdminForbiddenError(
+                f"Refusing to cancel non-LabRack or invalid reservation '{cleaned_name}'. "
+                "Only LabRack-managed reservations prefixed with 'labrack_maint_' may be deleted."
+            )
+
+        try:
+            self._slurm.delete_maintenance_window(node.node_id, cleaned_name)
+        except NodeUnreachableError as exc:
+            raise AdminUnavailableError(str(exc)) from exc
+        except AdapterError as exc:
+            lowered = str(exc).lower()
+            if (
+                "not found" in lowered
+                or "does not exist" in lowered
+                or "invalid reservation" in lowered
+            ):
+                raise AdminNotFoundError(str(exc)) from exc
+            raise AdminValidationError(str(exc)) from exc
+
+        now = _ensure_utc(self._clock())
+        audit_id = f"aud_{secrets.token_hex(8)}"
+        self._store.append_audit_log(
+            audit_id=audit_id,
+            actor_user_id=admin_user_id,
+            action="node_maintenance_delete",
+            node_id=node.node_id,
+            target_id=cleaned_name,
+            reason=f"Administrator cancelled maintenance window {cleaned_name}",
+            details={"reservation_name": cleaned_name},
+            created_at=now,
+        )
+        logger.info(
+            "Cancelled maintenance window: node_id=%s reservation=%s admin=%s",
+            node.node_id,
+            cleaned_name,
+            admin_user_id,
+        )
+        return AdminMaintenanceDeleteResponse(
+            node_id=node.node_id,
+            reservation_name=cleaned_name,
+            action="delete",
+            audit_id=audit_id,
+            message=f"Cancelled maintenance window {cleaned_name} on {node.node_id}.",
         )
 
     def emergency_terminate(

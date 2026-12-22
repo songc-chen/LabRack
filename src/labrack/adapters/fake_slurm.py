@@ -7,12 +7,18 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tupl
 
 from labrack.adapters.ports import AdapterError, NodeUnreachableError
 from labrack.models import (
+    RawAccountingJob,
     RawJobSubmission,
+    RawMaintenanceWindow,
     RawPartitionDefaults,
     RawSlurmJob,
     RawSlurmNode,
 )
-from labrack.node_agent import validate_dependency
+from labrack.node_agent import (
+    validate_dependency,
+    validate_maintenance_duration_minutes,
+    validate_maintenance_reservation_name,
+)
 from labrack.translator import normalize_slurm_state
 
 ClockFn = Callable[[], datetime]
@@ -41,6 +47,8 @@ class FakeSlurmAdapter:
         unreachable_nodes: Iterable[str] = (),
         *,
         completed_jobs: Iterable[RawSlurmJob] = (),
+        accounting_jobs: Iterable[RawAccountingJob] = (),
+        maintenance_windows: Iterable[RawMaintenanceWindow] = (),
         partition_defaults: Optional[Dict[Tuple[str, str], RawPartitionDefaults]] = None,
         max_submit_jobs_per_user: int = 5,
         allow_all_paths: bool = False,
@@ -56,6 +64,16 @@ class FakeSlurmAdapter:
         for job in completed_jobs:
             self._completed_jobs.setdefault(job.node_id, []).append(
                 job.model_copy(deep=True)
+            )
+        self._accounting_jobs: Dict[str, List[RawAccountingJob]] = {}
+        for acct_job in accounting_jobs:
+            self._accounting_jobs.setdefault(acct_job.node_id, []).append(
+                acct_job.model_copy(deep=True)
+            )
+        self._maintenance_windows: Dict[str, List[RawMaintenanceWindow]] = {}
+        for win in maintenance_windows:
+            self._maintenance_windows.setdefault(win.node_id, []).append(
+                win.model_copy(deep=True)
             )
         self._unreachable_nodes: Set[str] = set(unreachable_nodes)
         self._base_priorities: Dict[Tuple[str, str], int] = {}
@@ -94,6 +112,16 @@ class FakeSlurmAdapter:
     def add_completed_job(self, job: RawSlurmJob) -> None:
         self._completed_jobs.setdefault(job.node_id, []).append(
             job.model_copy(deep=True)
+        )
+
+    def add_accounting_job(self, job: RawAccountingJob) -> None:
+        self._accounting_jobs.setdefault(job.node_id, []).append(
+            job.model_copy(deep=True)
+        )
+
+    def add_maintenance_window(self, window: RawMaintenanceWindow) -> None:
+        self._maintenance_windows.setdefault(window.node_id, []).append(
+            window.model_copy(deep=True)
         )
 
     def register_path(self, node_id: str, local_username: str, path: str) -> None:
@@ -231,6 +259,29 @@ class FakeSlurmAdapter:
             results.append(job.model_copy(deep=True))
             if len(results) >= limit:
                 break
+        return results
+
+    def list_accounting_jobs(
+        self,
+        node_id: str,
+        *,
+        since: datetime,
+        local_username: Optional[str] = None,
+    ) -> List[RawAccountingJob]:
+        self._ensure_reachable(node_id)
+        since_utc = since if since.tzinfo is not None else since.replace(tzinfo=timezone.utc)
+        results: List[RawAccountingJob] = []
+        for job in self._accounting_jobs.get(node_id, []):
+            if local_username is not None and job.local_username != local_username:
+                continue
+            ref_ts = job.started_at or job.ended_at
+            if ref_ts is not None:
+                ref_utc = (
+                    ref_ts if ref_ts.tzinfo is not None else ref_ts.replace(tzinfo=timezone.utc)
+                )
+                if ref_utc < since_utc:
+                    continue
+            results.append(job.model_copy(deep=True))
         return results
 
     def get_job(self, node_id: str, job_id: str) -> Optional[RawSlurmJob]:
@@ -591,6 +642,99 @@ class FakeSlurmAdapter:
             raise NodeUnreachableError(f"Unknown Slurm node: {node_id}")
         node.slurm_state = "mixed" if node.gpus_allocated > 0 else "idle"
         node.reason = None
+
+    def list_maintenance_windows(self, node_id: str) -> List[RawMaintenanceWindow]:
+        self._ensure_reachable(node_id)
+        now = self._clock()
+        results: List[RawMaintenanceWindow] = []
+        for win in self._maintenance_windows.get(node_id, []):
+            start_utc = (
+                win.start_time.astimezone(timezone.utc)
+                if win.start_time.tzinfo is not None
+                else win.start_time.replace(tzinfo=timezone.utc)
+            )
+            end_utc = (
+                win.end_time.astimezone(timezone.utc)
+                if win.end_time.tzinfo is not None
+                else win.end_time.replace(tzinfo=timezone.utc)
+            )
+            if end_utc <= now:
+                continue
+            live_state = "ACTIVE" if start_utc <= now < end_utc else "INACTIVE"
+            results.append(
+                win.model_copy(
+                    deep=True,
+                    update={
+                        "start_time": start_utc,
+                        "end_time": end_utc,
+                        "state": live_state,
+                        "is_labrack_managed": win.reservation_name.startswith("labrack_maint_"),
+                    },
+                )
+            )
+        results.sort(key=lambda w: (w.start_time, w.reservation_name))
+        return results
+
+    def create_maintenance_window(
+        self,
+        node_id: str,
+        *,
+        reservation_name: str,
+        start_time: datetime,
+        duration_minutes: int,
+        reason: Optional[str] = None,
+    ) -> RawMaintenanceWindow:
+        self._ensure_reachable(node_id)
+        if node_id not in self._nodes:
+            raise NodeUnreachableError(f"Unknown Slurm node: {node_id}")
+        try:
+            cleaned_name = validate_maintenance_reservation_name(reservation_name)
+            cleaned_duration = validate_maintenance_duration_minutes(duration_minutes)
+        except ValueError as exc:
+            raise AdapterError(str(exc)) from exc
+
+        start_utc = (
+            start_time.astimezone(timezone.utc)
+            if start_time.tzinfo is not None
+            else start_time.replace(tzinfo=timezone.utc)
+        ).replace(microsecond=0)
+        end_utc = start_utc + timedelta(minutes=cleaned_duration)
+        now = self._clock()
+
+        existing = self._maintenance_windows.get(node_id, [])
+        if any(w.reservation_name == cleaned_name and w.end_time > now for w in existing):
+            raise AdapterError(
+                f"Reservation {cleaned_name} already exists on {node_id}"
+            )
+        live_state = "ACTIVE" if start_utc <= now < end_utc else "INACTIVE"
+        window = RawMaintenanceWindow(
+            reservation_name=cleaned_name,
+            node_id=node_id,
+            start_time=start_utc,
+            end_time=end_utc,
+            duration_minutes=cleaned_duration,
+            state=live_state,  # type: ignore[arg-type]
+            flags=["MAINT", "IGNORE_JOBS"],
+            reason=reason,
+            is_labrack_managed=cleaned_name.startswith("labrack_maint_"),
+        )
+        self._maintenance_windows.setdefault(node_id, []).append(window)
+        return window.model_copy(deep=True)
+
+    def delete_maintenance_window(
+        self, node_id: str, reservation_name: str
+    ) -> None:
+        self._ensure_reachable(node_id)
+        try:
+            cleaned_name = validate_maintenance_reservation_name(reservation_name)
+        except ValueError as exc:
+            raise AdapterError(str(exc)) from exc
+        windows = self._maintenance_windows.get(node_id, [])
+        for idx, win in enumerate(windows):
+            if win.reservation_name == cleaned_name:
+                del windows[idx]
+                return
+        raise AdapterError(f"Reservation {cleaned_name} not found on {node_id}")
 
     def validate_path(self, node_id: str, local_username: str, path: str) -> bool:
         self._ensure_reachable(node_id)

@@ -20,6 +20,10 @@ class Fake:
     def __init__(self):
         self.calls = []
         self.broken = False
+        self.latest = "b" * 40
+
+    def latest_revision(self, cfg):
+        return self.latest
 
     def prepare(self, cfg, rev, work):
         for name in ("release.bundle", "frontend.tar.gz"):
@@ -303,3 +307,23 @@ def test_confirm_after_restart_only(nodes, tmp_path, monkeypatch, fault):
         run("a")
     assert adapter.calls == ["a"]
     assert json.loads((tmp_path / "a/status.json").read_bytes())["phase"] == "verified"
+
+
+def test_select_latest_resolves_and_validates(nodes, tmp_path, capsys):
+    run, adapter = nodes
+    for key in "abc":
+        run(key)
+    adapter.latest = "b" * 40
+    run("c", "select", "--latest")
+    out = capsys.readouterr().out
+    assert f"Selected {'b' * 40}" in out
+    assert json.loads((tmp_path / "c/target.json").read_bytes())["revision"] == "b" * 40
+
+    for key in "abc":
+        run(key)
+    with pytest.raises(ValueError, match="Already applied"):
+        run("c", "select", "--latest")
+
+    adapter.latest = "not-a-sha"
+    with pytest.raises(ValueError, match="Invalid resolved revision"):
+        run("c", "select", "--latest")

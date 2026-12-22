@@ -470,7 +470,7 @@ def test_running_handover_direct_phase2_lifecycle_anti_race_and_audit(tmp_path, 
         assert alice_cards[0].action_payload["swap_id"] == swap_id
         assert alice_cards[0].action_payload["available_actions"] == ["yield_requeue", "not_now"]
 
-        # Owner-only handover-preview: Bob -> 403, Agent -> 403, Alice -> 200
+        # Owner-only handover-preview: Bob -> 403, Alice agent (M3) -> 200, Alice web -> 200
         assert bob.get(f"/api/v1/swaps/{swap_id}/handover-preview").status_code == 403
         agent_client = TestClient(app)
         assert (
@@ -478,7 +478,7 @@ def test_running_handover_direct_phase2_lifecycle_anti_race_and_audit(tmp_path, 
                 f"/api/v1/swaps/{swap_id}/handover-preview",
                 headers={"Authorization": f"Bearer {alice_agent_tok}"},
             ).status_code
-            == 403
+            == 200
         )
         hp = alice.get(f"/api/v1/swaps/{swap_id}/handover-preview")
         assert hp.status_code == 200, hp.text

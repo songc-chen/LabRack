@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-label="LabRack">
+  <style>.mark{stroke:#6155f5}.name{fill:#515154}@media (prefers-color-scheme:dark){.mark{stroke:#6d7cff}.name{fill:#aeaeb2}}</style>
+  <path class="mark" d="M9 12V45Q9 52 16 52H25M37 25V52M37 41C37 31 44 25 55 25M50 40H55M50 52H55" stroke-width="8" stroke-linecap="round" fill="none"/>
+</svg>

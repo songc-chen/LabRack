@@ -26,10 +26,11 @@ _SESSION_COOKIE_RE = re.compile(
 _KV_SECRET_RE = re.compile(
     r"(?i)\b("
     r"hmac_secret|agent_token|bearer_token|api_token|access_token|"
+    r"bot_token|context_token|qrcode|"
     r"client_secret|webhook_secret|session_secret|"
     r"labrack_hmac_secret|lab_helper_hmac_secret|labgpu_hmac_secret|"
     r"labrack_agent_token[a-z0-9_]*|labgpu_agent_token[a-z0-9_]*"
-    r")\s*([=:])\s*(['\"]?)([^\s'\",;\]})]+)\3"
+    r")\s*([=:])\s*(['\"]?)([^\s'\",;\]})&]+)\3"
 )
 
 _SECRET_ENV_SUBSTRINGS = (
@@ -235,6 +236,10 @@ def configure_logging(
             file_error,
         )
 
+    # Suppress routine third-party HTTP request INFO logs (e.g., ephemeral QR query params).
+    for noisy_logger in ("httpx", "httpcore"):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
+
     return target_logger
 
 
@@ -243,4 +248,8 @@ def ensure_logging_configured() -> logging.Logger:
     target_logger = logging.getLogger("labrack")
     if not _has_managed_handler(target_logger):
         return configure_logging()
+    # Suppress routine third-party HTTP request INFO logs (e.g., ephemeral QR query params).
+    for noisy_logger in ("httpx", "httpcore"):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
+
     return target_logger

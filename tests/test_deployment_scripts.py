@@ -535,6 +535,7 @@ def test_udev_and_systemd_templates_static_validation() -> None:
     assert "ReadWritePaths=/var/lib/labrack /var/log/labrack" in helper_svc
     assert "NoNewPrivileges=yes" in helper_svc
     assert "EnvironmentFile=" in helper_svc
+    assert "ExecStartPre=/opt/labrack/.venv/bin/python -m labrack --config /etc/labrack/fleet.yaml --check-config" in helper_svc
     assert "--config" in helper_svc
 
     agent_svc = (SCRIPTS_DIR / "systemd" / "labrack-agent.service").read_text(
@@ -546,6 +547,7 @@ def test_udev_and_systemd_templates_static_validation() -> None:
     assert "LogsDirectory=labrack" in agent_svc
     assert "Environment=LABRACK_LOG_FILE=/var/log/labrack/agent.log" in agent_svc
     assert "EnvironmentFile=" in agent_svc
+    assert "ExecStartPre=/opt/labrack/.venv/bin/python -m labrack.node_agent --check-config" in agent_svc
     assert "labrack.node_agent" in agent_svc
     # Path A requires setuid sudo -> NoNewPrivileges=yes and any systemd seccomp/
     # privilege-restriction directives that implicitly enable NoNewPrivs=1 on
@@ -626,7 +628,13 @@ def test_docs_spec_runbook_and_readme_completeness_and_public_hygiene() -> None:
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert len(readme_text.strip()) > 500
     assert "10.0.0." not in readme_text or "10.0.0.x" in readme_text
-    for token in ("labrack status", "labrack dev", "labrack run", "sbatch", "--demo"):
+    for token_pair in (
+        ("lab status", "labrack status"),
+        ("lab dev", "labrack dev"),
+        ("lab run", "labrack run"),
+    ):
+        assert any(tok in readme_text for tok in token_pair)
+    for token in ("sbatch", "--demo"):
         assert token in readme_text
 
     readme_zh = REPO_ROOT / "README.zh-CN.md"
@@ -634,7 +642,7 @@ def test_docs_spec_runbook_and_readme_completeness_and_public_hygiene() -> None:
     readme_zh_text = readme_zh.read_text(encoding="utf-8")
     assert len(readme_zh_text.strip()) > 500
     assert "10.0.0." not in readme_zh_text or "10.0.0.x" in readme_zh_text
-    assert "labrack status" in readme_zh_text
+    assert "lab status" in readme_zh_text or "labrack status" in readme_zh_text
 
     smoke_src = (SCRIPTS_DIR / "smoke_test_pilot.sh").read_text(encoding="utf-8")
     for token in ("T8:", "T9:", "T10:", "660:root:gpu-monitor", "NoNewPrivs:0", "/usr/local/bin/labrack", "--array="):
@@ -680,8 +688,8 @@ def test_docs_spec_runbook_and_readme_completeness_and_public_hygiene() -> None:
     user_guide_text = (DOCS_DIR / "USER_GUIDE.md").read_text(encoding="utf-8")
     qa_guide_text = (DOCS_DIR / "QA_LIVE_TEST_GUIDE.md").read_text(encoding="utf-8")
     ops_checklist_text = (DOCS_DIR / "OPS_SMOKE_CHECKLIST.md").read_text(encoding="utf-8")
-    assert "labrack dev" in user_guide_text
-    assert "labrack run" in user_guide_text
+    assert "lab dev" in user_guide_text or "labrack dev" in user_guide_text
+    assert "lab run" in user_guide_text or "labrack run" in user_guide_text
     assert "QA-101" in qa_guide_text
     assert "QA-201" in qa_guide_text
     assert "QA-301" in qa_guide_text

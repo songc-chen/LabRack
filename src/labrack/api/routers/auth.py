@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from labrack.api.deps import (
     get_auth_service,
     get_optional_auth,
+    reject_agent_scope,
     require_non_agent_user,
 )
 from labrack.schemas.auth import (
@@ -35,7 +36,11 @@ from labrack.services.auth import (
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-@router.post("/pair/mint", response_model=PairMintResponse)
+@router.post(
+    "/pair/mint",
+    response_model=PairMintResponse,
+    dependencies=[Depends(reject_agent_scope)],
+)
 def mint_pairing_code(
     payload: PairMintRequest,
     request: Request,
@@ -52,7 +57,11 @@ def mint_pairing_code(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
-@router.post("/pair/exchange", response_model=PairExchangeResponse)
+@router.post(
+    "/pair/exchange",
+    response_model=PairExchangeResponse,
+    dependencies=[Depends(reject_agent_scope)],
+)
 def exchange_pairing_code(
     payload: PairExchangeRequest,
     request: Request,
@@ -91,7 +100,11 @@ def get_me(
     return auth_service.get_me(auth)
 
 
-@router.post("/logout", response_model=LogoutResponse)
+@router.post(
+    "/logout",
+    response_model=LogoutResponse,
+    dependencies=[Depends(reject_agent_scope)],
+)
 def logout(
     request: Request,
     response: Response,
@@ -127,7 +140,7 @@ def list_sessions_and_tokens(
 @router.post("/tokens", response_model=TokenCreateResponse)
 def create_bearer_token(
     payload: TokenCreateRequest,
-    auth: Optional[AuthContext] = Depends(get_optional_auth),
+    auth: Optional[AuthContext] = Depends(reject_agent_scope),
     auth_service: AuthService = Depends(get_auth_service),
 ) -> TokenCreateResponse:
     """Mint a revocable CLI or AI Agent Bearer token (plaintext returned once)."""

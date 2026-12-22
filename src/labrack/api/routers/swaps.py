@@ -6,7 +6,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from labrack.api.deps import require_non_agent_user
+from labrack.api.deps import require_user
 from labrack.schemas.swaps import (
     SwapCreateRequest,
     SwapHandoverPreviewResponse,
@@ -117,7 +117,7 @@ def voluntary_yield_job(
     node_id: str,
     job_id: str,
     payload: Optional[VoluntaryYieldRequest] = Body(default=None),
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     swap_service: SwapService = Depends(get_swap_service),
 ) -> VoluntaryYieldResponse:
     """Unilaterally step back (or undo while pending) on a pending batch job."""
@@ -140,7 +140,7 @@ def voluntary_yield_job(
 @router.post("/swaps/preview", response_model=SwapPreviewResponse)
 def preview_swap(
     payload: SwapPreviewRequest,
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     swap_service: SwapService = Depends(get_swap_service),
 ) -> SwapPreviewResponse:
     """Preview objective GPU/Walltime comparison and bypassed owners before requesting a swap."""
@@ -165,7 +165,7 @@ def preview_swap(
 @router.post("/swaps", response_model=SwapRequestView)
 def create_swap(
     payload: SwapCreateRequest,
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     swap_service: SwapService = Depends(get_swap_service),
 ) -> SwapRequestView:
     """Create an adjacent or multi-hop swap request and notify bypassed owners 1-to-1."""
@@ -184,7 +184,7 @@ def create_swap(
 
 @router.get("/swaps", response_model=SwapListResponse)
 def list_swaps(
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     swap_service: SwapService = Depends(get_swap_service),
 ) -> SwapListResponse:
     """List swap requests involving the authenticated caller (expiring stale ones first)."""
@@ -197,7 +197,7 @@ def list_swaps(
 )
 def preview_swap_handover(
     swap_id: str,
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     swap_service: SwapService = Depends(get_swap_service),
 ) -> SwapHandoverPreviewResponse:
     """Owner-only Phase 2 handover preview locked to the swap requester job."""
@@ -223,7 +223,7 @@ def preview_swap_handover(
 def respond_to_swap(
     swap_id: str,
     payload: SwapRespondRequest,
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     swap_service: SwapService = Depends(get_swap_service),
 ) -> SwapRequestView:
     """Record a peer's Phase 1 (agree/not_now) or Phase 2 (yield_requeue/not_now) decision."""

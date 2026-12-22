@@ -1,7 +1,8 @@
 import { useContext, useEffect, useMemo, useState } from "react";
-import { Cpu, Info, Lock } from "lucide-react";
+import { Cpu, Info } from "lucide-react";
 import { CurrentUserContext } from "@/components/WorkstationCard";
 import { Pill } from "@/components/ui/pill";
+import { InfoTooltip, SimpleTooltip } from "@/components/ui/tooltip";
 import type { Dictionary } from "@/i18n/dictionary";
 import { cn } from "@/lib/utils";
 import type {
@@ -119,7 +120,6 @@ export function HostResourcesCard({
 
   const isOnline = node.health === "online";
 
-  // Resolve totals safely (compatible with both new top-level D-010 fields and host_resources fallback)
   const totalCores = Math.max(
     0,
     node.cpus_total || node.host_resources.total_cpus || 0,
@@ -183,7 +183,6 @@ export function HostResourcesCard({
     [runningJobs],
   );
 
-  // Totals across running jobs
   const allocatedCpusSum = useMemo(
     () => runningJobs.reduce((sum, j) => sum + resolveJobCpuLimit(j), 0),
     [runningJobs],
@@ -217,7 +216,6 @@ export function HostResourcesCard({
         node.cpu_partition_max_mem_gb > 0 &&
         cpuOnlyUsedMemGb / node.cpu_partition_max_mem_gb >= 0.9));
 
-  // Core-index -> ownership map (strictly honest: never fabricates unpinned OS cores or pending job cores)
   const coreOwners = useMemo<CoreOwner[]>(() => {
     const arr: CoreOwner[] = Array.from({ length: totalCores }, () => ({
       kind: "free",
@@ -250,7 +248,6 @@ export function HostResourcesCard({
     [runningJobs],
   );
 
-  // Adaptive matrix geometry per DESIGN.md
   const colsPerRow = isCompact
     ? totalCores <= 16
       ? Math.max(1, Math.min(8, totalCores))
@@ -279,7 +276,6 @@ export function HostResourcesCard({
     return rows;
   }, [totalCores, colsPerRow]);
 
-  // Sorted legend jobs: own jobs first -> GPU jobs -> CPU-only jobs (cores desc)
   const legendJobs = useMemo(() => {
     const isMine = (j: PublicJobView) =>
       Boolean(activeUserId && j.owner.user_id === activeUserId);
@@ -378,11 +374,10 @@ export function HostResourcesCard({
       : "h-[18px] rounded-[4px]";
 
   const matrixAriaLabel = isOnline
-    ? `${dict.hostCpuOwnershipTitle}: ${dict.hostAllocatedCoresSummary(
+    ? `${dict.hostCpuOwnershipTitle}: ${dict.hostAllocatedCoresSimple(
         allocatedCpusSum,
         allocatableCores,
         freeCpus,
-        osReservedCores,
       )}`
     : `${dict.hostCpuOwnershipTitle}: ${dict.hostUnavailableReadout}`;
 
@@ -394,6 +389,15 @@ export function HostResourcesCard({
         allocatableMemGb,
       )
     : undefined;
+
+  const sharedPoolTooltip =
+    sharedPoolMaxGb !== null
+      ? dict.hostSharedPoolSoftLimitTooltip(
+          sharedPoolMaxGb,
+          sharedPoolHighGb,
+          hostObservedMemGb,
+        )
+      : undefined;
 
   return (
     <section
@@ -408,46 +412,62 @@ export function HostResourcesCard({
             {dict.hostResourcesTitle}
           </h3>
         </div>
-        <span className="text-[12px] text-text-tertiary tabular-nums whitespace-nowrap">
-          {dict.hostObservedMemLabel(hostObservedMemGb)}
-        </span>
+        {!isSharedRamMode && (
+          <span className="text-[12px] text-text-tertiary tabular-nums whitespace-nowrap">
+            {dict.hostObservedMemLabel(hostObservedMemGb)}
+          </span>
+        )}
       </div>
 
       {/* 1. CPU Core Ownership Matrix */}
       <div className="flex flex-col gap-2.5">
-        <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
           <span className="text-[12.5px] font-semibold text-foreground">
             {dict.hostCpuOwnershipTitle}
           </span>
-          <div className="flex flex-wrap items-baseline justify-end gap-x-3 gap-y-0.5 text-[12px] tabular-nums">
-            <span className="text-text-secondary whitespace-nowrap">
-              {isOnline
-                ? dict.hostAllocatedCoresSummary(
-                    allocatedCpusSum,
-                    allocatableCores,
-                    freeCpus,
+          <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-0.5 text-[12px] tabular-nums">
+            <span className="inline-flex items-center gap-1 text-text-secondary whitespace-nowrap">
+              <span>
+                {isOnline
+                  ? dict.hostAllocatedCoresSimple(
+                      allocatedCpusSum,
+                      allocatableCores,
+                      freeCpus,
+                    )
+                  : `— / ${allocatableCores} cores`}
+              </span>
+              {isOnline && osReservedCores > 0 && (
+                <InfoTooltip
+                  content={dict.hostOsReservedTooltip(
                     osReservedCores,
-                  )
-                : `— / ${allocatableCores} cores`}
+                    osReservedMemGb,
+                    hasUnpinnedOsCores,
+                  )}
+                />
+              )}
             </span>
             {hasCpuPoolCap && node.cpu_partition_max_cpus !== null && isOnline && (
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1 whitespace-nowrap",
-                  cpuPoolNearCap ? "font-semibold text-tone-amber" : "text-text-tertiary",
-                )}
-                title={cpuPoolTooltip}
-              >
-                <span>
-                  {dict.hostCpuOnlyPoolSummary(
-                    cpuOnlyUsedCpus,
-                    node.cpu_partition_max_cpus,
-                    cpuOnlyUsedMemGb,
-                    null,
+              <SimpleTooltip content={cpuPoolTooltip}>
+                <button
+                  type="button"
+                  className={cn(
+                    "inline-flex cursor-help items-center gap-1 border-0 bg-transparent p-0 text-[12px] whitespace-nowrap",
+                    cpuPoolNearCap
+                      ? "font-semibold text-tone-amber"
+                      : "text-text-tertiary hover:text-foreground",
                   )}
-                </span>
-                <Info size={11.5} aria-hidden="true" />
-              </span>
+                >
+                  <span>
+                    {dict.hostCpuOnlyPoolSummary(
+                      cpuOnlyUsedCpus,
+                      node.cpu_partition_max_cpus,
+                      cpuOnlyUsedMemGb,
+                      null,
+                    )}
+                  </span>
+                  <Info size={12} aria-hidden="true" />
+                </button>
+              </SimpleTooltip>
             )}
           </div>
         </div>
@@ -486,7 +506,6 @@ export function HostResourcesCard({
                               "block border border-hairline bg-tone-gray-fill",
                               cellHeightClass,
                             )}
-                            title={`Core ${coreIdx} · ${dict.hostUnavailableReadout}`}
                           />
                         );
                       }
@@ -500,7 +519,6 @@ export function HostResourcesCard({
                               cellHeightClass,
                               hasSpotlight && "opacity-55",
                             )}
-                            title={`Core ${coreIdx} · ${dict.hostOsReservedLabel}`}
                           />
                         );
                       }
@@ -513,7 +531,6 @@ export function HostResourcesCard({
                               "block border border-hairline bg-[var(--alloc-free-bg)]",
                               cellHeightClass,
                             )}
-                            title={`Core ${coreIdx} · ${dict.hostFreeLabel}`}
                           />
                         );
                       }
@@ -569,10 +586,10 @@ export function HostResourcesCard({
           ))}
         </div>
 
-        {/* Honest disclosure notes for unpinned CoreSpecCount or pending Slurm CPU_IDs */}
+        {/* Honest disclosure notes for unpinned OS cores or pending Slurm CPU_IDs */}
         {isOnline && hasUnpinnedOsCores && (
           <div className="flex items-center gap-1.5 text-[11.5px] text-text-tertiary">
-            <Lock size={11.5} className="shrink-0" aria-hidden="true" />
+            <Info size={11.5} className="shrink-0" aria-hidden="true" />
             <span>{dict.hostOsReservedUnpinnedNote(osReservedCores)}</span>
           </div>
         )}
@@ -590,51 +607,56 @@ export function HostResourcesCard({
           ))}
       </div>
 
-      {/* 2. Job-Segmented Memory Bar (Shared Pool live usage on CR_Core, or Enforceable Limits on CR_Core_Memory) */}
+      {/* 2. Job-Segmented Memory Bar */}
       <div className="flex flex-col gap-2">
-        <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
           <span className="text-[12.5px] font-semibold text-foreground">
             {isSharedRamMode ? dict.hostSharedPoolTitle : dict.hostMemAllocationTitle}
           </span>
-          <div className="flex flex-wrap items-baseline justify-end gap-x-3 gap-y-0.5 text-[12px] tabular-nums">
-            <span className="text-text-secondary whitespace-nowrap">
-              {isSharedRamMode
-                ? hasValidSharedPoolTelemetry && sharedPoolMaxGb !== null
-                  ? dict.hostSharedPoolSummary(
-                      sharedPoolLiveGb,
-                      sharedPoolHighGb,
-                      sharedPoolMaxGb,
-                    )
-                  : node.health === "stale"
-                    ? dict.hostSharedPoolStale
-                    : dict.hostSharedPoolUnavailable
-                : isOnline
-                  ? dict.hostAllocatedMemSummary(
-                      Math.round(allocatedMemSum),
-                      Math.round(allocatableMemGb),
-                      Math.round(freeMemGb),
-                      Math.round(osReservedMemGb),
-                    )
-                  : `— / ${Math.round(allocatableMemGb)} GB`}
+          <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-0.5 text-[12px] tabular-nums">
+            <span className="inline-flex items-center gap-1 text-text-secondary whitespace-nowrap">
+              <span>
+                {isSharedRamMode
+                  ? hasValidSharedPoolTelemetry && sharedPoolMaxGb !== null
+                    ? dict.hostSharedPoolReadout(sharedPoolLiveGb, sharedPoolMaxGb)
+                    : node.health === "stale"
+                      ? dict.hostSharedPoolStale
+                      : dict.hostSharedPoolUnavailable
+                  : isOnline
+                    ? dict.hostAllocatedMemSummary(
+                        Math.round(allocatedMemSum),
+                        Math.round(allocatableMemGb),
+                        Math.round(freeMemGb),
+                        Math.round(osReservedMemGb),
+                      )
+                    : `— / ${Math.round(allocatableMemGb)} GB`}
+              </span>
+              {isSharedRamMode && sharedPoolTooltip && (
+                <InfoTooltip content={sharedPoolTooltip} />
+              )}
             </span>
             {hasCpuPoolCap && node.cpu_partition_max_mem_gb !== null && isOnline && (
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1 whitespace-nowrap",
-                  cpuPoolNearCap ? "font-semibold text-tone-amber" : "text-text-tertiary",
-                )}
-                title={cpuPoolTooltip}
-              >
-                <span>
-                  {dict.hostCpuOnlyPoolSummary(
-                    cpuOnlyUsedCpus,
-                    null,
-                    Math.round(cpuOnlyUsedMemGb),
-                    node.cpu_partition_max_mem_gb,
+              <SimpleTooltip content={cpuPoolTooltip}>
+                <button
+                  type="button"
+                  className={cn(
+                    "inline-flex cursor-help items-center gap-1 border-0 bg-transparent p-0 text-[12px] whitespace-nowrap",
+                    cpuPoolNearCap
+                      ? "font-semibold text-tone-amber"
+                      : "text-text-tertiary hover:text-foreground",
                   )}
-                </span>
-                <Info size={11.5} aria-hidden="true" />
-              </span>
+                >
+                  <span>
+                    {dict.hostCpuOnlyPoolSummary(
+                      cpuOnlyUsedCpus,
+                      null,
+                      Math.round(cpuOnlyUsedMemGb),
+                      node.cpu_partition_max_mem_gb,
+                    )}
+                  </span>
+                  <Info size={12} aria-hidden="true" />
+                </button>
+              </SimpleTooltip>
             )}
           </div>
         </div>
@@ -672,7 +694,6 @@ export function HostResourcesCard({
                       key={`shared-mem-${job.job_id}`}
                       type="button"
                       aria-label={`#${job.job_id} ${job.owner.display_name} ${formatGbCompact(liveGb)} GB`}
-                      title={`#${job.job_id} ${job.owner.display_name}: ${formatGbCompact(liveGb)} GB`}
                       className={cn(
                         "h-full border-0 border-r border-surface p-0 transition-opacity duration-150 focus-visible:z-10",
                         isCompact ? "min-w-[4px]" : "min-w-[6px]",
@@ -717,7 +738,6 @@ export function HostResourcesCard({
                       key={`shared-mem-${job.job_id}`}
                       type="button"
                       aria-label={`#${job.job_id} ${job.owner.display_name} ${formatGbCompact(liveGb)} GB (reserved ${formatGbCompact(reservedGb)} GB)`}
-                      title={`#${job.job_id} ${job.owner.display_name}: ${formatGbCompact(liveGb)} GB live · ${formatGbCompact(reservedGb)} GB reserved`}
                       className={cn(
                         "h-full p-0 transition-opacity duration-150 focus-visible:z-10",
                         isCompact ? "min-w-[4px]" : "min-w-[6px]",
@@ -747,25 +767,37 @@ export function HostResourcesCard({
                 })}
 
                 {sharedPoolOtherGb > 0.05 && (
-                  <div
-                    className={cn(
-                      "h-full shrink-0 border-r border-surface bg-text-tertiary/30 transition-opacity duration-150",
-                      hasSpotlight && "opacity-45",
-                    )}
-                    style={{
-                      width: `${Math.min(100, (sharedPoolOtherGb / sharedPoolMaxGb) * 100)}%`,
-                    }}
-                    title={`${dict.hostSharedPoolOtherLabel}: ${formatGbCompact(sharedPoolOtherGb)} GB`}
-                  />
+                  <SimpleTooltip
+                    content={`${dict.hostSharedPoolOtherLabel}: ${formatGbCompact(sharedPoolOtherGb)} GB`}
+                  >
+                    <div
+                      tabIndex={0}
+                      className={cn(
+                        "h-full shrink-0 border-r border-surface bg-text-tertiary/30 transition-opacity duration-150",
+                        hasSpotlight && "opacity-45",
+                      )}
+                      style={{
+                        width: `${Math.min(100, (sharedPoolOtherGb / sharedPoolMaxGb) * 100)}%`,
+                      }}
+                    />
+                  </SimpleTooltip>
                 )}
 
+                {/* Interactive amber soft-limit line with 10px transparent hover/focus hit area */}
                 {sharedPoolThrottlePct !== null && sharedPoolHighGb !== null && (
-                  <div
-                    className="pointer-events-none absolute top-0 bottom-0 z-10 w-[2px] bg-tone-amber-solid"
-                    style={{ left: `${sharedPoolThrottlePct}%` }}
-                    title={dict.hostSharedPoolThrottleMarker(sharedPoolHighGb)}
-                    aria-label={dict.hostSharedPoolThrottleMarker(sharedPoolHighGb)}
-                  />
+                  <SimpleTooltip content={sharedPoolTooltip}>
+                    <button
+                      type="button"
+                      className="absolute top-0 bottom-0 z-10 flex w-2.5 -translate-x-1/2 cursor-help items-stretch justify-center border-0 bg-transparent p-0 focus-visible:z-20"
+                      style={{ left: `${sharedPoolThrottlePct}%` }}
+                      aria-label={dict.hostSharedPoolThrottleMarker(sharedPoolHighGb)}
+                    >
+                      <span
+                        className="block h-full w-[2px] bg-tone-amber-solid"
+                        aria-hidden="true"
+                      />
+                    </button>
+                  </SimpleTooltip>
                 )}
               </>
             ) : (
@@ -779,14 +811,18 @@ export function HostResourcesCard({
             isOnline && (
               <>
                 {osReservedMemGb > 0 && (
-                  <div
-                    className={cn(
-                      "alloc-os-hatch h-full shrink-0 border-r border-surface transition-opacity duration-150",
-                      hasSpotlight && "opacity-55",
-                    )}
-                    style={{ width: `${Math.min(100, osMemPct)}%` }}
-                    title={`${dict.hostOsReservedLabel}: ${formatGbCompact(osReservedMemGb)} GB`}
-                  />
+                  <SimpleTooltip
+                    content={`${dict.hostOsReservedLabel}: ${formatGbCompact(osReservedMemGb)} GB`}
+                  >
+                    <div
+                      tabIndex={0}
+                      className={cn(
+                        "alloc-os-hatch h-full shrink-0 border-r border-surface transition-opacity duration-150",
+                        hasSpotlight && "opacity-55",
+                      )}
+                      style={{ width: `${Math.min(100, osMemPct)}%` }}
+                    />
+                  </SimpleTooltip>
                 )}
 
                 {gpuRunningJobs.map((job) => {
@@ -881,10 +917,10 @@ export function HostResourcesCard({
         </div>
       </div>
 
-      {/* Hover / Focus Popover (zero layout shift overlay anchored calmly at top-right on desktop, top on mobile) */}
+      {/* Hover / Focus Popover (centered calmly at top so top-right header readouts stay completely unobstructed) */}
       {hoveredJob && hoveredColor && isOnline && (
         <div
-          className="pointer-events-none absolute top-3 right-6 z-20 w-[min(340px,calc(100%-32px))] rounded-[12px] border border-strong bg-surface px-3.5 py-2.5 shadow-[var(--shadow-card-hover)] max-[640px]:right-4"
+          className="pointer-events-none absolute top-2.5 left-1/2 z-20 w-[min(340px,calc(100%-32px))] -translate-x-1/2 rounded-[12px] border border-strong bg-surface px-3.5 py-2.5 shadow-[var(--shadow-card-hover)] max-[640px]:left-4 max-[640px]:right-4 max-[640px]:translate-x-0"
           role="status"
           aria-live="polite"
         >
@@ -923,10 +959,18 @@ export function HostResourcesCard({
 
             <span className="text-text-tertiary">{dict.hostPopoverMemoryLabel}</span>
             <span className="text-foreground">
-              {formatGbCompact(resolveJobMemLimitGb(hoveredJob))} GB ·{" "}
-              <span className="text-text-secondary">
-                {dict.hostPopoverObservedText(hoveredJob.mem_observed_used_gb ?? null)}
-              </span>
+              {isSharedRamMode ? (
+                <span>
+                  {dict.hostPopoverObservedText(hoveredJob.mem_observed_used_gb ?? null)}
+                </span>
+              ) : (
+                <>
+                  {formatGbCompact(resolveJobMemLimitGb(hoveredJob))} GB ·{" "}
+                  <span className="text-text-secondary">
+                    {dict.hostPopoverObservedText(hoveredJob.mem_observed_used_gb ?? null)}
+                  </span>
+                </>
+              )}
             </span>
           </div>
 
@@ -936,7 +980,7 @@ export function HostResourcesCard({
         </div>
       )}
 
-      {/* 3. Interactive Legend Pills (Keyboard focus hub + Mobile tap target) */}
+      {/* 3. Minimalist Interactive Legend Pills (full breakdowns live in hover popover & tooltips) */}
       <div className="flex flex-wrap items-center gap-2">
         {!isOnline ? (
           <span className="text-[12.5px] text-text-tertiary">
@@ -951,12 +995,6 @@ export function HostResourcesCard({
                 activeUserId && job.owner.user_id === activeUserId,
               );
               const isActive = hoveredJobId === job.job_id;
-              const isCpuOnly = isCpuOnlyJob(job);
-              const roleLabel = isCpuOnly
-                ? "CPU"
-                : job.qos === "dev"
-                  ? `GPU ${job.allocated_gpu_indices.join(",")} · ${dict.stateDev}`
-                  : `GPU ${job.allocated_gpu_indices.join(",")}`;
 
               return (
                 <button
@@ -998,17 +1036,6 @@ export function HostResourcesCard({
                       {dict.youBadge}
                     </Pill>
                   )}
-                  <span className="font-mono text-[11px] text-text-tertiary">
-                    {roleLabel}
-                  </span>
-                  <span className="text-text-secondary tabular-nums whitespace-nowrap">
-                    {resolveJobCpuLimit(job)}c ·{" "}
-                    {isSharedRamMode
-                      ? typeof job.mem_observed_used_gb === "number"
-                        ? `${formatGbCompact(job.mem_observed_used_gb)} GB`
-                        : "—"
-                      : `${formatGbCompact(resolveJobMemLimitGb(job))} GB`}
-                  </span>
                 </button>
               );
             })}
@@ -1033,50 +1060,59 @@ export function HostResourcesCard({
               </button>
             )}
 
-            {/* Static OS/SSH and Free legend anchors */}
+            {/* Minimalist system anchor chips (numeric breakdowns disclosed on hover/focus) */}
             {(osReservedCores > 0 || osReservedMemGb > 0) && (
-              <span
-                className="inline-flex items-center gap-1.5 rounded-[9px] border border-hairline bg-surface px-2.5 py-1.5 text-[12px] text-text-secondary tabular-nums"
-                title={
-                  hasUnpinnedOsCores
-                    ? dict.hostOsReservedUnpinnedNote(osReservedCores)
-                    : dict.hostOsReservedLabel
-                }
+              <SimpleTooltip
+                content={dict.hostOsReservedTooltip(
+                  osReservedCores,
+                  osReservedMemGb,
+                  hasUnpinnedOsCores,
+                )}
               >
-                <Swatch kind="os" />
-                <Lock size={11.5} className="text-text-tertiary" aria-hidden="true" />
-                <span>{dict.hostOsReservedLabel}</span>
-                <span className="text-text-tertiary whitespace-nowrap">
-                  {osReservedCores}c · {formatGbCompact(osReservedMemGb)} GB
+                <span
+                  tabIndex={0}
+                  className="inline-flex cursor-default items-center gap-1.5 rounded-[9px] border border-hairline bg-surface px-2.5 py-1.5 text-[12px] text-text-secondary"
+                >
+                  <Swatch kind="os" />
+                  <span>{dict.hostOsReservedLabel}</span>
                 </span>
-              </span>
+              </SimpleTooltip>
             )}
 
             {isSharedRamMode && hasValidSharedPoolTelemetry && sharedPoolOtherGb > 0.05 && (
-              <span className="inline-flex items-center gap-1.5 rounded-[9px] border border-hairline bg-surface px-2.5 py-1.5 text-[12px] text-text-secondary tabular-nums">
+              <SimpleTooltip
+                content={`${dict.hostSharedPoolOtherLabel}: ${formatGbCompact(sharedPoolOtherGb)} GB`}
+              >
                 <span
-                  className="inline-block size-2.5 shrink-0 rounded-[2.5px] bg-text-tertiary/35"
-                  aria-hidden="true"
-                />
-                <span>{dict.hostSharedPoolOtherLabel}</span>
-                <span className="text-text-tertiary whitespace-nowrap">
-                  {formatGbCompact(sharedPoolOtherGb)} GB
+                  tabIndex={0}
+                  className="inline-flex cursor-default items-center gap-1.5 rounded-[9px] border border-hairline bg-surface px-2.5 py-1.5 text-[12px] text-text-secondary"
+                >
+                  <span
+                    className="inline-block size-2.5 shrink-0 rounded-[2.5px] bg-text-tertiary/35"
+                    aria-hidden="true"
+                  />
+                  <span>{dict.hostSharedPoolOtherLabel}</span>
                 </span>
-              </span>
+              </SimpleTooltip>
             )}
 
-            <span className="inline-flex items-center gap-1.5 rounded-[9px] border border-hairline bg-surface px-2.5 py-1.5 text-[12px] text-text-secondary tabular-nums">
-              <Swatch kind="free" />
-              <span>{dict.hostFreeLabel}</span>
-              <span className="text-text-tertiary whitespace-nowrap">
-                {freeCpus}c ·{" "}
-                {isSharedRamMode
+            <SimpleTooltip
+              content={`${dict.hostFreeLabel}: ${freeCpus}c · ${
+                isSharedRamMode
                   ? sharedPoolFreeGb !== null
                     ? `${formatGbCompact(sharedPoolFreeGb)} GB`
                     : "—"
-                  : `${formatGbCompact(freeMemGb)} GB`}
+                  : `${formatGbCompact(freeMemGb)} GB`
+              }`}
+            >
+              <span
+                tabIndex={0}
+                className="inline-flex cursor-default items-center gap-1.5 rounded-[9px] border border-hairline bg-surface px-2.5 py-1.5 text-[12px] text-text-secondary"
+              >
+                <Swatch kind="free" />
+                <span>{dict.hostFreeLabel}</span>
               </span>
-            </span>
+            </SimpleTooltip>
 
             {runningJobs.length === 0 && (
               <span className="text-[12.5px] text-text-tertiary">

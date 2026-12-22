@@ -242,3 +242,44 @@ def test_default_download_ignores_ambient_proxy(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="captured"):
         node._download("https://github.com/file", tmp_path / "release.json")
     assert observed == [{}]
+
+
+def test_latest_revision_validates_redirect_and_fails_closed(monkeypatch):
+    node = load_script("pinned_node")
+    rev = "a1b2c3d4" * 5
+    cfg = {"repository": "owner/repo"}
+    handler = node._LatestRedirect("owner/repo")
+    valid = f"https://github.com/owner/repo/releases/tag/labrack-{rev}"
+    assert handler.redirect_request(None, None, 302, "Found", {}, valid) is None
+    assert handler.revision == rev
+
+    for bad in (
+        valid.replace("https:", "http:"),
+        valid.replace("github.com", "github.com.evil"),
+        f"https://github.com/other/repo/releases/tag/labrack-{rev}",
+        "https://github.com/owner/repo/releases/tag/v1.0.0",
+        "https://github.com/owner/repo/releases/tag/labrack-short",
+    ):
+        h = node._LatestRedirect("owner/repo")
+        with pytest.raises(ValueError, match="Unexpected latest release redirect"):
+            h.redirect_request(None, None, 302, "Found", {}, bad)
+
+    # Full latest_revision() happy path + missing-redirect fail-closed
+    class FakeOpener:
+        def __init__(self, redirect_handler, location):
+            self._redirect = redirect_handler
+            self._location = location
+
+        def open(self, req, timeout=30):
+            assert req.get_method() == "HEAD"
+            assert req.full_url == "https://github.com/owner/repo/releases/latest"
+            if self._location is not None:
+                self._redirect.redirect_request(req, None, 302, "Found", {}, self._location)
+            return None
+
+    monkeypatch.setattr(node, "build_opener", lambda _p, r: FakeOpener(r, valid))
+    assert node.latest_revision(cfg) == rev
+
+    monkeypatch.setattr(node, "build_opener", lambda _p, r: FakeOpener(r, None))
+    with pytest.raises(ValueError, match="Could not resolve latest"):
+        node.latest_revision(cfg)

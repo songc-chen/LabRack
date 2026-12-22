@@ -308,14 +308,25 @@ def test_cli_request_priority_long_and_reservation_end_to_end(
                 token=bob_cli,
             )
 
-        # 4. Agent tokens cannot submit admin requests (403)
-        c5, _, err5 = _run_cli(
+        # 4. M3: Agent tokens can submit owner-scoped approval requests, while cross-user
+        # requests (even by an admin's agent token) are rejected with 403.
+        c5, out5, err5 = _run_cli(
             app,
-            ["request", "priority", "501", "--reason", "Agent trying priority"],
+            ["request", "priority", "501", "--reason", "Agent priority request"],
             token=bob_agent,
         )
-        assert c5 == 1
-        assert "API error (403)" in err5
+        assert c5 == 0, err5
+        assert "Submitted priority request req_" in out5
+        alice_agent = _mint_bearer_token(
+            app, node_id="node-1", local_username="alice_w1", scope="agent", nonce="req-a-agt"
+        )
+        c6, _, err6 = _run_cli(
+            app,
+            ["request", "priority", "501", "--node", "node-2", "--reason", "Cross-user agent"],
+            token=alice_agent,
+        )
+        assert c6 == 1
+        assert "API error (403)" in err6
     finally:
         store.close()
 

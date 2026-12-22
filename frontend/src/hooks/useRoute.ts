@@ -2,8 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 export type AppRoute =
   | { name: "overview" }
-  | { name: "my-jobs" }
-  | { name: "inbox" }
+  | { name: "me"; alias?: "my-jobs" | "inbox" }
   | { name: "admin" }
   | { name: "node"; nodeId: string };
 
@@ -31,11 +30,14 @@ function parseLocation(): RouteState {
   const params = new URLSearchParams(window.location.search);
   const staleNode = params.get("stale_node");
 
+  if (pathname === "/me" || pathname === "/me/") {
+    return { route: { name: "me" }, staleNode, pathname };
+  }
   if (pathname === "/my-jobs" || pathname === "/my-jobs/") {
-    return { route: { name: "my-jobs" }, staleNode, pathname };
+    return { route: { name: "me", alias: "my-jobs" }, staleNode, pathname };
   }
   if (pathname === "/inbox" || pathname === "/inbox/") {
-    return { route: { name: "inbox" }, staleNode, pathname };
+    return { route: { name: "me", alias: "inbox" }, staleNode, pathname };
   }
   if (pathname === "/admin" || pathname === "/admin/") {
     return { route: { name: "admin" }, staleNode, pathname };

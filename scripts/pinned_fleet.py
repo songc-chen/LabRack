@@ -270,16 +270,19 @@ def run(cfg, args, adapter, root=STATE, read=fetch, emit=report):
         check_round(cfg, fleet, target, bool(args))
         if args:
             require(cfg["role"] == "hub" and len(args) == 2 and args[0] == "select"
-                    and re.fullmatch("[0-9a-f]{40}", args[1]), "Use select FULL_SHA on Hub")
-            require(local.get("revision") != args[1], "Already applied")
-            work, manifest = prepare(cfg, adapter, private, args[1])
+                    and (args[1] == "--latest" or re.fullmatch("[0-9a-f]{40}", args[1])),
+                    "Use select FULL_SHA or select --latest on Hub")
+            rev = adapter.latest_revision(cfg) if args[1] == "--latest" else args[1]
+            require(re.fullmatch("[0-9a-f]{40}", rev), "Invalid resolved revision")
+            require(local.get("revision") != rev, "Already applied")
+            work, manifest = prepare(cfg, adapter, private, rev)
             # Bind each host's current receipt to one successor. A completed
             # host will never accept a replay of a predecessor as a new round.
-            target = dict(kind="target", node=node, fleet=topology(cfg), revision=args[1],
+            target = dict(kind="target", node=node, fleet=topology(cfg), revision=rev,
                           manifest=manifest, work=work.name, nonce=os.urandom(16).hex(),
                           previous={name: item.get("mac") for name, item in fleet.items()})
             publish(cfg, selection, target)
-            print(f"Selected {args[1]} for {', '.join(fleet)}")
+            print(f"Selected {rev} for {', '.join(fleet)}")
             return
 
         rev = target["revision"]

@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  KeyRound,
   Lock,
   PauseCircle,
   Play,
@@ -32,6 +33,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import type { Dictionary } from "@/i18n/dictionary";
+import { cn } from "@/lib/utils";
 import type {
   AuthMeResponse,
   DrawerSelection,
@@ -60,6 +62,7 @@ interface DetailDrawerProps {
   dict: Dictionary;
   authMe?: AuthMeResponse | null;
   onClose: () => void;
+  onOpenPairing?: () => void;
   onOpenSwap?: (
     nodeId: string,
     requesterJob: PublicJobView,
@@ -75,6 +78,7 @@ export function DetailDrawer({
   dict,
   authMe,
   onClose,
+  onOpenPairing,
   onOpenSwap,
   onOpenLaunch,
   onRefresh,
@@ -94,6 +98,7 @@ export function DetailDrawer({
   );
   const [requestedWalltime, setRequestedWalltime] = useState<string>("");
   const [priorityReason, setPriorityReason] = useState<string>("");
+  const [rawDiagOpen, setRawDiagOpen] = useState<boolean>(false);
 
   const resolved = useMemo(() => {
     if (!selection || !fleet) return null;
@@ -831,9 +836,23 @@ export function DetailDrawer({
               )}
 
               {!isAuthenticated ? (
-                <div className="flex items-center gap-2 rounded-[10px] border border-hairline bg-surface px-3 py-2.5 text-[12.5px] text-text-secondary">
-                  <Lock size={14} className="shrink-0 text-text-tertiary" />
-                  <span>{dict.drawerActionsLockedNote}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-hairline bg-surface px-3 py-2.5 text-[12.5px] text-text-secondary">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Lock size={14} className="shrink-0 text-text-tertiary" aria-hidden="true" />
+                    <span>{dict.drawerActionsLockedNote}</span>
+                  </div>
+                  {onOpenPairing && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      className="h-7 shrink-0 text-[12px]"
+                      onClick={onOpenPairing}
+                    >
+                      <KeyRound size={12.5} aria-hidden="true" />
+                      <span>{dict.pairBrowserShort}</span>
+                    </Button>
+                  )}
                 </div>
               ) : job ? (
                 isJobOwner && interactiveLease ? (
@@ -1076,89 +1095,103 @@ export function DetailDrawer({
 
           {/* 6. Collapsible Raw Slurm Diagnostics (zero private paths/commands) */}
           {job && (
-            <details className="overflow-hidden rounded-[var(--radius-md)] border border-hairline bg-surface">
-              <summary className="flex cursor-pointer list-none items-center justify-between px-3.5 py-[11px] text-[13px] font-semibold text-text-secondary [&::-webkit-details-marker]:hidden">
+            <div className="overflow-hidden rounded-[var(--radius-md)] border border-hairline bg-surface">
+              <button
+                type="button"
+                aria-expanded={rawDiagOpen}
+                onClick={() => setRawDiagOpen((v) => !v)}
+                className="flex w-full cursor-pointer items-center justify-between border-0 bg-transparent px-3.5 py-[11px] text-left text-[13px] font-semibold text-text-secondary transition-colors hover:text-foreground"
+              >
                 <span>{dict.drawerRawSlurmTitle}</span>
-                <ChevronDown size={15} />
-              </summary>
-              <div className="border-t border-hairline px-3.5 pt-3 pb-3.5">
-                {diagLoading && !jobDetail ? (
-                  <span className="text-[12.5px] text-text-tertiary">
-                    {dict.drawerLoadingDiagnostics}
-                  </span>
-                ) : jobDetail ? (
-                  <div className="grid grid-cols-2 gap-x-3.5 gap-y-2.5 font-mono text-[12px] tabular-nums">
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-[11px] text-text-tertiary">
-                        STATE
-                      </span>
-                      <span className="font-semibold text-foreground">
-                        {jobDetail.raw_slurm.raw_state}
-                      </span>
+                <ChevronDown
+                  size={15}
+                  className={cn(
+                    "shrink-0 transition-transform duration-150",
+                    rawDiagOpen && "rotate-180",
+                  )}
+                  aria-hidden="true"
+                />
+              </button>
+              {rawDiagOpen && (
+                <div className="border-t border-hairline px-3.5 pt-3 pb-3.5">
+                  {diagLoading && !jobDetail ? (
+                    <span className="text-[12.5px] text-text-tertiary">
+                      {dict.drawerLoadingDiagnostics}
+                    </span>
+                  ) : jobDetail ? (
+                    <div className="grid grid-cols-2 gap-x-3.5 gap-y-2.5 font-mono text-[12px] tabular-nums">
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[11px] text-text-tertiary">
+                          STATE
+                        </span>
+                        <span className="font-semibold text-foreground">
+                          {jobDetail.raw_slurm.raw_state}
+                        </span>
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[11px] text-text-tertiary">
+                          REASON
+                        </span>
+                        <span className="font-semibold text-foreground">
+                          {jobDetail.raw_slurm.raw_reason}
+                        </span>
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[11px] text-text-tertiary">
+                          PARTITION
+                        </span>
+                        <span className="font-semibold text-foreground">
+                          {jobDetail.raw_slurm.partition}
+                        </span>
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[11px] text-text-tertiary">
+                          PRIORITY
+                        </span>
+                        <span className="font-semibold text-foreground">
+                          {jobDetail.raw_slurm.priority}
+                        </span>
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[11px] text-text-tertiary">
+                          NICE
+                        </span>
+                        <span className="font-semibold text-foreground">
+                          {jobDetail.raw_slurm.nice}
+                        </span>
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[11px] text-text-tertiary">
+                          RESERVATION
+                        </span>
+                        <span className="font-semibold text-foreground">
+                          {jobDetail.raw_slurm.reservation_name ?? "—"}
+                        </span>
+                      </div>
                     </div>
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-[11px] text-text-tertiary">
-                        REASON
-                      </span>
-                      <span className="font-semibold text-foreground">
-                        {jobDetail.raw_slurm.raw_reason}
-                      </span>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-x-3.5 gap-y-2.5 font-mono text-[12px] tabular-nums">
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[11px] text-text-tertiary">
+                          STATE
+                        </span>
+                        <span className="font-semibold text-foreground">
+                          {job.state_explanation.raw_state}
+                        </span>
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[11px] text-text-tertiary">
+                          REASON
+                        </span>
+                        <span className="font-semibold text-foreground">
+                          {job.state_explanation.raw_reason}
+                        </span>
+                      </div>
                     </div>
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-[11px] text-text-tertiary">
-                        PARTITION
-                      </span>
-                      <span className="font-semibold text-foreground">
-                        {jobDetail.raw_slurm.partition}
-                      </span>
-                    </div>
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-[11px] text-text-tertiary">
-                        PRIORITY
-                      </span>
-                      <span className="font-semibold text-foreground">
-                        {jobDetail.raw_slurm.priority}
-                      </span>
-                    </div>
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-[11px] text-text-tertiary">
-                        NICE
-                      </span>
-                      <span className="font-semibold text-foreground">
-                        {jobDetail.raw_slurm.nice}
-                      </span>
-                    </div>
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-[11px] text-text-tertiary">
-                        RESERVATION
-                      </span>
-                      <span className="font-semibold text-foreground">
-                        {jobDetail.raw_slurm.reservation_name ?? "—"}
-                      </span>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-2 gap-x-3.5 gap-y-2.5 font-mono text-[12px] tabular-nums">
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-[11px] text-text-tertiary">
-                        STATE
-                      </span>
-                      <span className="font-semibold text-foreground">
-                        {job.state_explanation.raw_state}
-                      </span>
-                    </div>
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-[11px] text-text-tertiary">
-                        REASON
-                      </span>
-                      <span className="font-semibold text-foreground">
-                        {job.state_explanation.raw_reason}
-                      </span>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </details>
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </div>
       </SheetContent>

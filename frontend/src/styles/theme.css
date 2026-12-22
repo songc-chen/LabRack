@@ -53,6 +53,7 @@
   --color-ring: var(--ring);
 
   /* Text hierarchy and surface planes from DESIGN.md */
+  --color-brand-mark: var(--brand-mark);
   --color-text-secondary: var(--text-secondary);
   --color-text-tertiary: var(--text-tertiary);
   --color-surface: var(--bg-surface);

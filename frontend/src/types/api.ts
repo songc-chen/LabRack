@@ -135,6 +135,12 @@ export interface PublicJobView {
   badges: string[];
 }
 
+export interface PrivateJobView extends PublicJobView {
+  command?: string | null;
+  script_path?: string | null;
+  work_dir?: string | null;
+}
+
 export interface RawSlurmDiagnostics {
   raw_state: string;
   raw_reason: string;
@@ -433,19 +439,32 @@ export interface CompletedJobView {
   elapsed_minutes: number;
   submitted_at: string;
   started_at: string | null;
+  ended_at?: string | null;
   reservation_name: string | null;
   work_dir: string | null;
   script_path: string | null;
   command: string | null;
   template_id: string | null;
+  is_interactive?: boolean;
+  gpu_model?: string | null;
+  walltime_fill_pct?: number | null;
+  is_severe_over_request?: boolean;
+  avg_gpu_util_pct?: number | null;
+  active_gpu_ratio_pct?: number | null;
+  avg_vram_used_gb?: number | null;
+  vram_total_gb?: number | null;
+  avg_vram_pct?: number | null;
+  avg_cpu_util_pct?: number | null;
+  effective_cpu_cores?: number | null;
+  max_rss_gb?: number | null;
 }
 
 export interface MyJobsResponse {
   generated_at: string;
   owner: JobOwnerRef;
-  jobs: PublicJobView[];
-  running_jobs: PublicJobView[];
-  pending_jobs: PublicJobView[];
+  jobs: PrivateJobView[];
+  running_jobs: PrivateJobView[];
+  pending_jobs: PrivateJobView[];
   templates: JobTemplateView[];
   unavailable_node_ids: string[];
 }
@@ -675,6 +694,42 @@ export interface AdminRequestView {
   reviewed_at: string | null;
 }
 
+export type AdminMaintenanceWindowState = "INACTIVE" | "ACTIVE";
+
+export interface AdminMaintenanceWindowView {
+  reservation_name: string;
+  node_id: string;
+  start_time: string;
+  end_time: string;
+  duration_minutes: number;
+  state: AdminMaintenanceWindowState;
+  reason: string | null;
+  flags: string[];
+  is_labrack_managed: boolean;
+}
+
+export interface AdminMaintenanceCreateRequest {
+  start_time: string;
+  duration_minutes: number;
+  reason: string;
+}
+
+export interface AdminMaintenanceResponse {
+  node_id: string;
+  action: "create";
+  maintenance_window: AdminMaintenanceWindowView;
+  audit_id: string;
+  message: string;
+}
+
+export interface AdminMaintenanceDeleteResponse {
+  node_id: string;
+  reservation_name: string;
+  action: "delete";
+  audit_id: string;
+  message: string;
+}
+
 export interface AdminDrainPreview {
   node_id: string;
   display_name: string;
@@ -684,6 +739,7 @@ export interface AdminDrainPreview {
   running_jobs: PublicJobView[];
   estimated_drain_finish_at: string | null;
   estimated_drain_minutes: number;
+  maintenance_windows?: AdminMaintenanceWindowView[];
 }
 
 export interface AdminInboxResponse {
@@ -761,4 +817,85 @@ export interface AgentJobExplanationResponse {
   estimated_start_at: string | null;
   estimated_window: string | null;
   plain_language_summary: string;
+}
+
+export type AdminUsageWindowDays = 7 | 14 | 30;
+export type AdminUsageWorkload = "all" | "gpu" | "cpu";
+export type AdminUsageGrade = "gray" | "green" | "amber" | "red";
+
+export interface AdminUsageThresholds {
+  min_sample_jobs: number;
+  gpu_util_healthy_pct: number;
+  gpu_util_watch_pct: number;
+  over_req_healthy_pct: number;
+  over_req_watch_pct: number;
+  over_req_min_walltime_hours: number;
+  over_req_max_fill_pct: number;
+}
+
+export interface AdminUsageUserSummary {
+  user_id: string;
+  display_name: string;
+  grade: AdminUsageGrade;
+  grade_reasons: string[];
+  qualifying_job_count: number;
+  gpu_job_count: number;
+  cpu_job_count: number;
+  completed_job_count: number;
+  gpu_hours: number;
+  cpu_core_hours: number;
+  avg_gpu_util_pct: number | null;
+  active_gpu_ratio_pct: number | null;
+  avg_vram_pct: number | null;
+  gpu_metrics_job_count: number;
+  avg_cpu_util_pct: number | null;
+  median_walltime_fill_pct: number | null;
+  severe_over_req_count: number;
+  severe_over_req_total: number;
+  severe_over_req_pct: number | null;
+}
+
+export interface AdminUsageSummaryResponse {
+  generated_at: string;
+  window_days: AdminUsageWindowDays;
+  workload: AdminUsageWorkload;
+  thresholds: AdminUsageThresholds;
+  unavailable_node_ids: string[];
+  users: AdminUsageUserSummary[];
+}
+
+export interface AdminUsageJobDetail {
+  node_id: string;
+  job_id: string;
+  workload_type: "gpu" | "cpu";
+  partition: string;
+  qos: string;
+  state: string;
+  gpu_count: number;
+  gpu_model: string | null;
+  cpus_allocated: number;
+  timelimit_minutes: number | null;
+  elapsed_minutes: number;
+  walltime_fill_pct: number | null;
+  is_severe_over_request: boolean;
+  avg_gpu_util_pct: number | null;
+  active_gpu_ratio_pct: number | null;
+  avg_vram_used_gb: number | null;
+  vram_total_gb: number | null;
+  avg_vram_pct: number | null;
+  avg_cpu_util_pct: number | null;
+  effective_cpu_cores: number | null;
+  max_rss_gb: number | null;
+  submit_line: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+}
+
+export interface AdminUsageUserDetailResponse {
+  generated_at: string;
+  window_days: AdminUsageWindowDays;
+  workload: AdminUsageWorkload;
+  unavailable_node_ids: string[];
+  summary: AdminUsageUserSummary;
+  jobs: AdminUsageJobDetail[];
 }

@@ -82,6 +82,11 @@ class PatrolService:
                 emitted_message_ids=emitted_message_ids,
             )
 
+        self._store.prune_job_gpu_metrics(
+            retention_days=self._config.policy.usage_metrics_retention_days,
+            now=now,
+        )
+
         return PatrolTickResult(
             ticked_at=now,
             inspected_nodes=inspected_nodes,
@@ -151,6 +156,12 @@ class PatrolService:
                 if idx not in gpu_job_map:
                     gpu_job_map[idx] = job
 
+        self._record_running_job_gpu_metrics(
+            node_cfg=node_cfg,
+            running_jobs=running_jobs,
+            gpu_samples=gpu_samples,
+            now=now,
+        )
         self._check_externally_occupied_gpus(
             node_cfg=node_cfg,
             gpu_samples=gpu_samples,
@@ -182,6 +193,55 @@ class PatrolService:
             alerts_by_category=alerts_by_category,
             emitted_message_ids=emitted_message_ids,
         )
+
+    # ------------------------------------------------------------------
+    # Admin usage observability: single-row per-job GPU accumulator
+    # ------------------------------------------------------------------
+
+    def _record_running_job_gpu_metrics(
+        self,
+        *,
+        node_cfg: NodeConfig,
+        running_jobs: List[RawSlurmJob],
+        gpu_samples: Dict[int, Optional[RawGpuTelemetry]],
+        now: datetime,
+    ) -> None:
+        node_id = node_cfg.node_id
+        for job in running_jobs:
+            if not job.allocated_gpu_indices:
+                continue
+            allocated_gpus: List[RawGpuTelemetry] = []
+            missing_gpu = False
+            for idx in job.allocated_gpu_indices:
+                sample = gpu_samples.get(idx)
+                if sample is None:
+                    missing_gpu = True
+                    break
+                allocated_gpus.append(sample)
+            if missing_gpu or not allocated_gpus:
+                continue
+
+            count = float(len(allocated_gpus))
+            avg_util = sum(g.compute_utilization_pct for g in allocated_gpus) / count
+            avg_vram_used = sum(g.vram_used_gb for g in allocated_gpus) / count
+            avg_vram_total = sum(g.vram_total_gb for g in allocated_gpus) / count
+            avg_power = sum(g.power_watts for g in allocated_gpus) / count
+            is_active = any(
+                g.compute_utilization_pct > 10.0
+                or g.memory_controller_pct > 10.0
+                or (g.power_limit_watts > 0.0 and g.power_watts > 0.30 * g.power_limit_watts)
+                for g in allocated_gpus
+            )
+            self._store.record_job_gpu_sample(
+                node_id,
+                job.job_id,
+                util_pct=avg_util,
+                vram_used_gb=avg_vram_used,
+                vram_total_gb=avg_vram_total,
+                power_watts=avg_power,
+                is_active=is_active,
+                sampled_at=now,
+            )
 
     # ------------------------------------------------------------------
     # Rule 1: Externally Occupied GPU

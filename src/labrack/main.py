@@ -38,13 +38,15 @@ from labrack.config import HelperConfig, load_config
 from labrack.logging_setup import ensure_logging_configured
 from labrack.models import (
     EnforceableResourceLimit,
+    RawAccountingJob,
     RawGpuTelemetry,
+    RawMaintenanceWindow,
     RawNodeTelemetry,
     RawSlurmJob,
     RawSlurmNode,
 )
 from labrack.services.fleet import FleetService
-from labrack.store import OperationalStore
+from labrack.store import JobGpuMetricsRecord, OperationalStore
 
 ClockFn = Callable[[], datetime]
 logger = logging.getLogger(__name__)
@@ -599,15 +601,734 @@ def build_demo_app():
         )
 
     notifier = InMemoryPrivateNotifier()
+    demo_store = OperationalStore(None, clock=lambda: now)
+    _seed_demo_admin_usage(slurm=slurm, store=demo_store, now=now)
+    _seed_demo_maintenance_windows(slurm=slurm, store=demo_store, now=now)
     return create_app(
         config=config,
         slurm=slurm,
         telemetry=telemetry,
         notifier=notifier,
+        store=demo_store,
         static_dir=_REPO_ROOT / "frontend" / "dist",
         demo_stale_services=stale_services,
         clock=lambda: now,
         cors_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    )
+
+
+def _seed_demo_admin_usage(
+    *,
+    slurm: FakeSlurmAdapter,
+    store: OperationalStore,
+    now: datetime,
+) -> None:
+    """Seed realistic batch accounting + job_gpu_metrics fixtures for --demo.
+
+    Covers all four visual grades (red, amber, green, gray), GPU + CPU-only
+    batch jobs, pre-rollout null GPU metrics, and excluded interactive sessions.
+    """
+    demo_acct_jobs = [
+        # ---- Alice (GREEN): high GPU util, low over-request, GPU + CPU + 1 pre-rollout null ----
+        RawAccountingJob(
+            node_id="node-3",
+            job_id="9101",
+            local_username="alice",
+            partition="main",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=2,
+            cpus_allocated=32,
+            timelimit_minutes=720,
+            elapsed_seconds=36000,  # 10h / 12h (83.3%)
+            total_cpu_seconds=748800.0,  # ~65% CPU util (20.8 effective cores)
+            max_rss_gb=64.2,
+            submit_line="sbatch --gpus=2 --time=12:00:00 scripts/train_vit_large.sh",
+            started_at=now - timedelta(days=2, hours=12),
+            ended_at=now - timedelta(days=2, hours=2),
+            has_batch_step=True,
+        ),
+        RawAccountingJob(
+            node_id="node-1",
+            job_id="9102",
+            local_username="alice_w1",
+            partition="main",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=1,
+            cpus_allocated=16,
+            timelimit_minutes=480,
+            elapsed_seconds=21600,  # 6h / 8h (75.0%)
+            total_cpu_seconds=207360.0,  # 60% CPU util
+            max_rss_gb=28.4,
+            submit_line="sbatch --gpus=1 --time=08:00:00 scripts/eval_checkpoint.sh",
+            started_at=now - timedelta(days=5, hours=8),
+            ended_at=now - timedelta(days=5, hours=2),
+            has_batch_step=True,
+        ),
+        RawAccountingJob(
+            node_id="node-2",
+            job_id="9103",
+            local_username="alicex",
+            partition="cpu",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=0,
+            cpus_allocated=12,
+            timelimit_minutes=240,
+            elapsed_seconds=10800,  # 3h / 4h (75.0%)
+            total_cpu_seconds=97200.0,  # 75% CPU util
+            max_rss_gb=19.6,
+            submit_line="sbatch --partition=cpu --cpus-per-task=12 --time=04:00:00 scripts/build_shards.sh",
+            started_at=now - timedelta(days=3, hours=5),
+            ended_at=now - timedelta(days=3, hours=2),
+            has_batch_step=True,
+        ),
+        RawAccountingJob(
+            node_id="node-3",
+            job_id="9104",
+            local_username="alice",
+            partition="main",
+            qos="long",
+            state="COMPLETED",
+            gpu_count=1,
+            cpus_allocated=24,
+            timelimit_minutes=2880,
+            elapsed_seconds=64800,  # 18h / 48h (37.5%, not severe over-req)
+            total_cpu_seconds=870912.0,  # 56% CPU util
+            max_rss_gb=41.5,
+            submit_line="sbatch --qos=long --gpus=1 --time=2-00:00:00 scripts/pre_rollout_ablation.sh",
+            started_at=now - timedelta(days=11, hours=20),
+            ended_at=now - timedelta(days=11, hours=2),
+            has_batch_step=True,
+        ),
+        RawAccountingJob(
+            node_id="node-3",
+            job_id="9105",
+            local_username="alice",
+            partition="main",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=1,
+            cpus_allocated=24,
+            timelimit_minutes=4320,  # 72h
+            elapsed_seconds=1080,  # 18m (0.4% fill -> severe over-request for self-reflection)
+            total_cpu_seconds=9072.0,  # 35.0% CPU util (8.4 effective cores)
+            max_rss_gb=18.2,
+            submit_line="sbatch --gpus=1 --time=3-00:00:00 scripts/quick_probe.sh",
+            started_at=now - timedelta(days=10, hours=3),
+            ended_at=now - timedelta(days=10, hours=2, minutes=42),
+            has_batch_step=True,
+        ),
+        RawAccountingJob(
+            node_id="node-1",
+            job_id="9106",
+            local_username="alice_w1",
+            partition="main",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=1,
+            cpus_allocated=16,
+            timelimit_minutes=360,
+            elapsed_seconds=18000,  # 5h / 6h (83.3%)
+            total_cpu_seconds=178560.0,  # 62.0% CPU util
+            max_rss_gb=24.6,
+            submit_line="sbatch --gpus=1 --time=06:00:00 scripts/distill_epoch.sh",
+            started_at=now - timedelta(days=9, hours=7),
+            ended_at=now - timedelta(days=9, hours=2),
+            has_batch_step=True,
+        ),
+        # ---- Bob (RED): low GPU util (<20%) AND severe over-request rate (>=50%) ----
+        RawAccountingJob(
+            node_id="node-3",
+            job_id="9201",
+            local_username="bob",
+            partition="main",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=2,
+            cpus_allocated=32,
+            timelimit_minutes=4320,  # 72h
+            elapsed_seconds=1080,  # 18m (0.4% fill -> severe over-request)
+            total_cpu_seconds=3456.0,  # 10% CPU util
+            max_rss_gb=11.4,
+            submit_line="sbatch --gpus=2 --time=3-00:00:00 --wrap='python debug_loader.py --epochs 1'",
+            started_at=now - timedelta(days=1, hours=6),
+            ended_at=now - timedelta(days=1, hours=5, minutes=42),
+            has_batch_step=True,
+        ),
+        RawAccountingJob(
+            node_id="node-2",
+            job_id="9202",
+            local_username="bob_lab",
+            partition="main",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=1,
+            cpus_allocated=8,
+            timelimit_minutes=2880,  # 48h
+            elapsed_seconds=1800,  # 30m (1.0% fill -> severe over-request)
+            total_cpu_seconds=2160.0,  # 15% CPU util
+            max_rss_gb=6.8,
+            submit_line="sbatch --gpus=1 --time=2-00:00:00 --wrap='sleep 1800'",
+            started_at=now - timedelta(days=3, hours=9),
+            ended_at=now - timedelta(days=3, hours=8, minutes=30),
+            has_batch_step=True,
+        ),
+        RawAccountingJob(
+            node_id="node-1",
+            job_id="9203",
+            local_username="bob",
+            partition="main",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=1,
+            cpus_allocated=16,
+            timelimit_minutes=4320,  # 72h
+            elapsed_seconds=3600,  # 60m (1.4% fill -> severe over-request)
+            total_cpu_seconds=11520.0,  # 20% CPU util
+            max_rss_gb=9.2,
+            submit_line="sbatch --gpus=1 --time=3-00:00:00 experiments/quick_smoke.sh",
+            started_at=now - timedelta(days=4, hours=4),
+            ended_at=now - timedelta(days=4, hours=3),
+            has_batch_step=True,
+        ),
+        RawAccountingJob(
+            node_id="node-1",
+            job_id="9204",
+            local_username="bob",
+            partition="cpu",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=0,
+            cpus_allocated=8,
+            timelimit_minutes=240,
+            elapsed_seconds=7200,  # 2h / 4h (50%)
+            total_cpu_seconds=17280.0,  # 30% CPU util
+            max_rss_gb=4.5,
+            submit_line="sbatch --partition=cpu --cpus-per-task=8 --time=04:00:00 scripts/prep.sh",
+            started_at=now - timedelta(days=6, hours=3),
+            ended_at=now - timedelta(days=6, hours=1),
+            has_batch_step=True,
+        ),
+        # ---- Carol (AMBER): watch GPU util (20-50%) + 1/3 severe over-request (33.3%) ----
+        RawAccountingJob(
+            node_id="node-3",
+            job_id="9301",
+            local_username="carol_c",
+            partition="main",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=1,
+            cpus_allocated=24,
+            timelimit_minutes=4320,  # 72h
+            elapsed_seconds=10800,  # 3h (4.2% fill -> severe over-request)
+            total_cpu_seconds=116640.0,  # 45% CPU util
+            max_rss_gb=31.0,
+            submit_line="sbatch --gpus=1 --time=3-00:00:00 scripts/sweep_lr.sh",
+            started_at=now - timedelta(days=2, hours=15),
+            ended_at=now - timedelta(days=2, hours=12),
+            has_batch_step=True,
+        ),
+        RawAccountingJob(
+            node_id="node-2",
+            job_id="9302",
+            local_username="carol",
+            partition="main",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=1,
+            cpus_allocated=10,
+            timelimit_minutes=720,
+            elapsed_seconds=21600,  # 6h / 12h (50.0%)
+            total_cpu_seconds=97200.0,  # 45% CPU util
+            max_rss_gb=22.5,
+            submit_line="sbatch --gpus=1 --time=12:00:00 scripts/finetune_lora.sh",
+            started_at=now - timedelta(days=4, hours=10),
+            ended_at=now - timedelta(days=4, hours=4),
+            has_batch_step=True,
+        ),
+        RawAccountingJob(
+            node_id="node-1",
+            job_id="9303",
+            local_username="carol",
+            partition="main",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=1,
+            cpus_allocated=16,
+            timelimit_minutes=480,
+            elapsed_seconds=14400,  # 4h / 8h (50.0%, pre-rollout: no job_gpu_metrics)
+            total_cpu_seconds=110592.0,  # 48% CPU util
+            max_rss_gb=18.0,
+            submit_line="sbatch --gpus=1 --time=08:00:00 scripts/legacy_eval.sh",
+            started_at=now - timedelta(days=12, hours=6),
+            ended_at=now - timedelta(days=12, hours=2),
+            has_batch_step=True,
+        ),
+        # ---- Dave (GRAY): < 3 qualifying batch jobs (insufficient_sample) ----
+        RawAccountingJob(
+            node_id="node-3",
+            job_id="9401",
+            local_username="dave",
+            partition="main",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=1,
+            cpus_allocated=16,
+            timelimit_minutes=360,
+            elapsed_seconds=10800,  # 3h / 6h (50.0%)
+            total_cpu_seconds=95040.0,  # 55% CPU util
+            max_rss_gb=16.0,
+            submit_line="sbatch --gpus=1 --time=06:00:00 scripts/baseline.sh",
+            started_at=now - timedelta(days=1, hours=10),
+            ended_at=now - timedelta(days=1, hours=7),
+            has_batch_step=True,
+        ),
+        RawAccountingJob(
+            node_id="node-3",
+            job_id="9402",
+            local_username="dave",
+            partition="cpu",
+            qos="normal",
+            state="COMPLETED",
+            gpu_count=0,
+            cpus_allocated=8,
+            timelimit_minutes=120,
+            elapsed_seconds=3600,  # 1h / 2h (50.0%)
+            total_cpu_seconds=17280.0,  # 60% CPU util
+            max_rss_gb=5.2,
+            submit_line="sbatch --partition=cpu --cpus-per-task=8 --time=02:00:00 scripts/tokenize.sh",
+            started_at=now - timedelta(days=2, hours=4),
+            ended_at=now - timedelta(days=2, hours=3),
+            has_batch_step=True,
+        ),
+        # ---- Excluded interactive lease & dev srun (must never appear in metrics) ----
+        RawAccountingJob(
+            node_id="node-2",
+            job_id="9501",
+            local_username="bob_lab",
+            partition="main",
+            qos="normal",
+            state="COMPLETED",
+            job_name="labrack-interactive",
+            comment="labrack:lease:lease-demo-1",
+            gpu_count=1,
+            cpus_allocated=8,
+            timelimit_minutes=120,
+            elapsed_seconds=3600,
+            submit_line="sbatch --comment=labrack:lease:lease-demo-1",
+            started_at=now - timedelta(days=1, hours=3),
+            ended_at=now - timedelta(days=1, hours=2),
+            is_interactive=True,
+        ),
+        RawAccountingJob(
+            node_id="node-1",
+            job_id="9502",
+            local_username="alice_w1",
+            partition="main",
+            qos="dev",
+            state="COMPLETED",
+            gpu_count=1,
+            cpus_allocated=8,
+            timelimit_minutes=120,
+            elapsed_seconds=900,
+            submit_line="srun --qos=dev --gpus=1 --pty bash",
+            started_at=now - timedelta(days=1, hours=2),
+            ended_at=now - timedelta(days=1, hours=1, minutes=45),
+            is_interactive=True,
+        ),
+    ]
+    for acct in demo_acct_jobs:
+        slurm.add_accounting_job(acct)
+
+    # Seed job_gpu_metrics (intentionally omitting 9104 & 9303 to demonstrate pre-rollout null)
+    demo_gpu_metrics = [
+        JobGpuMetricsRecord(
+            node_id="node-3",
+            job_id="9101",
+            sample_count=120,
+            active_samples=114,
+            util_sum=10560.0,  # 88.0%
+            vram_sum_gb=7812.0,  # 65.1 / 86.0 GB (75.7%)
+            vram_total_gb=86.0,
+            power_sum_watts=57600.0,
+            first_seen_at=now - timedelta(days=2, hours=12),
+            last_seen_at=now - timedelta(days=2, hours=2),
+        ),
+        JobGpuMetricsRecord(
+            node_id="node-1",
+            job_id="9102",
+            sample_count=80,
+            active_samples=72,
+            util_sum=6400.0,  # 80.0%
+            vram_sum_gb=1440.0,  # 18.0 / 24.0 GB (75.0%)
+            vram_total_gb=24.0,
+            power_sum_watts=28000.0,
+            first_seen_at=now - timedelta(days=5, hours=8),
+            last_seen_at=now - timedelta(days=5, hours=2),
+        ),
+        JobGpuMetricsRecord(
+            node_id="node-3",
+            job_id="9105",
+            sample_count=20,
+            active_samples=17,
+            util_sum=1530.0,  # 76.5%
+            vram_sum_gb=912.0,  # 45.6 / 86.0 GB (53.0%)
+            vram_total_gb=86.0,
+            power_sum_watts=8400.0,
+            first_seen_at=now - timedelta(days=10, hours=3),
+            last_seen_at=now - timedelta(days=10, hours=2, minutes=42),
+        ),
+        JobGpuMetricsRecord(
+            node_id="node-1",
+            job_id="9106",
+            sample_count=60,
+            active_samples=54,
+            util_sum=5040.0,  # 84.0%
+            vram_sum_gb=1152.0,  # 19.2 / 24.0 GB (80.0%)
+            vram_total_gb=24.0,
+            power_sum_watts=22800.0,
+            first_seen_at=now - timedelta(days=9, hours=7),
+            last_seen_at=now - timedelta(days=9, hours=2),
+        ),
+        JobGpuMetricsRecord(
+            node_id="node-3",
+            job_id="9201",
+            sample_count=20,
+            active_samples=4,
+            util_sum=280.0,  # 14.0%
+            vram_sum_gb=240.0,  # 12.0 / 86.0 GB
+            vram_total_gb=86.0,
+            power_sum_watts=1600.0,
+            first_seen_at=now - timedelta(days=1, hours=6),
+            last_seen_at=now - timedelta(days=1, hours=5, minutes=42),
+        ),
+        JobGpuMetricsRecord(
+            node_id="node-2",
+            job_id="9202",
+            sample_count=30,
+            active_samples=1,
+            util_sum=60.0,  # 2.0% (sleep)
+            vram_sum_gb=15.0,  # 0.5 / 48.0 GB
+            vram_total_gb=48.0,
+            power_sum_watts=900.0,
+            first_seen_at=now - timedelta(days=3, hours=9),
+            last_seen_at=now - timedelta(days=3, hours=8, minutes=30),
+        ),
+        JobGpuMetricsRecord(
+            node_id="node-1",
+            job_id="9203",
+            sample_count=40,
+            active_samples=12,
+            util_sum=680.0,  # 17.0%
+            vram_sum_gb=320.0,  # 8.0 / 24.0 GB
+            vram_total_gb=24.0,
+            power_sum_watts=4800.0,
+            first_seen_at=now - timedelta(days=4, hours=4),
+            last_seen_at=now - timedelta(days=4, hours=3),
+        ),
+        JobGpuMetricsRecord(
+            node_id="node-3",
+            job_id="9301",
+            sample_count=60,
+            active_samples=33,
+            util_sum=2160.0,  # 36.0% (watch)
+            vram_sum_gb=2460.0,  # 41.0 / 86.0 GB
+            vram_total_gb=86.0,
+            power_sum_watts=16800.0,
+            first_seen_at=now - timedelta(days=2, hours=15),
+            last_seen_at=now - timedelta(days=2, hours=12),
+        ),
+        JobGpuMetricsRecord(
+            node_id="node-2",
+            job_id="9302",
+            sample_count=80,
+            active_samples=48,
+            util_sum=3360.0,  # 42.0% (watch)
+            vram_sum_gb=2080.0,  # 26.0 / 48.0 GB
+            vram_total_gb=48.0,
+            power_sum_watts=15200.0,
+            first_seen_at=now - timedelta(days=4, hours=10),
+            last_seen_at=now - timedelta(days=4, hours=4),
+        ),
+        JobGpuMetricsRecord(
+            node_id="node-3",
+            job_id="9401",
+            sample_count=50,
+            active_samples=44,
+            util_sum=3900.0,  # 78.0%
+            vram_sum_gb=2850.0,  # 57.0 / 86.0 GB
+            vram_total_gb=86.0,
+            power_sum_watts=21000.0,
+            first_seen_at=now - timedelta(days=1, hours=10),
+            last_seen_at=now - timedelta(days=1, hours=7),
+        ),
+    ]
+    for rec in demo_gpu_metrics:
+        store.upsert_job_gpu_metrics(rec)
+
+    # Mirror Alice & Bob completed runs into FakeSlurmAdapter.completed_jobs so
+    # GET /api/v1/my/history showcases normal GPU, severe over-request GPU, CPU-only,
+    # pre-rollout null GPU, and interactive sessions in --demo mode.
+    demo_completed_jobs = [
+        RawSlurmJob(
+            job_id="9101",
+            node_id="node-3",
+            local_username="alice",
+            partition="main",
+            qos="normal",
+            raw_state="COMPLETED",
+            gpu_count=2,
+            cpus=32,
+            mem_gb=92.0,
+            walltime_limit_minutes=720,
+            elapsed_minutes=600,
+            submitted_at=now - timedelta(days=2, hours=12, minutes=5),
+            started_at=now - timedelta(days=2, hours=12),
+            work_dir="/home/alice/vit_large",
+            script_path="/home/alice/vit_large/scripts/train_vit_large.sh",
+            command="bash scripts/train_vit_large.sh",
+        ),
+        RawSlurmJob(
+            job_id="9102",
+            node_id="node-1",
+            local_username="alice_w1",
+            partition="main",
+            qos="normal",
+            raw_state="COMPLETED",
+            gpu_count=1,
+            cpus=16,
+            mem_gb=160.0,
+            walltime_limit_minutes=480,
+            elapsed_minutes=360,
+            submitted_at=now - timedelta(days=5, hours=8, minutes=3),
+            started_at=now - timedelta(days=5, hours=8),
+            work_dir="/home/alice_w1/evals",
+            script_path="/home/alice_w1/evals/scripts/eval_checkpoint.sh",
+            command="bash scripts/eval_checkpoint.sh",
+        ),
+        RawSlurmJob(
+            job_id="9103",
+            node_id="node-2",
+            local_username="alicex",
+            partition="cpu",
+            qos="normal",
+            raw_state="COMPLETED",
+            gpu_count=0,
+            cpus=12,
+            mem_gb=48.0,
+            walltime_limit_minutes=240,
+            elapsed_minutes=180,
+            submitted_at=now - timedelta(days=3, hours=5, minutes=2),
+            started_at=now - timedelta(days=3, hours=5),
+            work_dir="/home/alicex/data",
+            script_path="/home/alicex/data/scripts/build_shards.sh",
+            command="bash scripts/build_shards.sh",
+        ),
+        RawSlurmJob(
+            job_id="9104",
+            node_id="node-3",
+            local_username="alice",
+            partition="main",
+            qos="long",
+            raw_state="COMPLETED",
+            gpu_count=1,
+            cpus=24,
+            mem_gb=46.0,
+            walltime_limit_minutes=2880,
+            elapsed_minutes=1080,
+            submitted_at=now - timedelta(days=11, hours=20, minutes=10),
+            started_at=now - timedelta(days=11, hours=20),
+            work_dir="/home/alice/ablation",
+            script_path="/home/alice/ablation/scripts/pre_rollout_ablation.sh",
+            command="bash scripts/pre_rollout_ablation.sh",
+        ),
+        RawSlurmJob(
+            job_id="9105",
+            node_id="node-3",
+            local_username="alice",
+            partition="main",
+            qos="normal",
+            raw_state="COMPLETED",
+            gpu_count=1,
+            cpus=24,
+            mem_gb=46.0,
+            walltime_limit_minutes=4320,
+            elapsed_minutes=18,
+            submitted_at=now - timedelta(days=10, hours=3, minutes=5),
+            started_at=now - timedelta(days=10, hours=3),
+            work_dir="/home/alice/exp",
+            script_path="/home/alice/exp/scripts/quick_probe.sh",
+            command="bash scripts/quick_probe.sh",
+        ),
+        RawSlurmJob(
+            job_id="9106",
+            node_id="node-1",
+            local_username="alice_w1",
+            partition="main",
+            qos="normal",
+            raw_state="COMPLETED",
+            gpu_count=1,
+            cpus=16,
+            mem_gb=160.0,
+            walltime_limit_minutes=360,
+            elapsed_minutes=300,
+            submitted_at=now - timedelta(days=9, hours=7, minutes=2),
+            started_at=now - timedelta(days=9, hours=7),
+            work_dir="/home/alice_w1/distill",
+            script_path="/home/alice_w1/distill/scripts/distill_epoch.sh",
+            command="bash scripts/distill_epoch.sh",
+        ),
+        RawSlurmJob(
+            job_id="9502",
+            node_id="node-1",
+            local_username="alice_w1",
+            partition="main",
+            qos="dev",
+            raw_state="COMPLETED",
+            gpu_count=1,
+            cpus=8,
+            mem_gb=64.0,
+            walltime_limit_minutes=120,
+            elapsed_minutes=15,
+            submitted_at=now - timedelta(days=1, hours=2, minutes=1),
+            started_at=now - timedelta(days=1, hours=2),
+            work_dir="/home/alice_w1/debug",
+            command="srun --qos=dev --gpus=1 --pty bash",
+        ),
+        RawSlurmJob(
+            job_id="9201",
+            node_id="node-3",
+            local_username="bob",
+            partition="main",
+            qos="normal",
+            raw_state="COMPLETED",
+            gpu_count=2,
+            cpus=32,
+            mem_gb=92.0,
+            walltime_limit_minutes=4320,
+            elapsed_minutes=18,
+            submitted_at=now - timedelta(days=1, hours=6, minutes=5),
+            started_at=now - timedelta(days=1, hours=6),
+            work_dir="/home/bob/loader",
+            command="python debug_loader.py --epochs 1",
+        ),
+        RawSlurmJob(
+            job_id="9202",
+            node_id="node-2",
+            local_username="bob_lab",
+            partition="main",
+            qos="normal",
+            raw_state="COMPLETED",
+            gpu_count=1,
+            cpus=8,
+            mem_gb=128.0,
+            walltime_limit_minutes=2880,
+            elapsed_minutes=30,
+            submitted_at=now - timedelta(days=3, hours=9, minutes=2),
+            started_at=now - timedelta(days=3, hours=9),
+            work_dir="/home/bob_lab/bench",
+            command="sleep 1800",
+        ),
+        RawSlurmJob(
+            job_id="9203",
+            node_id="node-1",
+            local_username="bob",
+            partition="main",
+            qos="normal",
+            raw_state="COMPLETED",
+            gpu_count=1,
+            cpus=16,
+            mem_gb=160.0,
+            walltime_limit_minutes=4320,
+            elapsed_minutes=60,
+            submitted_at=now - timedelta(days=4, hours=4, minutes=3),
+            started_at=now - timedelta(days=4, hours=4),
+            work_dir="/home/bob/experiments",
+            script_path="/home/bob/experiments/quick_smoke.sh",
+            command="bash experiments/quick_smoke.sh",
+        ),
+        RawSlurmJob(
+            job_id="9204",
+            node_id="node-1",
+            local_username="bob",
+            partition="cpu",
+            qos="normal",
+            raw_state="COMPLETED",
+            gpu_count=0,
+            cpus=8,
+            mem_gb=32.0,
+            walltime_limit_minutes=240,
+            elapsed_minutes=120,
+            submitted_at=now - timedelta(days=6, hours=3, minutes=2),
+            started_at=now - timedelta(days=6, hours=3),
+            work_dir="/home/bob/prep",
+            script_path="/home/bob/prep/scripts/prep.sh",
+            command="bash scripts/prep.sh",
+        ),
+        RawSlurmJob(
+            lease_id="lease-demo-1",
+            job_id="9501",
+            node_id="node-2",
+            local_username="bob_lab",
+            partition="main",
+            qos="normal",
+            raw_state="COMPLETED",
+            gpu_count=1,
+            cpus=8,
+            mem_gb=128.0,
+            walltime_limit_minutes=120,
+            elapsed_minutes=60,
+            submitted_at=now - timedelta(days=1, hours=3, minutes=1),
+            started_at=now - timedelta(days=1, hours=3),
+            work_dir="/home/bob_lab",
+            command="lab dev --gpus 1 --time 2h",
+        ),
+    ]
+    for completed in demo_completed_jobs:
+        slurm.add_completed_job(completed)
+
+
+def _seed_demo_maintenance_windows(
+    *,
+    slurm: FakeSlurmAdapter,
+    store: OperationalStore,
+    now: datetime,
+) -> None:
+    """Pre-seed 1 upcoming LabRack-managed MAINT window on node-3 for --demo."""
+    start_utc = (now + timedelta(days=2)).replace(minute=0, second=0, microsecond=0)
+    end_utc = start_utc + timedelta(minutes=120)
+    reservation_name = f"labrack_maint_node3_{start_utc.strftime('%Y%m%d%H%M')}"
+    reason = "C1/C2 Slurm cutover"
+    slurm.add_maintenance_window(
+        RawMaintenanceWindow(
+            reservation_name=reservation_name,
+            node_id="node-3",
+            start_time=start_utc,
+            end_time=end_utc,
+            duration_minutes=120,
+            state="INACTIVE",
+            flags=["MAINT", "IGNORE_JOBS"],
+            reason=reason,
+            is_labrack_managed=True,
+        )
+    )
+    store.append_audit_log(
+        audit_id="aud_demo_maint_node3",
+        actor_user_id="alice",
+        action="node_maintenance_create",
+        node_id="node-3",
+        target_id=reservation_name,
+        reason=reason,
+        details={
+            "reservation_name": reservation_name,
+            "start_time": start_utc.isoformat(),
+            "end_time": end_utc.isoformat(),
+            "duration_minutes": 120,
+            "flags": ["MAINT", "IGNORE_JOBS"],
+        },
+        created_at=now - timedelta(minutes=10),
     )
 
 

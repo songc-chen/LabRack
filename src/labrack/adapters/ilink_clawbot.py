@@ -16,7 +16,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 _SECRET_QUERY_RE = re.compile(
-    r"(?i)((?:corpsecret|access_token|bot_token|context_token|token|secret|apikey|api_key|password)=)([^&\s'\"\\)]+)"
+    r"(?i)((?:corpsecret|access_token|bot_token|context_token|qrcode|token|secret|apikey|api_key|password)=)([^&\s'\"\\)]+)"
 )
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([^\s'\"\\,;]+)")
 
@@ -236,7 +236,12 @@ class HttpILinkClawBotTransport(ILinkClawBotTransport):
     ) -> ILinkQrPollResult:
         url = f"{base_url.rstrip('/')}/ilink/bot/get_qrcode_status"
         try:
-            resp = await self._async_client.get(url, params={"qrcode": qrcode})
+            resp = await self._async_client.get(
+                url,
+                params={"qrcode": qrcode},
+                headers={"iLink-App-ClientVersion": "1"},
+                timeout=max(40.0, self._timeout),
+            )
             resp.raise_for_status()
             data = resp.json()
         except (httpx.HTTPError, ValueError) as exc:

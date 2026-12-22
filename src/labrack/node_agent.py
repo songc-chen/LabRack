@@ -58,6 +58,13 @@ _JOB_ID_RE_STR = r"^[0-9]+(?:_[0-9]+)?$"
 _USERNAME_RE_STR = r"^[a-z_][a-z0-9_.-]{0,31}$"
 _PARTITION_RE_STR = r"^[A-Za-z0-9_.-]{1,64}$"
 _DEPENDENCY_RE_STR = r"^after:[0-9]+(?:_[0-9]+)?$"
+_SACCT_START_RE_STR = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?)?$"
+_MAINT_RESERVATION_NAME_RE_STR = r"^labrack_maint_[A-Za-z0-9_-]{1,100}$"
+_MAINT_START_TIME_RE_STR = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$"
+SACCT_USAGE_FORMAT = (
+    "JobID,User,Partition,QOS,State,AllocTRES,AllocCPUS,Timelimit,"
+    "ElapsedRaw,TotalCPU,MaxRSS,JobName,Comment,Start,End,SubmitLine"
+)
 
 import re
 
@@ -65,6 +72,9 @@ JOB_ID_RE = re.compile(_JOB_ID_RE_STR)
 USERNAME_RE = re.compile(_USERNAME_RE_STR)
 PARTITION_RE = re.compile(_PARTITION_RE_STR)
 DEPENDENCY_RE = re.compile(_DEPENDENCY_RE_STR)
+SACCT_START_RE = re.compile(_SACCT_START_RE_STR)
+MAINT_RESERVATION_NAME_RE = re.compile(_MAINT_RESERVATION_NAME_RE_STR)
+MAINT_START_TIME_RE = re.compile(_MAINT_START_TIME_RE_STR)
 ALLOWED_QOS = {"dev", "normal", "long", "priority"}
 
 
@@ -122,6 +132,124 @@ def validate_dependency(dependency: str) -> str:
     if not DEPENDENCY_RE.match(cleaned):
         raise ValueError(f"Invalid Slurm dependency: {dependency!r}")
     return cleaned
+
+
+def validate_sacct_start_time(start_time: str) -> str:
+    if "\x00" in start_time:
+        raise ValueError("Invalid sacct start_time: null byte not allowed")
+    cleaned = start_time.strip()
+    if not SACCT_START_RE.match(cleaned):
+        raise ValueError(f"Invalid sacct start_time: {start_time!r}")
+    return cleaned
+
+
+def validate_maintenance_reservation_name(reservation_name: str) -> str:
+    if "\x00" in reservation_name:
+        raise ValueError("Invalid maintenance reservation_name: null byte not allowed")
+    cleaned = reservation_name.strip()
+    if not MAINT_RESERVATION_NAME_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid or non-LabRack maintenance reservation_name: {reservation_name!r}"
+        )
+    return cleaned
+
+
+def validate_maintenance_start_time(start_time: str) -> str:
+    if "\x00" in start_time:
+        raise ValueError("Invalid maintenance start_time: null byte not allowed")
+    cleaned = start_time.strip()
+    if not MAINT_START_TIME_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid maintenance start_time (expected YYYY-MM-DDTHH:MM:SS UTC): {start_time!r}"
+        )
+    try:
+        datetime.strptime(cleaned, "%Y-%m-%dT%H:%M:%S")
+    except ValueError as exc:
+        raise ValueError(f"Invalid maintenance start_time calendar value: {start_time!r}") from exc
+    return cleaned
+
+
+def validate_maintenance_duration_minutes(duration_minutes: int) -> int:
+    if isinstance(duration_minutes, bool) or not isinstance(duration_minutes, int):
+        raise ValueError("duration_minutes must be an integer")
+    if duration_minutes < 15 or duration_minutes > 10080:
+        raise ValueError("duration_minutes must be between 15 and 10080 (7 days)")
+    return duration_minutes
+
+
+def build_scontrol_list_reservations_argv(scontrol_bin: str) -> List[str]:
+    """Build the canonical UTC ``scontrol show reservation -o`` argv."""
+    return ["env", "TZ=UTC", scontrol_bin, "show", "reservation", "-o"]
+
+
+def build_scontrol_create_maintenance_argv(
+    scontrol_bin: str,
+    *,
+    reservation_name: str,
+    start_time: str,
+    duration_minutes: int,
+    slurm_node_name: str,
+) -> List[str]:
+    """Build the canonical UTC ``scontrol create reservation`` argv for LabRack MAINT windows."""
+    cleaned_name = validate_maintenance_reservation_name(reservation_name)
+    cleaned_start = validate_maintenance_start_time(start_time)
+    cleaned_duration = validate_maintenance_duration_minutes(duration_minutes)
+    cleaned_node = validate_partition(slurm_node_name)
+    return [
+        "env",
+        "TZ=UTC",
+        scontrol_bin,
+        "create",
+        "reservation",
+        f"ReservationName={cleaned_name}",
+        f"StartTime={cleaned_start}",
+        f"Duration={cleaned_duration}",
+        f"Nodes={cleaned_node}",
+        "Users=root",
+        "Flags=MAINT,IGNORE_JOBS",
+    ]
+
+
+def build_scontrol_delete_maintenance_argv(
+    scontrol_bin: str,
+    *,
+    reservation_name: str,
+) -> List[str]:
+    """Build the canonical ``scontrol delete reservation`` argv (strictly LabRack-managed)."""
+    cleaned_name = validate_maintenance_reservation_name(reservation_name)
+    return [
+        scontrol_bin,
+        "delete",
+        "reservation",
+        f"ReservationName={cleaned_name}",
+    ]
+
+
+def build_sacct_usage_argv(
+    sacct_bin: str,
+    *,
+    start_time: str,
+    local_username: Optional[str] = None,
+) -> List[str]:
+    """Build the canonical non-`-X` UTC ``sacct`` argv shared by Node Agent and local runner."""
+    cleaned_start = validate_sacct_start_time(start_time)
+    argv = [
+        "env",
+        "TZ=UTC",
+        sacct_bin,
+        "-P",
+        "-n",
+        "-S",
+        cleaned_start,
+        "-o",
+        SACCT_USAGE_FORMAT,
+    ]
+    if local_username is not None:
+        user = validate_username(local_username)
+        argv.extend(["-u", user])
+    else:
+        argv.append("-a")
+    return argv
 
 
 def validate_single_line_reason(reason: str, *, field_name: str = "reason") -> str:
@@ -542,6 +670,11 @@ class SacctQueryRequest(BaseModel):
     limit: int = Field(default=50, ge=1, le=500)
 
 
+class SacctUsageQueryRequest(BaseModel):
+    start_time: str = Field(min_length=10, max_length=32)
+    local_username: Optional[str] = None
+
+
 class ValidatePathRequest(BaseModel):
     local_username: str
     path: str
@@ -577,6 +710,17 @@ class DrainNodeRequest(BaseModel):
 
 class ResumeNodeRequest(BaseModel):
     slurm_node_name: Optional[str] = None
+
+
+class MaintenanceCreateAgentRequest(BaseModel):
+    reservation_name: str
+    start_time: str
+    duration_minutes: int = Field(ge=15, le=10080)
+    slurm_node_name: Optional[str] = None
+
+
+class MaintenanceDeleteAgentRequest(BaseModel):
+    reservation_name: str
 
 
 def create_node_agent_app(
@@ -815,6 +959,23 @@ def create_node_agent_app(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             argv.extend(["-u", user])
+        return run_argv(argv)
+
+    @app.post(
+        "/slurm/sacct-usage",
+        response_model=CommandResultResponse,
+        dependencies=[Depends(require_agent_bearer)],
+    )
+    def slurm_sacct_usage(req: SacctUsageQueryRequest) -> CommandResultResponse:
+        """Read-only non-`-X` UTC sacct query returning parent + step rows for accurate TotalCPU/MaxRSS."""
+        try:
+            argv = build_sacct_usage_argv(
+                bin_path("sacct"),
+                start_time=req.start_time,
+                local_username=req.local_username,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return run_argv(argv)
 
     @app.post(
@@ -1057,6 +1218,66 @@ def create_node_agent_app(
             ]
         )
 
+    @app.post(
+        "/slurm/node/maintenance/list",
+        response_model=CommandResultResponse,
+        dependencies=[Depends(require_agent_bearer)],
+    )
+    def slurm_list_maintenance_windows() -> CommandResultResponse:
+        return run_argv(build_scontrol_list_reservations_argv(bin_path("scontrol")))
+
+    @app.post(
+        "/slurm/node/maintenance/create",
+        response_model=CommandResultResponse,
+        dependencies=[Depends(require_agent_bearer)],
+    )
+    def slurm_create_maintenance_window(
+        req: MaintenanceCreateAgentRequest,
+    ) -> CommandResultResponse:
+        try:
+            slurm_node = (
+                validate_partition(req.slurm_node_name)
+                if req.slurm_node_name
+                else node_id
+            )
+            argv = build_scontrol_create_maintenance_argv(
+                bin_path("scontrol"),
+                reservation_name=req.reservation_name,
+                start_time=req.start_time,
+                duration_minutes=req.duration_minutes,
+                slurm_node_name=slurm_node,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return run_argv(argv)
+
+    @app.post(
+        "/slurm/node/maintenance/delete",
+        response_model=CommandResultResponse,
+        dependencies=[Depends(require_agent_bearer)],
+    )
+    def slurm_delete_maintenance_window(
+        req: MaintenanceDeleteAgentRequest,
+    ) -> CommandResultResponse:
+        cleaned = req.reservation_name.strip()
+        if "\x00" in req.reservation_name:
+            raise HTTPException(
+                status_code=400, detail="reservation_name must not contain null bytes"
+            )
+        if not cleaned.startswith("labrack_maint_"):
+            raise HTTPException(
+                status_code=403,
+                detail="Refusing to delete non-LabRack Slurm reservation.",
+            )
+        try:
+            argv = build_scontrol_delete_maintenance_argv(
+                bin_path("scontrol"),
+                reservation_name=cleaned,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return run_argv(argv)
+
     return app
 
 
@@ -1090,6 +1311,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--socket-path",
         default=None,
         help="Override Unix SO_PEERCRED socket path (fallback: LABRACK_PEERCRED_SOCKET or LABGPU_PEERCRED_SOCKET)",
+    )
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Validate fleet config and node secrets, then exit without starting the agent",
     )
     args = parser.parse_args(argv)
 
@@ -1143,6 +1369,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             port = 8420
     if port < 1 or port > 65535:
         parser.error(f"Invalid HTTP bind port: {port}")
+
+    if args.check_config:
+        config = load_config(config_path)
+        resolve_node_agent_secrets(config, node_id)
+        return 0
 
     configure_logging()
     config = load_config(config_path)

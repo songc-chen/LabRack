@@ -197,12 +197,23 @@ class NotificationService:
 
         if self._wechat_push_hook is not None:
             try:
-                self._wechat_push_hook(
-                    canonical_recipient,
-                    title=title,
-                    body=body,
-                    deep_link=deep_link,
-                )
+                try:
+                    self._wechat_push_hook(
+                        canonical_recipient,
+                        title=title,
+                        body=body,
+                        deep_link=deep_link,
+                        category=category,
+                        action_payload=payload,
+                        message_id=message_id,
+                    )
+                except TypeError:
+                    self._wechat_push_hook(
+                        canonical_recipient,
+                        title=title,
+                        body=body,
+                        deep_link=deep_link,
+                    )
             except Exception as exc:  # noqa: BLE001 - silent degradation by contract
                 logger.warning(
                     "WeChat ClawBot push hook degraded silently for user=%s: %s",

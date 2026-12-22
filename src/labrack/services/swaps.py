@@ -1678,9 +1678,9 @@ class SwapService:
             )
 
         blocker_message: Optional[str] = None
-        if source == "web" and not self._config.policy.allow_web_submit:
+        if source in {"web", "agent"} and not self._config.policy.allow_web_submit:
             blocker_message = (
-                "Web job submission is disabled by policy (allow_web_submit=False). "
+                "Web and Agent job submission is disabled by policy (allow_web_submit=False). "
                 "Use `labrack swap --respond` from the CLI to yield and re-queue."
             )
 
@@ -2205,9 +2205,9 @@ class SwapService:
                 "Explicit checkpoint confirmation (checkpoint_confirmed=true) is required "
                 "before yielding and re-queueing a running job."
             )
-        if source == "web" and not self._config.policy.allow_web_submit:
+        if source in {"web", "agent"} and not self._config.policy.allow_web_submit:
             raise SwapForbiddenError(
-                "Web job submission is disabled by policy (allow_web_submit=False). "
+                "Web and Agent job submission is disabled by policy (allow_web_submit=False). "
                 "Use `labrack swap --respond` from the CLI to yield and re-queue."
             )
 

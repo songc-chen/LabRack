@@ -1,20 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  CalendarClock,
   Check,
+  ChevronDown,
   Clock,
+  History,
+  Lock,
   PauseCircle,
   PlayCircle,
   RefreshCw,
   ScrollText,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
 import {
   approveAdminRequest,
+  createNodeMaintenance,
   declineAdminRequest,
+  deleteNodeMaintenance,
   drainNode,
   emergencyTerminateJob,
   fetchAdminInbox,
@@ -22,11 +29,24 @@ import {
   resumeNode,
   type AdminDrainPreview,
   type AdminInboxResponse,
+  type AdminMaintenanceCreateRequest,
+  type AdminMaintenanceWindowView,
   type AdminRequestView,
   type AuditLogEntryView,
+  type LeaseReviewHistory,
 } from "@/api/adminClient";
-import { PairingCard } from "@/components/PairingCard";
+import {
+  CancelMaintenanceDialog,
+  formatMaintenanceRange,
+  ScheduleMaintenanceModal,
+} from "@/components/AdminMaintenanceModals";
+import {
+  AdminUsageOverview,
+  formatFullDateTime,
+  formatUsageMinutes,
+} from "@/components/AdminUsageOverview";
 import { LeasePanel } from "@/components/LeasePanel";
+import { PairingCard } from "@/components/PairingCard";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -38,7 +58,8 @@ import {
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
 import { Pill, type PillTone } from "@/components/ui/pill";
-import type { Dictionary } from "@/i18n/dictionary";
+import { SimpleTooltip } from "@/components/ui/tooltip";
+import { getDictionary, type Dictionary } from "@/i18n/dictionary";
 import { cn } from "@/lib/utils";
 import type { PublicJobView } from "@/types/api";
 
@@ -51,19 +72,12 @@ export interface AdminPageProps {
 }
 
 interface LocalCopy {
-  title: string;
-  subtitle: string;
   restrictedMsg: string;
-  refresh: string;
   loading: string;
-  inboxTitle: string;
-  pendingCount: (n: number) => string;
-  emptyInbox: string;
   notePlaceholder: string;
   btnApprove: string;
   btnDecline: string;
   working: string;
-  drainSectionTitle: string;
   runningJobsCount: (n: number) => string;
   drainReady: string;
   drainEta: (mins: number) => string;
@@ -78,34 +92,20 @@ interface LocalCopy {
   terminateConfirmLabel: string;
   terminateSubmit: string;
   cancel: string;
-  auditTitle: string;
-  auditEmpty: string;
-  colTime: string;
-  colActor: string;
-  colAction: string;
-  colTarget: string;
-  colReason: string;
+  closedStatus: string;
   kindLabels: Record<AdminRequestView["kind"], string>;
   statusLabels: Record<AdminRequestView["status"], string>;
 }
 
 const COPY_EN: LocalCopy = {
-  title: "Admin Workspace",
-  subtitle:
-    "Review Interactive Leases, priority, and walltime requests with live Drain Previews, gently drain nodes without killing jobs, and audit emergency actions.",
   restrictedMsg:
     "Administrator allowlist privileges are required to access this workspace.",
-  refresh: "Refresh",
   loading: "Loading admin workspace…",
-  inboxTitle: "Other approval requests",
-  pendingCount: (n) => `${n} pending`,
-  emptyInbox: "No priority or walltime requests yet.",
   notePlaceholder: "Optional review note…",
   btnApprove: "Approve",
   btnDecline: "Decline",
   working: "Working…",
-  drainSectionTitle: "Live Drain Preview & Node Controls",
-  runningJobsCount: (n) => (n === 1 ? "1 running job" : `${n} running jobs`),
+  runningJobsCount: (n) => (n === 1 ? "1 running" : `${n} running`),
   drainReady: "Clear now (0m drain)",
   drainEta: (mins) => `Est. drain window ~${mins}m`,
   drainReasonPlaceholder: "Maintenance or drain reason (required)…",
@@ -121,13 +121,7 @@ const COPY_EN: LocalCopy = {
     "I confirm immediate termination and 1-to-1 owner notification.",
   terminateSubmit: "Terminate Job",
   cancel: "Cancel",
-  auditTitle: "Immutable Audit Log",
-  auditEmpty: "No audit events recorded yet.",
-  colTime: "Time",
-  colActor: "Actor",
-  colAction: "Action",
-  colTarget: "Node / Target",
-  colReason: "Reason",
+  closedStatus: "Closed",
   kindLabels: {
     priority: "Priority QOS",
     walltime: "Extended Walltime",
@@ -142,21 +136,13 @@ const COPY_EN: LocalCopy = {
 };
 
 const COPY_ZH: LocalCopy = {
-  title: "管理员工作台",
-  subtitle:
-    "结合实时节点排空预览审批交互式租期、高优与延长时长申请，温和排水不强杀运行任务，并全程留存不可变审计日志。",
   restrictedMsg: "仅管理员白名单成员可访问此工作台。",
-  refresh: "刷新",
   loading: "正在加载管理员工作台…",
-  inboxTitle: "其他审批申请",
-  pendingCount: (n) => `${n} 条待审批`,
-  emptyInbox: "暂无高优或延长时长申请。",
   notePlaceholder: "可选审批备注…",
   btnApprove: "批准",
   btnDecline: "拒绝",
   working: "处理中…",
-  drainSectionTitle: "实时节点排水预览与控制",
-  runningJobsCount: (n) => `${n} 个运行中任务`,
+  runningJobsCount: (n) => `${n} 运行中`,
   drainReady: "当前空闲（预计 0 分钟排空）",
   drainEta: (mins) => `预计排空窗口约 ${mins} 分钟`,
   drainReasonPlaceholder: "填写维护或排水原因（必填）…",
@@ -171,13 +157,7 @@ const COPY_ZH: LocalCopy = {
   terminateConfirmLabel: "我确认立即终止该任务并向归属人发送一对一通知。",
   terminateSubmit: "确认终止",
   cancel: "取消",
-  auditTitle: "不可变审计日志",
-  auditEmpty: "暂无审计记录。",
-  colTime: "时间",
-  colActor: "操作人",
-  colAction: "动作",
-  colTarget: "节点 / 目标",
-  colReason: "原因",
+  closedStatus: "已关闭",
   kindLabels: {
     priority: "高优 QOS",
     walltime: "延长时长",
@@ -190,18 +170,6 @@ const COPY_ZH: LocalCopy = {
     cancelled: "已取消",
   },
 };
-
-function formatDateTime(iso: string | null): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
 
 function statusPillTone(status: AdminRequestView["status"]): PillTone {
   switch (status) {
@@ -216,6 +184,94 @@ function statusPillTone(status: AdminRequestView["status"]): PillTone {
   }
 }
 
+interface UnifiedHistoryItem {
+  key: string;
+  sortTs: number;
+  kindLabel: string;
+  kindTone: PillTone;
+  statusLabel: string;
+  statusTone: PillTone;
+  nodeId: string;
+  jobId: string | null;
+  reservationName: string | null;
+  actor: string;
+  spec: string;
+  note: string | null;
+  timeIso: string;
+}
+
+function buildRequestSpec(req: AdminRequestView, lang: "en" | "zh"): string {
+  if (req.kind === "reservation") {
+    const resPart = req.whole_node
+      ? lang === "zh"
+        ? `整机 (${req.gpu_count} GPU)`
+        : `Whole node (${req.gpu_count} GPU)`
+      : `${req.gpu_count ?? 1} GPU`;
+    const parts = [resPart, `${req.duration_hours ?? 0}h`];
+    if (req.collaborators.length > 0) parts.push(req.collaborators.join(", "));
+    if (req.start_time) {
+      parts.push(
+        `${lang === "zh" ? "开始于" : "starts"} ${formatFullDateTime(req.start_time)}`,
+      );
+    }
+    return parts.join(" · ");
+  }
+  const parts: string[] = [];
+  if (req.kind === "priority") parts.push("QOS → priority");
+  if (req.requested_walltime_minutes != null) {
+    parts.push(
+      `${lang === "zh" ? "总时限" : "TimeLimit"} → ${formatUsageMinutes(req.requested_walltime_minutes)}`,
+    );
+  }
+  return parts.length > 0 ? parts.join(" · ") : "—";
+}
+
+function buildLeaseHistoryItem(
+  row: LeaseReviewHistory,
+  dict: Dictionary,
+  copy: LocalCopy,
+): UnifiedHistoryItem {
+  const isExt = row.review_kind === "extension";
+  const resText =
+    row.gpu_count > 0
+      ? `${row.gpu_count} GPU`
+      : dict.adminWorkspaceCpuOnlyCores(row.cpus);
+  const verb = isExt
+    ? dict.adminWorkspaceLeaseExtendVerb
+    : dict.adminWorkspaceLeaseRequestVerb;
+  const dur = formatUsageMinutes(row.minutes);
+  const outcomeTone: PillTone =
+    row.outcome === "approve"
+      ? "green"
+      : row.outcome === "deny"
+        ? "red"
+        : "gray";
+  const outcomeLabel =
+    row.outcome === "approve"
+      ? copy.statusLabels.approved
+      : row.outcome === "deny"
+        ? copy.statusLabels.declined
+        : copy.closedStatus;
+
+  return {
+    key: `lease:${row.review_id}`,
+    sortTs: Date.parse(row.requested_at) || 0,
+    kindLabel: isExt
+      ? dict.adminWorkspaceLeaseExtKind
+      : dict.adminWorkspaceLeaseKind,
+    kindTone: "teal",
+    statusLabel: outcomeLabel,
+    statusTone: outcomeTone,
+    nodeId: row.node_id,
+    jobId: null,
+    reservationName: null,
+    actor: row.owner_id,
+    spec: `${resText} · ${verb} ${dur}`,
+    note: null,
+    timeIso: row.requested_at,
+  };
+}
+
 export function AdminPage({
   dict,
   isAuthenticated = false,
@@ -225,21 +281,41 @@ export function AdminPage({
 }: AdminPageProps) {
   const lang: "en" | "zh" =
     language ?? (dict?.navAdmin === "管理员" ? "zh" : "en");
+  const resolvedDict = useMemo(
+    () => dict ?? getDictionary(lang),
+    [dict, lang],
+  );
   const copy = useMemo(() => (lang === "zh" ? COPY_ZH : COPY_EN), [lang]);
 
   const [requests, setRequests] = useState<AdminRequestView[]>([]);
   const [inbox, setInbox] = useState<AdminInboxResponse | null>(null);
-  const pendingCount = inbox?.pending_count ?? 0;
   const generation = useRef(0);
   const [drainPreviews, setDrainPreviews] = useState<AdminDrainPreview[]>([]);
   const [auditEntries, setAuditEntries] = useState<AuditLogEntryView[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [usageRefreshVersion, setUsageRefreshVersion] = useState<number>(0);
 
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [drainReasons, setDrainReasons] = useState<Record<string, string>>({});
+  const [drainOpenNodeId, setDrainOpenNodeId] = useState<string | null>(null);
+  const [expandedNodeJobs, setExpandedNodeJobs] = useState<
+    Record<string, boolean>
+  >({});
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  const [scheduleTarget, setScheduleTarget] = useState<AdminDrainPreview | null>(
+    null,
+  );
+  const [scheduleSubmitting, setScheduleSubmitting] = useState<boolean>(false);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+
+  const [cancelMaintTarget, setCancelMaintTarget] =
+    useState<AdminMaintenanceWindowView | null>(null);
+  const [cancelMaintSubmitting, setCancelMaintSubmitting] =
+    useState<boolean>(false);
+  const [cancelMaintError, setCancelMaintError] = useState<string | null>(null);
 
   const [terminateTarget, setTerminateTarget] = useState<{
     nodeId: string;
@@ -248,6 +324,10 @@ export function AdminPage({
   const [terminateReason, setTerminateReason] = useState<string>("");
   const [terminateConfirm, setTerminateConfirm] = useState<boolean>(false);
   const [terminating, setTerminating] = useState<boolean>(false);
+
+  const [historyOpen, setHistoryOpen] = useState<boolean>(false);
+  const [nodesOpen, setNodesOpen] = useState<boolean>(false);
+  const [auditOpen, setAuditOpen] = useState<boolean>(false);
 
   const loadWorkspace = useCallback(
     async (signal?: AbortSignal) => {
@@ -291,7 +371,17 @@ export function AdminPage({
   }, [isAuthenticated, isAdmin, loadWorkspace]);
 
   useEffect(() => {
-    if (!isAuthenticated || !isAdmin || loading || busyId || terminating) return;
+    if (
+      !isAuthenticated ||
+      !isAdmin ||
+      loading ||
+      busyId ||
+      terminating ||
+      scheduleTarget ||
+      cancelMaintTarget
+    ) {
+      return;
+    }
     const controller = new AbortController();
     let polling = false;
     const timer = window.setInterval(async () => {
@@ -310,16 +400,71 @@ export function AdminPage({
         polling = false;
       }
     }, 10000);
-    return () => { controller.abort(); window.clearInterval(timer); };
-  }, [isAuthenticated, isAdmin, loading, busyId, terminating]);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [
+    isAuthenticated,
+    isAdmin,
+    loading,
+    busyId,
+    terminating,
+    scheduleTarget,
+    cancelMaintTarget,
+  ]);
 
-  const previewByNode = useMemo(() => {
-    const map = new Map<string, AdminDrainPreview>();
-    for (const p of drainPreviews) {
-      map.set(p.node_id, p);
+  const pendingRequests = useMemo(
+    () => requests.filter((req) => req.status === "pending"),
+    [requests],
+  );
+
+  const pendingLeaseCount = useMemo(
+    () =>
+      (inbox?.lease_reviews ?? []).filter((lease) => Boolean(lease.review_id))
+        .length,
+    [inbox],
+  );
+
+  const totalPendingCount = pendingLeaseCount + pendingRequests.length;
+
+  const unifiedHistory = useMemo<UnifiedHistoryItem[]>(() => {
+    const items: UnifiedHistoryItem[] = [];
+    for (const row of inbox?.lease_review_history ?? []) {
+      items.push(buildLeaseHistoryItem(row, resolvedDict, copy));
     }
-    return map;
-  }, [drainPreviews]);
+    for (const req of requests) {
+      if (req.status === "pending") continue;
+      const timeIso = req.reviewed_at ?? req.created_at;
+      const noteText = req.review_note
+        ? req.reviewed_by
+          ? `${req.reviewed_by}: ${req.review_note}`
+          : req.review_note
+        : req.reason || null;
+      items.push({
+        key: `req:${req.request_id}`,
+        sortTs: Date.parse(timeIso) || 0,
+        kindLabel: copy.kindLabels[req.kind] ?? req.kind,
+        kindTone: req.kind === "reservation" ? "purple" : "blue",
+        statusLabel: copy.statusLabels[req.status] ?? req.status,
+        statusTone: statusPillTone(req.status),
+        nodeId: req.node_id,
+        jobId: req.job_id,
+        reservationName: req.created_reservation_name,
+        actor: req.requester_display_name ?? req.requester_user_id,
+        spec: buildRequestSpec(req, lang),
+        note: noteText,
+        timeIso,
+      });
+    }
+    items.sort((a, b) => b.sortTs - a.sortTs);
+    return items;
+  }, [inbox, requests, resolvedDict, copy, lang]);
+
+  const handleRefreshAll = () => {
+    void loadWorkspace();
+    setUsageRefreshVersion((v) => v + 1);
+  };
 
   const handleDecision = async (
     req: AdminRequestView,
@@ -365,6 +510,7 @@ export function AdminPage({
     try {
       const res = await drainNode(nodeId, reason);
       setNotice(`${res.node_id} → ${res.slurm_state}`);
+      setDrainOpenNodeId(null);
       await loadWorkspace();
       onChanged?.();
     } catch (err) {
@@ -387,6 +533,63 @@ export function AdminPage({
       setError(err instanceof Error ? err.message : "Resume failed");
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleScheduleMaintenance = async (
+    nodeId: string,
+    payload: AdminMaintenanceCreateRequest,
+  ) => {
+    setScheduleSubmitting(true);
+    setScheduleError(null);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await createNodeMaintenance(nodeId, payload);
+      setNotice(
+        resolvedDict.adminMaintCreatedNotice(
+          res.node_id,
+          res.maintenance_window.reservation_name,
+        ),
+      );
+      setScheduleTarget(null);
+      await loadWorkspace();
+      onChanged?.();
+    } catch (err) {
+      setScheduleError(
+        err instanceof Error
+          ? err.message
+          : "Failed to schedule maintenance window",
+      );
+    } finally {
+      setScheduleSubmitting(false);
+    }
+  };
+
+  const handleCancelMaintenance = async (win: AdminMaintenanceWindowView) => {
+    setCancelMaintSubmitting(true);
+    setCancelMaintError(null);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await deleteNodeMaintenance(
+        win.node_id,
+        win.reservation_name,
+      );
+      setNotice(
+        resolvedDict.adminMaintDeletedNotice(res.node_id, res.reservation_name),
+      );
+      setCancelMaintTarget(null);
+      await loadWorkspace();
+      onChanged?.();
+    } catch (err) {
+      setCancelMaintError(
+        err instanceof Error
+          ? err.message
+          : "Failed to cancel maintenance window",
+      );
+    } finally {
+      setCancelMaintSubmitting(false);
     }
   };
 
@@ -426,12 +629,12 @@ export function AdminPage({
         {dict && <PairingCard dict={dict} />}
         <section
           className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-hairline bg-surface p-6 shadow-[var(--shadow-card)]"
-          aria-label={copy.title}
+          aria-label={resolvedDict.adminWorkspaceTitle}
         >
           <div className="flex items-center gap-2">
             <ShieldCheck size={16} aria-hidden="true" />
             <h2 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
-              {copy.title}
+              {resolvedDict.adminWorkspaceTitle}
             </h2>
           </div>
           <EmptyState>
@@ -446,12 +649,12 @@ export function AdminPage({
     return (
       <section
         className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-hairline bg-surface p-6 shadow-[var(--shadow-card)]"
-        aria-label={copy.title}
+        aria-label={resolvedDict.adminWorkspaceTitle}
       >
         <div className="flex items-center gap-2">
           <ShieldCheck size={16} aria-hidden="true" />
           <h2 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
-            {copy.title}
+            {resolvedDict.adminWorkspaceTitle}
           </h2>
         </div>
         <EmptyState>
@@ -462,464 +665,735 @@ export function AdminPage({
   }
 
   return (
-    <>
+    <div className="flex flex-col gap-6">
+      {/* Level-1 Module 1: Usage Overview */}
+      <AdminUsageOverview
+        dict={resolvedDict}
+        refreshVersion={usageRefreshVersion}
+      />
+
+      {/* Level-1 Module 2: Admin Workspace */}
       <section
-        className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-hairline bg-surface p-6 shadow-[var(--shadow-card)]"
-        aria-label={copy.title}
+        className="overflow-hidden rounded-[var(--radius-lg)] border border-hairline bg-surface shadow-[var(--shadow-card)]"
+        aria-label={resolvedDict.adminWorkspaceTitle}
       >
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div>
-            <div className="flex items-center gap-2">
-              <ShieldCheck size={17} className="text-tone-blue" aria-hidden="true" />
-              <h2 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
-                {copy.title}
-              </h2>
-              <Pill
-                tone={pendingCount > 0 ? "amber" : "gray"}
-                className="tabular-nums"
-              >
-                {copy.pendingCount(pendingCount)}
-              </Pill>
-            </div>
-            <p className="mt-1 mb-0 text-[12.5px] text-text-secondary">
-              {copy.subtitle}
-            </p>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <ShieldCheck
+              size={16}
+              className="text-tone-blue"
+              aria-hidden="true"
+            />
+            <h2 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
+              {resolvedDict.adminWorkspaceTitle}
+            </h2>
           </div>
           <Button
             type="button"
             variant="secondary"
             size="sm"
             disabled={loading}
-            onClick={() => void loadWorkspace()}
+            onClick={handleRefreshAll}
           >
-            <RefreshCw size={13} />
-            <span>{copy.refresh}</span>
+            <RefreshCw size={13} aria-hidden="true" />
+            <span>{resolvedDict.adminWorkspaceRefresh}</span>
           </Button>
         </div>
 
-        {error && (
-          <div role="alert" className="flex items-center gap-2 text-[13px] text-tone-red">
-            <AlertTriangle size={14} aria-hidden="true" />
-            <span>{error}</span>
-          </div>
-        )}
-
-        {notice && (
-          <div
-            role="status"
-            className="flex items-center gap-2 text-[13px] font-semibold text-tone-green"
-          >
-            <Check size={14} aria-hidden="true" />
-            <span>{notice}</span>
-          </div>
-        )}
-      </section>
-
-      {dict && <LeasePanel dict={dict} review reviews={inbox?.lease_reviews} onChanged={() => {
-        void loadWorkspace();
-        onChanged?.();
-      }} />}
-      <details open className="min-w-0 rounded-[var(--radius-lg)] border border-hairline bg-surface p-4">
-        <summary className="cursor-pointer text-[15px] font-semibold">
-          {lang === "zh" ? "近期交互式租约审批记录" : "Recent interactive lease reviews"}
-        </summary>
-        {inbox && !inbox.lease_review_history?.length && (
-          <p className="text-[13px] text-text-secondary">{lang === "zh" ? "暂无已处理的租约申请" : "No resolved lease requests yet"}</p>
-        )}
-        {inbox?.lease_review_history?.map((row) => (
-          <div key={row.review_id} className="mt-3 flex flex-wrap items-center gap-2 text-[13px] tabular-nums">
-            <Pill tone={row.outcome === "approve" ? "green" : "gray"}>
-              {row.outcome === "approve" ? copy.statusLabels.approved : row.outcome === "deny"
-                ? copy.statusLabels.declined : lang === "zh" ? "已关闭" : "Closed"}
-            </Pill>
-            <strong className="break-all">{row.owner_id} · {row.node_id}</strong>
-            <span>{row.review_kind === "extension" && (lang === "zh" ? "续期 · " : "Extension · ")}
-              {row.gpu_count ? `${row.gpu_count} GPU` : `${row.cpus ?? ""} CPU`} · {row.minutes} min
-            </span>
-            <span className="text-text-secondary">{formatDateTime(row.requested_at)}</span>
-          </div>
-        ))}
-      </details>
-
-      {/* Approval Inbox */}
-      <section
-        className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-hairline bg-surface p-6 shadow-[var(--shadow-card)]"
-        aria-label={copy.inboxTitle}
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Clock size={16} aria-hidden="true" />
-            <h2 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
-              {copy.inboxTitle}
-            </h2>
-          </div>
-          <Pill tone="gray" className="tabular-nums">
-            {requests.length}
-          </Pill>
-        </div>
-
-        {loading && requests.length === 0 ? (
-          <EmptyState>{copy.loading}</EmptyState>
-        ) : requests.length === 0 ? (
-          <EmptyState>{copy.emptyInbox}</EmptyState>
-        ) : (
-          <div className="flex flex-col gap-3">
-            {requests.map((req) => {
-              const isPending = req.status === "pending";
-              const isBusy = busyId === req.request_id;
-              const nodePreview = previewByNode.get(req.node_id);
-
-              return (
-                <article
-                  key={req.request_id}
-                  className={cn(
-                    "flex flex-col gap-2.5 rounded-[var(--radius-lg)] border border-hairline px-[18px] py-4",
-                    isPending ? "bg-surface" : "bg-surface-subtle opacity-75",
-                  )}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Pill tone={req.kind === "reservation" ? "purple" : "blue"}>
-                        {copy.kindLabels[req.kind] ?? req.kind}
-                      </Pill>
-                      <Pill tone={statusPillTone(req.status)}>
-                        {copy.statusLabels[req.status] ?? req.status}
-                      </Pill>
-                      <Pill tone="gray" className="font-mono">
-                        {req.node_id}
-                      </Pill>
-                      {req.job_id && (
-                        <span className="font-mono font-[650] text-foreground">
-                          #{req.job_id}
-                        </span>
-                      )}
-                      {req.created_reservation_name && (
-                        <Pill tone="purple" className="font-mono">
-                          {req.created_reservation_name}
-                        </Pill>
-                      )}
-                    </div>
-                    <span className="text-[12px] text-text-tertiary tabular-nums">
-                      {formatDateTime(req.created_at)}
-                    </span>
-                  </div>
-
-                  <div className="text-[13.5px] text-foreground">
-                    <strong>
-                      {req.requester_display_name ?? req.requester_user_id}
-                    </strong>{" "}
-                    ·{" "}
-                    {req.kind === "reservation" ? (
-                      <span>
-                        {req.whole_node
-                          ? `Whole node (${req.gpu_count} GPU)`
-                          : `${req.gpu_count ?? 1} GPU`}{" "}
-                        · {req.duration_hours ?? 0}h ·{" "}
-                        {req.collaborators.join(", ")}
-                        {req.start_time
-                          ? ` · starts ${formatDateTime(req.start_time)}`
-                          : ""}
-                      </span>
-                    ) : (
-                      <span>
-                        {req.kind === "priority" && "QOS → priority"}
-                        {req.requested_walltime_minutes != null && (
-                          <>
-                            {req.kind === "priority" && " · "}
-                            {lang === "zh" ? "总时限" : "TimeLimit"} → {req.requested_walltime_minutes}m
-                          </>
-                        )}
-                        {req.kind === "walltime" && req.requested_walltime_minutes == null && "—"}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="text-[13px] text-text-secondary">
-                    {req.reason}
-                  </div>
-
-                  {nodePreview && isPending && (
-                    <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[10px] bg-surface-subtle px-3 py-[9px] text-[12px] text-text-secondary">
-                      <span>
-                        Drain preview ({nodePreview.node_id}):{" "}
-                        <strong className="text-foreground">
-                          {copy.runningJobsCount(
-                            nodePreview.running_jobs.length,
-                          )}
-                        </strong>{" "}
-                        ·{" "}
-                        {nodePreview.running_jobs.length > 0
-                          ? copy.drainEta(nodePreview.estimated_drain_minutes)
-                          : copy.drainReady}
-                      </span>
-                      <span className="font-mono">
-                        state: {nodePreview.slurm_state}
-                      </span>
-                    </div>
-                  )}
-
-                  {isPending ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Input
-                        type="text"
-                        className="min-w-[180px] flex-1"
-                        placeholder={copy.notePlaceholder}
-                        value={reviewNotes[req.request_id] ?? ""}
-                        onChange={(e) =>
-                          setReviewNotes((prev) => ({
-                            ...prev,
-                            [req.request_id]: e.target.value,
-                          }))
-                        }
-                        maxLength={500}
-                      />
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={isBusy}
-                        onClick={() => void handleDecision(req, "approve")}
-                      >
-                        <Check size={14} />
-                        <span>
-                          {isBusy ? copy.working : copy.btnApprove}
-                        </span>
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        disabled={isBusy}
-                        onClick={() => void handleDecision(req, "decline")}
-                      >
-                        <XCircle size={14} />
-                        <span>{copy.btnDecline}</span>
-                      </Button>
-                    </div>
-                  ) : (
-                    req.review_note && (
-                      <div className="text-[12px] text-text-tertiary">
-                        {req.reviewed_by}: {req.review_note}
-                      </div>
-                    )
-                  )}
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* Node Drain Preview & Controls */}
-      <section
-        className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-hairline bg-surface p-6 shadow-[var(--shadow-card)]"
-        aria-label={copy.drainSectionTitle}
-      >
-        <div className="flex items-center gap-2">
-          <PauseCircle size={16} aria-hidden="true" />
-          <h2 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
-            {copy.drainSectionTitle}
-          </h2>
-        </div>
-
-        <div className="flex flex-col gap-3.5">
-          {drainPreviews.map((node) => {
-            const isDraining = node.slurm_state
-              .toLowerCase()
-              .startsWith("drain");
-            const isNodeBusy = busyId === `node:${node.node_id}`;
-
-            return (
+        {(error || notice) && (
+          <div className="flex flex-col gap-2 border-b border-hairline px-5 py-3">
+            {error && (
               <div
-                key={node.node_id}
-                className="flex flex-col gap-3 rounded-[var(--radius-lg)] border border-hairline bg-surface-subtle px-[18px] py-4"
+                role="alert"
+                className="flex items-center gap-2 text-[13px] text-tone-red"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <strong className="text-[14.5px] text-foreground">
-                      {node.display_name}
-                    </strong>
-                    <Pill tone="gray" className="font-mono">
-                      {node.node_id}
-                    </Pill>
-                    <Pill tone={isDraining ? "amber" : "green"}>
-                      {node.slurm_state}
-                    </Pill>
-                    <Pill tone="blue" className="tabular-nums">
-                      {copy.runningJobsCount(node.running_jobs.length)}
-                    </Pill>
-                  </div>
-                  <span className="text-[12.5px] text-text-secondary tabular-nums">
-                    {node.running_jobs.length > 0
-                      ? `${copy.drainEta(node.estimated_drain_minutes)} (${formatDateTime(node.estimated_drain_finish_at)})`
-                      : copy.drainReady}
-                  </span>
-                </div>
+                <AlertTriangle size={14} aria-hidden="true" />
+                <span>{error}</span>
+              </div>
+            )}
+            {notice && (
+              <div
+                role="status"
+                className="flex items-center gap-2 text-[13px] font-semibold text-tone-green"
+              >
+                <Check size={14} aria-hidden="true" />
+                <span>{notice}</span>
+              </div>
+            )}
+          </div>
+        )}
 
-                {node.drain_reason && (
-                  <div className="text-[12.5px] text-tone-amber">
-                    {node.drain_reason}
-                  </div>
+        {/* Top: Pending Approvals + Collapsible Approval History (Full-width vertical) */}
+        <div className="flex flex-col divide-y divide-hairline">
+          {/* Pending Approvals */}
+          <div className="flex flex-col gap-3 p-5">
+            <div className="flex items-center gap-2">
+              <Clock
+                size={14.5}
+                className={
+                  totalPendingCount > 0
+                    ? "text-tone-amber"
+                    : "text-text-secondary"
+                }
+                aria-hidden="true"
+              />
+              <h3 className="m-0 text-[14.5px] font-[650] text-foreground">
+                {resolvedDict.adminWorkspacePendingTitle}
+              </h3>
+              <Pill
+                tone={totalPendingCount > 0 ? "amber" : "gray"}
+                className="tabular-nums"
+              >
+                {totalPendingCount}
+              </Pill>
+            </div>
+
+            {loading && totalPendingCount === 0 && !inbox ? (
+              <EmptyState>{copy.loading}</EmptyState>
+            ) : totalPendingCount === 0 ? (
+              <p className="m-0 text-[13px] text-text-secondary">
+                {resolvedDict.adminWorkspacePendingEmpty}
+              </p>
+            ) : (
+              <div className="flex max-h-[420px] flex-col gap-3 overflow-y-auto pr-0.5">
+                {pendingLeaseCount > 0 && (
+                  <LeasePanel
+                    dict={resolvedDict}
+                    review
+                    reviews={inbox?.lease_reviews}
+                    onChanged={() => {
+                      void loadWorkspace();
+                      onChanged?.();
+                    }}
+                  />
                 )}
 
-                {node.running_jobs.length > 0 && (
-                  <div className="flex flex-col gap-2">
-                    {node.running_jobs.map((job) => (
-                      <div
-                        key={job.job_id}
-                        className="flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-hairline bg-surface px-3.5 py-2.5"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-mono font-semibold text-foreground">
-                            #{job.job_id} · {job.owner.display_name} ({job.qos}{" "}
-                            · {job.gpu_count} GPU)
-                          </div>
-                          <div className="text-[12px] text-text-tertiary tabular-nums">
-                            {job.elapsed_minutes}m /{" "}
-                            {job.walltime_limit_minutes}m
-                            {job.remaining_minutes !== null
-                              ? ` · ${job.remaining_minutes}m left`
-                              : ""}
-                          </div>
+                {pendingRequests.map((req) => {
+                  const isBusy = busyId === req.request_id;
+                  return (
+                    <article
+                      key={req.request_id}
+                      className="flex flex-col gap-2.5 rounded-[14px] border border-hairline bg-surface px-4 py-3.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Pill
+                            tone={req.kind === "reservation" ? "purple" : "blue"}
+                          >
+                            {copy.kindLabels[req.kind] ?? req.kind}
+                          </Pill>
+                          <Pill tone="amber">{copy.statusLabels.pending}</Pill>
+                          <Pill tone="gray" className="font-mono">
+                            {req.node_id}
+                          </Pill>
+                          {req.job_id && (
+                            <span className="font-mono text-[13px] font-[650] text-foreground">
+                              #{req.job_id}
+                            </span>
+                          )}
                         </div>
+                        <span className="text-[12px] text-text-tertiary tabular-nums">
+                          {formatFullDateTime(req.created_at)}
+                        </span>
+                      </div>
+
+                      <div className="text-[13.5px] text-foreground">
+                        <strong>
+                          {req.requester_display_name ?? req.requester_user_id}
+                        </strong>{" "}
+                        · {buildRequestSpec(req, lang)}
+                      </div>
+
+                      {req.reason && (
+                        <div className="text-[13px] text-text-secondary">
+                          {req.reason}
+                        </div>
+                      )}
+
+                      <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                        <Input
+                          type="text"
+                          className="h-8 min-w-[180px] flex-1 text-[12.5px]"
+                          placeholder={copy.notePlaceholder}
+                          value={reviewNotes[req.request_id] ?? ""}
+                          onChange={(e) =>
+                            setReviewNotes((prev) => ({
+                              ...prev,
+                              [req.request_id]: e.target.value,
+                            }))
+                          }
+                          maxLength={500}
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-8"
+                          disabled={isBusy}
+                          onClick={() => void handleDecision(req, "approve")}
+                        >
+                          <Check size={13.5} aria-hidden="true" />
+                          <span>{isBusy ? copy.working : copy.btnApprove}</span>
+                        </Button>
                         <Button
                           type="button"
                           variant="secondary"
                           size="sm"
-                          className="text-tone-red hover:text-tone-red"
-                          onClick={() => {
-                            setTerminateTarget({ nodeId: node.node_id, job });
-                            setTerminateReason("");
-                            setTerminateConfirm(false);
-                          }}
+                          className="h-8"
+                          disabled={isBusy}
+                          onClick={() => void handleDecision(req, "decline")}
                         >
-                          <ShieldAlert size={13} />
-                          <span>{copy.btnEmergencyStop}</span>
+                          <XCircle size={13.5} aria-hidden="true" />
+                          <span>{copy.btnDecline}</span>
                         </Button>
                       </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <Input
-                    type="text"
-                    className="min-w-[200px] flex-1"
-                    placeholder={copy.drainReasonPlaceholder}
-                    value={drainReasons[node.node_id] ?? ""}
-                    onChange={(e) =>
-                      setDrainReasons((prev) => ({
-                        ...prev,
-                        [node.node_id]: e.target.value,
-                      }))
-                    }
-                    maxLength={500}
-                  />
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={isNodeBusy}
-                    onClick={() => void handleDrain(node.node_id)}
-                  >
-                    <PauseCircle size={14} />
-                    <span>{copy.btnDrain}</span>
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={isNodeBusy}
-                    onClick={() => void handleResume(node.node_id)}
-                  >
-                    <PlayCircle size={14} />
-                    <span>{copy.btnResume}</span>
-                  </Button>
-                </div>
+                    </article>
+                  );
+                })}
               </div>
-            );
-          })}
+            )}
+          </div>
+
+          {/* Approval History (Unified Interactive Leases + Resolved Priority/Walltime, collapsible) */}
+          <div className="flex flex-col gap-3 px-5 py-3.5">
+            <button
+              type="button"
+              aria-expanded={historyOpen}
+              onClick={() => setHistoryOpen((v) => !v)}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 border-0 bg-transparent p-0 text-left"
+            >
+              <span className="flex items-center gap-2 text-[14.5px] font-[650] text-foreground">
+                <History
+                  size={14.5}
+                  className="text-text-secondary"
+                  aria-hidden="true"
+                />
+                <span>{resolvedDict.adminWorkspaceHistoryTitle}</span>
+                <Pill tone="gray" className="tabular-nums">
+                  {unifiedHistory.length}
+                </Pill>
+              </span>
+              <ChevronDown
+                size={15}
+                className={cn(
+                  "shrink-0 text-text-tertiary transition-transform duration-150",
+                  historyOpen && "rotate-180",
+                )}
+                aria-hidden="true"
+              />
+            </button>
+
+            {historyOpen && (
+              unifiedHistory.length === 0 ? (
+                <p className="m-0 text-[13px] text-text-secondary">
+                  {resolvedDict.adminWorkspaceHistoryEmpty}
+                </p>
+              ) : (
+                <div className="flex max-h-[340px] flex-col gap-2.5 overflow-y-auto pr-0.5">
+                  {unifiedHistory.map((item) => (
+                    <article
+                      key={item.key}
+                      className="flex flex-col gap-1.5 rounded-[14px] border border-hairline bg-surface-subtle/50 px-4 py-3 opacity-85"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Pill tone={item.kindTone}>{item.kindLabel}</Pill>
+                          <Pill tone={item.statusTone}>{item.statusLabel}</Pill>
+                          <Pill tone="gray" className="font-mono">
+                            {item.nodeId}
+                          </Pill>
+                          {item.jobId && (
+                            <span className="font-mono text-[12.5px] font-[650] text-foreground">
+                              #{item.jobId}
+                            </span>
+                          )}
+                          {item.reservationName && (
+                            <Pill tone="purple" className="font-mono">
+                              {item.reservationName}
+                            </Pill>
+                          )}
+                        </div>
+                        <span className="text-[12px] text-text-tertiary tabular-nums">
+                          {formatFullDateTime(item.timeIso)}
+                        </span>
+                      </div>
+
+                      <div className="text-[13px] text-foreground">
+                        <strong>{item.actor}</strong> · {item.spec}
+                      </div>
+
+                      {item.note && (
+                        <div className="text-[12.5px] text-text-secondary">
+                          {item.note}
+                        </div>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              )
+            )}
+          </div>
+        </div>
+
+        {/* Bottom 6:6 Split: Collapsible Node Controls | Collapsible Immutable Audit Log */}
+        <div className="grid grid-cols-1 divide-y divide-hairline border-t border-hairline lg:grid-cols-12 lg:divide-x lg:divide-y-0">
+          {/* Node Controls (default collapsed, matched 440px scroll height when expanded) */}
+          <div className="flex flex-col gap-3 px-5 py-3.5 lg:col-span-6">
+            <button
+              type="button"
+              aria-expanded={nodesOpen}
+              onClick={() => setNodesOpen((v) => !v)}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 border-0 bg-transparent p-0 text-left"
+            >
+              <span className="flex items-center gap-2 text-[14.5px] font-[650] text-foreground">
+                <PauseCircle
+                  size={14.5}
+                  className="text-text-secondary"
+                  aria-hidden="true"
+                />
+                <span>{resolvedDict.adminWorkspaceNodesTitle}</span>
+                <Pill tone="gray" className="tabular-nums">
+                  {resolvedDict.adminWorkspaceNodesCount(drainPreviews.length)}
+                </Pill>
+              </span>
+              <ChevronDown
+                size={15}
+                className={cn(
+                  "shrink-0 text-text-tertiary transition-transform duration-150",
+                  nodesOpen && "rotate-180",
+                )}
+                aria-hidden="true"
+              />
+            </button>
+
+            {nodesOpen && (
+              <div className="max-h-[520px] space-y-2.5 overflow-y-auto pr-1 lg:h-[520px]">
+                {drainPreviews.map((node) => {
+                  const isDraining = node.slurm_state
+                    .toLowerCase()
+                    .startsWith("drain");
+                  const isNodeBusy = busyId === `node:${node.node_id}`;
+                  const maintWindows = node.maintenance_windows ?? [];
+                  const hasManagedMaint = maintWindows.some(
+                    (w) => w.is_labrack_managed,
+                  );
+                  const drainInputOpen = drainOpenNodeId === node.node_id;
+                  const foldJobs = !expandedNodeJobs[node.node_id];
+                  const visibleJobs = foldJobs
+                    ? node.running_jobs.slice(0, 2)
+                    : node.running_jobs;
+                  const hiddenJobsCount =
+                    node.running_jobs.length - visibleJobs.length;
+
+                  return (
+                    <div
+                      key={node.node_id}
+                      className="flex shrink-0 flex-col gap-2.5 rounded-[12px] border border-hairline bg-surface-subtle/40 px-4 py-3.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <strong className="text-[13.5px] text-foreground">
+                            {node.display_name}
+                          </strong>
+                          <Pill tone="gray" size="sm" className="font-mono">
+                            {node.node_id}
+                          </Pill>
+                          <Pill tone={isDraining ? "amber" : "green"} size="sm">
+                            {node.slurm_state}
+                          </Pill>
+                          <Pill tone="blue" size="sm" className="tabular-nums">
+                            {copy.runningJobsCount(node.running_jobs.length)}
+                          </Pill>
+                        </div>
+                        <span className="text-[11.5px] text-text-secondary tabular-nums">
+                          {node.running_jobs.length > 0
+                            ? resolvedDict.adminNodeDrainEtaShort(
+                                formatUsageMinutes(node.estimated_drain_minutes),
+                              )
+                            : resolvedDict.adminNodeIdleShort}
+                        </span>
+                      </div>
+
+                      {node.drain_reason && (
+                        <div className="text-[12px] text-tone-amber">
+                          {node.drain_reason}
+                        </div>
+                      )}
+
+                      {/* Active / upcoming Slurm MAINT windows (left-accent compact rows) */}
+                      {maintWindows.length > 0 && (
+                        <div className="flex flex-col gap-1.5">
+                          {maintWindows.map((win) => {
+                            const active = win.state === "ACTIVE";
+                            return (
+                              <div
+                                key={win.reservation_name}
+                                className={cn(
+                                  "flex items-center justify-between gap-3 rounded-[9px] border border-hairline border-l-[3px] bg-surface px-3 py-2 text-[12px]",
+                                  active
+                                    ? "border-l-tone-amber-solid"
+                                    : win.is_labrack_managed
+                                      ? "border-l-tone-purple-solid"
+                                      : "border-l-tone-gray",
+                                )}
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                                    <span
+                                      className={cn(
+                                        "font-semibold",
+                                        active
+                                          ? "text-tone-amber"
+                                          : win.is_labrack_managed
+                                            ? "text-tone-purple"
+                                            : "text-foreground",
+                                      )}
+                                    >
+                                      {active
+                                        ? resolvedDict.adminMaintActiveLabel
+                                        : resolvedDict.adminMaintUpcomingLabel}
+                                    </span>
+                                    <span className="font-mono text-text-secondary">
+                                      {formatMaintenanceRange(
+                                        win.start_time,
+                                        win.end_time,
+                                      )}
+                                    </span>
+                                    <span className="text-[11px] text-text-tertiary">
+                                      ({formatUsageMinutes(win.duration_minutes)})
+                                    </span>
+                                  </div>
+                                  <div className="mt-0.5 truncate text-[11.5px] text-text-secondary">
+                                    {win.reason ?? win.reservation_name}
+                                  </div>
+                                </div>
+
+                                {win.is_labrack_managed ? (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 shrink-0 px-2 text-[11.5px] text-tone-red hover:bg-tone-red-soft hover:text-tone-red"
+                                    disabled={isNodeBusy}
+                                    onClick={() => {
+                                      setCancelMaintError(null);
+                                      setCancelMaintTarget(win);
+                                    }}
+                                  >
+                                    <Trash2 size={12} aria-hidden="true" />
+                                    <span>{resolvedDict.adminMaintCancelBtn}</span>
+                                  </Button>
+                                ) : (
+                                  <SimpleTooltip
+                                    content={resolvedDict.adminMaintExternalTip(
+                                      win.reservation_name,
+                                    )}
+                                  >
+                                    <span className="inline-flex shrink-0 cursor-help">
+                                      <Pill tone="gray" size="sm">
+                                        <Lock size={11} aria-hidden="true" />
+                                        <span>
+                                          {resolvedDict.adminMaintExternalBadge}
+                                        </span>
+                                      </Pill>
+                                    </span>
+                                  </SimpleTooltip>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Running jobs (folds >2 jobs under high load so peer nodes stay scannable) */}
+                      {node.running_jobs.length > 0 && (
+                        <div className="flex flex-col gap-1.5">
+                          {visibleJobs.map((job) => (
+                            <div
+                              key={job.job_id}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-hairline bg-surface px-3 py-1.5 text-[12px]"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-mono font-semibold text-foreground">
+                                  #{job.job_id} · {job.owner.display_name}
+                                </span>
+                                <span className="ml-1.5 text-text-secondary">
+                                  ({job.qos} ·{" "}
+                                  {job.gpu_count > 0
+                                    ? `${job.gpu_count} GPU`
+                                    : resolvedDict.adminUsageCpuOnlySpec(
+                                        job.requested_cpus,
+                                      )}
+                                  )
+                                </span>
+                                <span className="ml-2 text-text-tertiary tabular-nums">
+                                  {formatUsageMinutes(job.elapsed_minutes)} /{" "}
+                                  {formatUsageMinutes(job.walltime_limit_minutes)}
+                                </span>
+                              </div>
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                className="h-7 px-2.5 text-[11.5px] text-tone-red hover:text-tone-red"
+                                onClick={() => {
+                                  setTerminateTarget({
+                                    nodeId: node.node_id,
+                                    job,
+                                  });
+                                  setTerminateReason("");
+                                  setTerminateConfirm(false);
+                                }}
+                              >
+                                <ShieldAlert size={12.5} aria-hidden="true" />
+                                <span>{copy.btnEmergencyStop}</span>
+                              </Button>
+                            </div>
+                          ))}
+
+                          {node.running_jobs.length > 2 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedNodeJobs((prev) => ({
+                                  ...prev,
+                                  [node.node_id]: !prev[node.node_id],
+                                }))
+                              }
+                              className="cursor-pointer self-start border-0 bg-transparent px-1 py-0.5 text-[11.5px] font-medium text-tone-blue hover:opacity-80"
+                            >
+                              {hiddenJobsCount > 0
+                                ? resolvedDict.adminNodeRunningShowMore(
+                                    hiddenJobsCount,
+                                  )
+                                : resolvedDict.adminNodeRunningShowFewer}
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Clean 3-button action bar; drain reason input unfolds on demand */}
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <Button
+                          type="button"
+                          variant={drainInputOpen ? "default" : "secondary"}
+                          size="sm"
+                          className="h-8"
+                          disabled={isNodeBusy}
+                          onClick={() =>
+                            setDrainOpenNodeId(
+                              drainInputOpen ? null : node.node_id,
+                            )
+                          }
+                        >
+                          <PauseCircle size={13.5} aria-hidden="true" />
+                          <span>{copy.btnDrain}</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          className="h-8"
+                          disabled={isNodeBusy}
+                          onClick={() => void handleResume(node.node_id)}
+                        >
+                          <PlayCircle size={13.5} aria-hidden="true" />
+                          <span>{copy.btnResume}</span>
+                        </Button>
+                        <SimpleTooltip
+                          content={
+                            hasManagedMaint
+                              ? resolvedDict.adminMaintDisabledOnePerNodeTip
+                              : resolvedDict.adminMaintScheduleTip
+                          }
+                        >
+                          <span className="inline-flex">
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              className="h-8"
+                              disabled={isNodeBusy || hasManagedMaint}
+                              onClick={() => {
+                                setScheduleError(null);
+                                setScheduleTarget(node);
+                              }}
+                            >
+                              <CalendarClock size={13.5} aria-hidden="true" />
+                              <span>{resolvedDict.adminMaintBtn}</span>
+                            </Button>
+                          </span>
+                        </SimpleTooltip>
+                      </div>
+
+                      {drainInputOpen && (
+                        <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-hairline bg-surface p-2">
+                          <Input
+                            type="text"
+                            autoFocus
+                            className="h-8 min-w-[160px] flex-1 text-[12.5px]"
+                            placeholder={copy.drainReasonPlaceholder}
+                            value={drainReasons[node.node_id] ?? ""}
+                            onChange={(e) =>
+                              setDrainReasons((prev) => ({
+                                ...prev,
+                                [node.node_id]: e.target.value,
+                              }))
+                            }
+                            maxLength={500}
+                          />
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-8"
+                            disabled={
+                              isNodeBusy ||
+                              !(drainReasons[node.node_id] ?? "").trim()
+                            }
+                            onClick={() => void handleDrain(node.node_id)}
+                          >
+                            {isNodeBusy
+                              ? copy.working
+                              : resolvedDict.adminNodeDrainConfirmBtn}
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Immutable Audit Log (default collapsed, matched 440px scroll height when expanded) */}
+          <div className="flex flex-col gap-3 px-5 py-3.5 lg:col-span-6">
+            <button
+              type="button"
+              aria-expanded={auditOpen}
+              onClick={() => setAuditOpen((v) => !v)}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 border-0 bg-transparent p-0 text-left"
+            >
+              <span className="flex items-center gap-2 text-[14.5px] font-[650] text-foreground">
+                <ScrollText
+                  size={14.5}
+                  className="text-text-secondary"
+                  aria-hidden="true"
+                />
+                <span>{resolvedDict.adminWorkspaceAuditTitle}</span>
+                <Pill tone="gray" className="tabular-nums">
+                  {auditEntries.length}
+                </Pill>
+              </span>
+              <ChevronDown
+                size={15}
+                className={cn(
+                  "shrink-0 text-text-tertiary transition-transform duration-150",
+                  auditOpen && "rotate-180",
+                )}
+                aria-hidden="true"
+              />
+            </button>
+
+            {auditOpen && (
+              auditEntries.length === 0 ? (
+                <div className="flex items-center justify-center py-8 lg:h-[520px]">
+                  <EmptyState>{resolvedDict.adminWorkspaceAuditEmpty}</EmptyState>
+                </div>
+              ) : (
+                <div className="max-h-[520px] space-y-2 overflow-y-auto pr-1 lg:h-[520px]">
+                  {auditEntries.map((entry) => (
+                    <div
+                      key={entry.audit_id}
+                      className="flex shrink-0 flex-col gap-1 rounded-[12px] border border-hairline bg-surface-subtle/40 px-3.5 py-2.5 text-[12px]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <Pill
+                            tone={
+                              entry.action === "emergency_termination"
+                                ? "red"
+                                : entry.action.startsWith("node_maintenance")
+                                  ? "purple"
+                                  : "gray"
+                            }
+                            size="sm"
+                            className="font-mono"
+                          >
+                            {entry.action}
+                          </Pill>
+                          <span className="font-mono text-foreground">
+                            {entry.actor_user_id}
+                          </span>
+                        </div>
+                        <span className="text-text-tertiary tabular-nums">
+                          {formatFullDateTime(entry.created_at)}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[12px] text-foreground">
+                        {entry.node_id
+                          ? `${entry.node_id} · ${entry.target_id}`
+                          : entry.target_id}
+                      </div>
+                      <div className="text-text-secondary">
+                        {entry.reason ?? "—"}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            )}
+          </div>
         </div>
       </section>
 
-      {/* Immutable Audit Log */}
-      <section
-        className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-hairline bg-surface p-6 shadow-[var(--shadow-card)]"
-        aria-label={copy.auditTitle}
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <ScrollText size={16} aria-hidden="true" />
-            <h2 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
-              {copy.auditTitle}
-            </h2>
-          </div>
-          <Pill tone="gray" className="tabular-nums">
-            {auditEntries.length}
-          </Pill>
-        </div>
+      {/* Schedule Maintenance (MAINT) Modal */}
+      <ScheduleMaintenanceModal
+        node={scheduleTarget}
+        dict={resolvedDict}
+        submitting={scheduleSubmitting}
+        serverError={scheduleError}
+        workingLabel={copy.working}
+        cancelLabel={copy.cancel}
+        onClose={() => {
+          setScheduleTarget(null);
+          setScheduleError(null);
+        }}
+        onSubmit={(nodeId, payload) =>
+          void handleScheduleMaintenance(nodeId, payload)
+        }
+      />
 
-        {auditEntries.length === 0 ? (
-          <EmptyState>{copy.auditEmpty}</EmptyState>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-[12.5px]">
-              <thead>
-                <tr className="border-b border-hairline text-left text-text-tertiary">
-                  <th className="px-2.5 py-2 font-semibold">{copy.colTime}</th>
-                  <th className="px-2.5 py-2 font-semibold">{copy.colActor}</th>
-                  <th className="px-2.5 py-2 font-semibold">{copy.colAction}</th>
-                  <th className="px-2.5 py-2 font-semibold">{copy.colTarget}</th>
-                  <th className="px-2.5 py-2 font-semibold">{copy.colReason}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {auditEntries.map((entry) => (
-                  <tr key={entry.audit_id} className="border-b border-hairline">
-                    <td className="px-2.5 py-[9px] whitespace-nowrap text-text-secondary tabular-nums">
-                      {formatDateTime(entry.created_at)}
-                    </td>
-                    <td className="px-2.5 py-[9px] font-mono text-foreground">
-                      {entry.actor_user_id}
-                    </td>
-                    <td className="px-2.5 py-[9px]">
-                      <Pill
-                        tone={
-                          entry.action === "emergency_termination"
-                            ? "red"
-                            : "gray"
-                        }
-                        className="font-mono"
-                      >
-                        {entry.action}
-                      </Pill>
-                    </td>
-                    <td className="px-2.5 py-[9px] font-mono text-foreground">
-                      {entry.node_id
-                        ? `${entry.node_id} · ${entry.target_id}`
-                        : entry.target_id}
-                    </td>
-                    <td className="px-2.5 py-[9px] text-text-secondary">
-                      {entry.reason ?? "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+      {/* Cancel Maintenance Confirmation Modal */}
+      <CancelMaintenanceDialog
+        windowItem={cancelMaintTarget}
+        dict={resolvedDict}
+        submitting={cancelMaintSubmitting}
+        serverError={cancelMaintError}
+        workingLabel={copy.working}
+        onClose={() => {
+          setCancelMaintTarget(null);
+          setCancelMaintError(null);
+        }}
+        onConfirm={(win) => void handleCancelMaintenance(win)}
+      />
 
       {/* Emergency Termination Confirmation Modal */}
       <Dialog
         open={Boolean(terminateTarget)}
         onOpenChange={(open) => !open && setTerminateTarget(null)}
       >
-        <DialogContent showCloseButton={false} className="gap-0 overflow-hidden p-0">
+        <DialogContent
+          showCloseButton={false}
+          className="gap-0 overflow-hidden p-0"
+        >
           {terminateTarget && (
             <>
               <DialogHeader className="flex flex-row items-center justify-between gap-3 border-b border-hairline px-6 py-5 text-left">
                 <div className="flex items-center gap-[9px]">
-                  <ShieldAlert size={17} className="text-tone-red" aria-hidden="true" />
+                  <ShieldAlert
+                    size={17}
+                    className="text-tone-red"
+                    aria-hidden="true"
+                  />
                   <DialogTitle className="text-[18px] font-[650] tracking-[-0.02em]">
                     {copy.terminateTitle}
                   </DialogTitle>
@@ -986,7 +1460,7 @@ export function AdminPage({
                   }
                   onClick={() => void handleEmergencyTerminate()}
                 >
-                  <ShieldAlert size={14} />
+                  <ShieldAlert size={14} aria-hidden="true" />
                   <span>
                     {terminating ? copy.working : copy.terminateSubmit}
                   </span>
@@ -996,6 +1470,6 @@ export function AdminPage({
           )}
         </DialogContent>
       </Dialog>
-    </>
+    </div>
   );
 }

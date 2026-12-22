@@ -992,15 +992,15 @@ def test_inbox_http_api_dual_route_parity_isolation_agent_rejection_and_actions(
         alice_inbox = h["client"].get("/api/v1/inbox", headers=_auth_headers(alice_cli)).json()
         alice_msg_id = alice_inbox["messages"][0]["message_id"]
 
-        # Agent-scoped Bearer tokens MUST be rejected (403) across all inbox & pref endpoints.
+        # M3: Agent-scoped tokens may access caller's own inbox/prefs, while /inbox/{id}/action
+        # and cross-user inbox items remain strictly rejected (403) on both prefixes.
         for prefix in ("/api/v1", "/api"):
-            assert h["client"].get(f"{prefix}/inbox", headers=_auth_headers(bob_agent)).status_code == 403
-            assert h["client"].post(f"{prefix}/inbox/{bob_msg_id}/read", headers=_auth_headers(bob_agent)).status_code == 403
-            assert h["client"].post(f"{prefix}/inbox/{bob_msg_id}/snooze", headers=_auth_headers(bob_agent)).status_code == 403
-            assert h["client"].post(f"{prefix}/inbox/{bob_msg_id}/dismiss", headers=_auth_headers(bob_agent)).status_code == 403
+            assert h["client"].get(f"{prefix}/inbox", headers=_auth_headers(bob_agent)).status_code == 200
+            assert h["client"].get(f"{prefix}/me/notifications", headers=_auth_headers(bob_agent)).status_code == 200
             assert h["client"].post(f"{prefix}/inbox/{bob_msg_id}/action", headers=_auth_headers(bob_agent), json={"action": "cancel_job"}).status_code == 403
-            assert h["client"].get(f"{prefix}/me/notifications", headers=_auth_headers(bob_agent)).status_code == 403
-            assert h["client"].put(f"{prefix}/me/notifications", headers=_auth_headers(bob_agent), json={"inbox_enabled": True}).status_code == 403
+            assert h["client"].post(f"{prefix}/inbox/{alice_msg_id}/read", headers=_auth_headers(bob_agent)).status_code == 403
+            assert h["client"].post(f"{prefix}/inbox/{alice_msg_id}/snooze", headers=_auth_headers(bob_agent)).status_code == 403
+            assert h["client"].post(f"{prefix}/inbox/{alice_msg_id}/dismiss", headers=_auth_headers(bob_agent)).status_code == 403
 
         # Owner-only isolation: Bob cannot read/snooze/dismiss/act on Alice's card (403); unknown ID -> 404.
         for suffix in ("read", "snooze", "dismiss", "action"):

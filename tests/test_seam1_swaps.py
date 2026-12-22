@@ -375,7 +375,8 @@ def test_swap_and_yield_endpoints_require_auth_and_reject_agent_scope(tmp_path):
             == 401
         )
 
-        # Agent tokens must be rejected (403) across all yield & swap endpoints.
+        # M3: Agent tokens are allowed on own-user yield/swap endpoints, while cross-user
+        # mutations and `admin_agent` tokens are rejected (403).
         agent_tok = _mint_bearer_token(
             app,
             clock,
@@ -387,7 +388,7 @@ def test_swap_and_yield_endpoints_require_auth_and_reject_agent_scope(tmp_path):
         headers = {"Authorization": f"Bearer {agent_tok}"}
         assert (
             anon.post(
-                "/api/v1/jobs/node-3/302/yield", headers=headers, json={"undo": False}
+                "/api/v1/jobs/node-3/301/yield", headers=headers, json={"undo": False}
             ).status_code
             == 403
         )
@@ -395,7 +396,7 @@ def test_swap_and_yield_endpoints_require_auth_and_reject_agent_scope(tmp_path):
             anon.post(
                 "/api/v1/swaps/preview",
                 headers=headers,
-                json={"node_id": "node-3", "requester_job_id": "302", "target_job_id": "301"},
+                json={"node_id": "node-3", "requester_job_id": "301", "target_job_id": "302"},
             ).status_code
             == 403
         )
@@ -403,18 +404,18 @@ def test_swap_and_yield_endpoints_require_auth_and_reject_agent_scope(tmp_path):
             anon.post(
                 "/api/v1/swaps",
                 headers=headers,
-                json={"node_id": "node-3", "requester_job_id": "302", "target_job_id": "301"},
+                json={"node_id": "node-3", "requester_job_id": "301", "target_job_id": "302"},
             ).status_code
             == 403
         )
-        assert anon.get("/api/v1/swaps", headers=headers).status_code == 403
+        assert anon.get("/api/v1/swaps", headers=headers).status_code == 200
         assert (
             anon.post(
                 "/api/v1/swaps/swp_missing/respond",
                 headers=headers,
                 json={"decision": "agree"},
             ).status_code
-            == 403
+            == 404
         )
     finally:
         store.close()

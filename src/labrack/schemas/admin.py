@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from labrack.models import PublicJobView
 
@@ -51,6 +51,20 @@ class AdminRequestView(BaseModel):
     reviewed_at: Optional[datetime] = None
 
 
+class AdminMaintenanceWindowView(BaseModel):
+    """Active or upcoming Slurm Flags=MAINT reservation on a workstation."""
+
+    reservation_name: str
+    node_id: str
+    start_time: datetime
+    end_time: datetime
+    duration_minutes: int
+    state: Literal["INACTIVE", "ACTIVE"]
+    reason: Optional[str] = None
+    flags: List[str] = Field(default_factory=list)
+    is_labrack_managed: bool = False
+
+
 class AdminDrainPreview(BaseModel):
     """Live per-node running workload and drain-window preview for administrators."""
 
@@ -62,6 +76,7 @@ class AdminDrainPreview(BaseModel):
     running_jobs: List[PublicJobView] = Field(default_factory=list)
     estimated_drain_finish_at: Optional[datetime] = None
     estimated_drain_minutes: int = 0
+    maintenance_windows: List[AdminMaintenanceWindowView] = Field(default_factory=list)
 
 
 class AdminInboxResponse(BaseModel):
@@ -96,6 +111,55 @@ class NodeControlResponse(BaseModel):
     slurm_state: str
     reason: Optional[str] = None
     audit_id: str
+
+
+class AdminMaintenanceCreateRequest(BaseModel):
+    """Payload for scheduling a future Slurm Flags=MAINT reservation."""
+
+    start_time: datetime
+    duration_minutes: int = Field(ge=15, le=10080)
+    reason: str = Field(min_length=1, max_length=200)
+
+    @field_validator("start_time")
+    @classmethod
+    def _require_tz_aware_start_time(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("start_time must be a timezone-aware ISO-8601 datetime.")
+        return value.astimezone(timezone.utc)
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_single_line_reason(cls, value: str) -> str:
+        if "\x00" in value or "\n" in value or "\r" in value:
+            raise ValueError("reason must be a single line without newlines or null bytes.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("reason must not contain control characters.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("reason must be a non-empty string.")
+        if len(cleaned) > 200:
+            raise ValueError("reason must be at most 200 characters.")
+        return cleaned
+
+
+class AdminMaintenanceResponse(BaseModel):
+    """Audited result of scheduling a Slurm maintenance window."""
+
+    node_id: str
+    action: Literal["create"] = "create"
+    maintenance_window: AdminMaintenanceWindowView
+    audit_id: str
+    message: str
+
+
+class AdminMaintenanceDeleteResponse(BaseModel):
+    """Audited result of cancelling a LabRack-managed Slurm maintenance window."""
+
+    node_id: str
+    reservation_name: str
+    action: Literal["delete"] = "delete"
+    audit_id: str
+    message: str
 
 
 class EmergencyTerminateRequest(BaseModel):

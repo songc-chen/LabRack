@@ -4,6 +4,7 @@ export interface Dictionary {
   locale: Locale;
   appName: string;
   navOverview: string;
+  navMe: string;
   navMyJobs: string;
   navInbox: string;
   navAdmin: string;
@@ -16,6 +17,7 @@ export interface Dictionary {
   staleDemoActive: (nodeId: string) => string;
   clearStaleDemo: string;
   helpQuickStart: string;
+  githubRepoLabel: string;
   themeLight: string;
   themeDark: string;
 
@@ -24,8 +26,12 @@ export interface Dictionary {
   onboardingTitle: string;
   onboardingDismiss: string;
   onboardingStepsZh: Array<{ title: string; summary: string }>;
+  onboardingPairInlinePlaceholder: string;
+  onboardingPairInlineSubmit: string;
 
-  // KPI strip (no "(Batch / Dev)" suffix)
+  // KPI strip
+  kpiOnlineNodes: string;
+  kpiOfflineBadge: (count: number) => string;
   kpiOnlineOffline: string;
   kpiFreeTotalGpus: string;
   kpiRunning: string;
@@ -82,6 +88,14 @@ export interface Dictionary {
   hostResourcesTitle: string;
   hostCpuOwnershipTitle: string;
   hostMemAllocationTitle: string;
+  hostAllocatedCoresSimple: (allocated: number, allocatable: number, free: number) => string;
+  hostOsReservedTooltip: (cores: number, memGb: number, unpinned: boolean) => string;
+  hostSharedPoolReadout: (liveGb: number | null, maxGb: number) => string;
+  hostSharedPoolSoftLimitTooltip: (
+    maxGb: number,
+    highGb: number | null,
+    hostObservedGb: number | null,
+  ) => string;
   hostAllocatedCoresSummary: (
     allocated: number,
     allocatable: number,
@@ -216,6 +230,8 @@ export interface Dictionary {
   launchScriptRequired: string;
   launchSubmitFailed: string;
   launchChooseResources: string;
+  launchRequiredCue: string;
+  launchApprovalTag: string;
   launchSubmitSuccess: (
     jobId: string,
     localUser: string,
@@ -316,6 +332,7 @@ export interface Dictionary {
   pairingCodePlaceholder: string;
   pairingCodeSubmit: string;
   pairingCodeSubmitting: string;
+  pairingModalSubtitle: string;
   pairingErrorPrefix: string;
   pairedAs: (name: string) => string;
   adminBadge: string;
@@ -382,6 +399,207 @@ export interface Dictionary {
   swapComparisonReason: string;
   swapComparisonNote: string;
 
+  // Unified Me workspace (Variant A1)
+  meFilterAll: string;
+  meFilterRunning: (count: number) => string;
+  meFilterQueued: (count: number) => string;
+  meQueuedHeading: (count: number) => string;
+  meShowMoreRunning: (count: number) => string;
+  meShowFewerRunning: string;
+  meShowMoreQueued: (count: number) => string;
+  meShowFewerQueued: string;
+  meHistoryTemplatesTab: (count: number) => string;
+  meHistoryCompletedTab: (count: number) => string;
+  meHistorySearchPlaceholder: string;
+  meHistoryNoMatches: string;
+  meHistoryShowMore: (count: number) => string;
+  meHistoryShowFewer: string;
+  meTaskMemLabel: string;
+  meSharedPoolLabel: string;
+  meMemCapLabel: string;
+  meCpuMemTooltip: (
+    ownGb: number,
+    capGb: number,
+    poolUsedGb: number | null,
+    poolMaxGb: number | null,
+  ) => string;
+  meCopyCommandLabel: string;
+  meCopiedCommandNotice: string;
+  meInboxActiveTab: string;
+  meInboxAllTab: string;
+  meInboxAllCaughtUp: string;
+  meInboxShowMore: (count: number) => string;
+  meInboxShowFewer: string;
+  meQuickAccessTitle: string;
+  meQuickAccessSubtitle: string;
+  meWechatTitle: string;
+  meWechatDisabled: string;
+  meWechatUnbound: string;
+  meWechatPending: string;
+  meWechatBound: string;
+  meWechatSingleSlotWarning: string;
+  meWechatPairBtn: string;
+  meWechatRefreshBtn: string;
+  meWechatUnbindBtn: string;
+  meWechatScanHint: string;
+  meWechatBoundHint: string;
+  meWechatExpired: string;
+  meWechatDisabledHint: string;
+  meWechatCopyLinkBtn: string;
+  meTokensTitle: string;
+  meTokensTooltip: string;
+  meTokensActiveSummary: (count: number) => string;
+  meTokensManage: string;
+  meTokensDone: string;
+  meTokensCurrentShort: string;
+  meTokensRevokedGroup: (count: number) => string;
+  meTokensCreateShort: string;
+  meMcpCardHeadline: string;
+  meMcpCardBody: string;
+  meCancelShort: string;
+  meConfirmShort: string;
+  meEtaPrefix: string;
+  meHistorySelfMetricsTooltip: string;
+  meHistoryInteractiveBadge: string;
+  meHistoryOverReqTooltip: (
+    requested: string,
+    elapsed: string,
+    fillPct: string,
+  ) => string;
+  meHistoryVramTooltip: (
+    usedGb: number,
+    totalGb: number,
+    pct: number | null,
+  ) => string;
+  meHistoryCpuTooltip: (
+    effectiveCores: number | null,
+    allocatedCpus: number,
+    maxRssGb: number | null,
+  ) => string;
+  meHistoryScrollCountHint: (total: number) => string;
+
+  // Admin Usage Overview & Workspace
+  adminUsageTitle: string;
+  adminUsageScopeTooltip: string;
+  adminUsageWorkloadAll: string;
+  adminUsageWorkloadGpu: string;
+  adminUsageWorkloadCpu: string;
+  adminUsageFilterAria: string;
+  adminUsageWindowAria: string;
+  adminUsagePartialOutage: (nodeIds: string[]) => string;
+  adminUsageSearchPlaceholder: (count: number) => string;
+  adminUsageNoUsers: string;
+  adminUsageNoMatches: string;
+  adminUsageNoJobs: string;
+  adminUsageLoading: string;
+  adminUsageLoadingJobs: string;
+  adminUsageLoadError: string;
+  adminUsageJobsCount: (count: number) => string;
+  adminUsageGpuHoursUnit: string;
+  adminUsageCoreHoursUnit: string;
+  adminUsageRowGpuLabel: string;
+  adminUsageRowOverReqLabel: string;
+  adminUsageGradeAttention: string;
+  adminUsageGradeWatch: string;
+  adminUsageGradeHealthy: string;
+  adminUsageGradeLowSample: string;
+  adminUsageGradeHealthyTip: (gpuPct: number, overReqPct: number) => string;
+  adminUsageReasonInsufficient: (minJobs: number) => string;
+  adminUsageReasonLowGpu: (watchPct: number) => string;
+  adminUsageReasonWatchGpu: (watchPct: number, healthyPct: number) => string;
+  adminUsageReasonHighOverReq: (watchPct: number) => string;
+  adminUsageReasonWatchOverReq: (healthyPct: number, watchPct: number) => string;
+  adminUsageMetricGpuUtil: string;
+  adminUsageMetricGpuUtilShort: string;
+  adminUsageMetricGpuUtilTip: string;
+  adminUsageMetricGpuActive: string;
+  adminUsageMetricGpuActiveShort: string;
+  adminUsageMetricGpuActiveTip: string;
+  adminUsageMetricVram: string;
+  adminUsageMetricVramSub: string;
+  adminUsageMetricVramTip: string;
+  adminUsageMetricCpuUtil: string;
+  adminUsageMetricCpuUtilShort: string;
+  adminUsageMetricCpuUtilTip: string;
+  adminUsageMetricWalltime: string;
+  adminUsageMetricWalltimeShort: string;
+  adminUsageMetricWalltimeSub: (completed: number) => string;
+  adminUsageMetricWalltimeTip: string;
+  adminUsageMetricOverReq: string;
+  adminUsageMetricOverReqShort: string;
+  adminUsageMetricOverReqTip: (minHours: number, maxFillPct: number) => string;
+  adminUsageJobCpuRssLabel: string;
+  adminUsageCpuOnlySpec: (cpus: number) => string;
+  adminUsageJobStateRunning: string;
+  adminUsageJobStateCompleted: string;
+  adminUsageJobStateCancelled: string;
+  adminUsageJobStateTimeout: string;
+  adminUsageJobStateFailed: string;
+  adminUsageJobOverReqBadge: string;
+  adminUsageJobOverReqTip: (
+    requested: string,
+    elapsed: string,
+    fillPct: string,
+    minHours: number,
+    maxFillPct: number,
+  ) => string;
+  adminUsageNullGpuTip: string;
+  adminUsageNullCpuRunningTip: string;
+  adminUsageNullCpuTip: string;
+  adminWorkspaceTitle: string;
+  adminWorkspaceRefresh: string;
+  adminWorkspacePendingTitle: string;
+  adminWorkspacePendingEmpty: string;
+  adminWorkspaceHistoryTitle: string;
+  adminWorkspaceHistoryEmpty: string;
+  adminWorkspaceLeaseKind: string;
+  adminWorkspaceLeaseExtKind: string;
+  adminWorkspaceLeaseRequestVerb: string;
+  adminWorkspaceLeaseExtendVerb: string;
+  adminWorkspaceCpuOnlyCores: (cpus: number | null) => string;
+  adminWorkspaceNodesTitle: string;
+  adminWorkspaceNodesCount: (count: number) => string;
+  adminWorkspaceAuditTitle: string;
+  adminWorkspaceAuditEmpty: string;
+  adminNodeRunningShowMore: (count: number) => string;
+  adminNodeRunningShowFewer: string;
+  adminNodeDrainConfirmBtn: string;
+  adminNodeDrainEtaShort: (formatted: string) => string;
+  adminNodeIdleShort: string;
+  adminMaintBtn: string;
+  adminMaintDisabledOnePerNodeTip: string;
+  adminMaintScheduleTip: string;
+  adminMaintActiveLabel: string;
+  adminMaintUpcomingLabel: string;
+  adminMaintExternalBadge: string;
+  adminMaintExternalTip: (reservationName: string) => string;
+  adminMaintCancelBtn: string;
+  adminMaintModalTitle: string;
+  adminMaintModalDesc: string;
+  adminMaintSuggestedDrainPrefix: string;
+  adminMaintSuggestedIdleHint: string;
+  adminMaintUsePostDrainBtn: string;
+  adminMaintStartLabel: string;
+  adminMaintPresetTonight: string;
+  adminMaintPresetEarlyMorning: string;
+  adminMaintDurationLabel: string;
+  adminMaintDurationUnitMin: string;
+  adminMaintCustomMinutesAria: string;
+  adminMaintReasonLabel: string;
+  adminMaintReasonPlaceholder: string;
+  adminMaintPreviewLabel: string;
+  adminMaintSubmitBtn: string;
+  adminMaintErrStartInvalid: string;
+  adminMaintErrStartPast: string;
+  adminMaintErrDurationRange: string;
+  adminMaintErrReasonRequired: string;
+  adminMaintCreatedNotice: (nodeId: string, reservationName: string) => string;
+  adminMaintCancelTitle: string;
+  adminMaintCancelWarning: (nodeId: string) => string;
+  adminMaintCancelKeepBtn: string;
+  adminMaintCancelConfirmBtn: string;
+  adminMaintDeletedNotice: (nodeId: string, reservationName: string) => string;
+
   // Loading & errors
   loadingFleet: string;
   backendErrorTitle: string;
@@ -391,8 +609,9 @@ export interface Dictionary {
 
 const en: Dictionary = {
   locale: "en",
-  appName: "Lab GPU",
+  appName: "LabRack",
   navOverview: "Overview",
+  navMe: "Me",
   navMyJobs: "My Jobs",
   navInbox: "Inbox",
   navAdmin: "Admin",
@@ -405,6 +624,7 @@ const en: Dictionary = {
   staleDemoActive: (id) => `Demo stale: ${id}`,
   clearStaleDemo: "Reset",
   helpQuickStart: "60s Quick Start",
+  githubRepoLabel: "GitHub Repository",
   themeLight: "Light",
   themeDark: "Dark",
 
@@ -412,8 +632,12 @@ const en: Dictionary = {
   onboardingTitle: "Get started in 3 steps",
   onboardingDismiss: "Dismiss",
   onboardingStepsZh: [],
+  onboardingPairInlinePlaceholder: "8-char code",
+  onboardingPairInlineSubmit: "Pair",
 
-  kpiOnlineOffline: "Online / Offline Nodes",
+  kpiOnlineNodes: "Online Nodes",
+  kpiOfflineBadge: (n) => `${n} offline`,
+  kpiOnlineOffline: "Online Nodes",
   kpiFreeTotalGpus: "Free / Total GPUs",
   kpiRunning: "Running",
   kpiExclusiveReserved: "Exclusive Reserved",
@@ -423,7 +647,7 @@ const en: Dictionary = {
   noNodesMatchFilter: "No workstations currently have free GPUs.",
   showAllWorkstations: "Show all workstations",
   colGpuOwnerState: "GPU / Owner & State",
-  colVramCompute: "VRAM · Compute",
+  colVramCompute: "VRAM · GPU-Util",
   gpusFree: (n) => (n === 1 ? "1 GPU free" : `${n} GPUs free`),
   noFreeGpus: "No free GPUs",
   staleUnavailableBanner:
@@ -469,24 +693,43 @@ const en: Dictionary = {
   hostResourcesTitle: "CPU & Memory",
   hostCpuOwnershipTitle: "CPU Core Ownership",
   hostMemAllocationTitle: "Memory Allocation",
+  hostAllocatedCoresSimple: (alloc, allocatable, free) =>
+    `${alloc} / ${allocatable} cores used · ${free} free`,
+  hostOsReservedTooltip: (cores, memGb, unpinned) =>
+    unpinned
+      ? `${cores} cores & ${Math.round(memGb)} GB reserved for OS / SSH (unpinned core IDs).`
+      : `${cores} cores & ${Math.round(memGb)} GB reserved for OS / SSH.`,
+  hostSharedPoolReadout: (liveGb, maxGb) =>
+    liveGb !== null
+      ? `${liveGb.toFixed(1)} / ${Math.round(maxGb)} GB`
+      : `— / ${Math.round(maxGb)} GB`,
+  hostSharedPoolSoftLimitTooltip: (maxGb, highGb, hostObservedGb) => {
+    const base =
+      highGb !== null
+        ? `GPU jobs share ${Math.round(maxGb)} GB of host RAM. Above the ${Math.round(highGb)} GB soft limit, the system applies gentle pressure to reclaim idle memory and keep jobs stable.`
+        : `GPU jobs share ${Math.round(maxGb)} GB of host RAM.`;
+    return hostObservedGb !== null
+      ? `${base} Host total observed: ${hostObservedGb.toFixed(1)} GB.`
+      : base;
+  },
   hostAllocatedCoresSummary: (alloc, allocatable, free, osRes) =>
     osRes > 0
-      ? `Allocated ${alloc} / ${allocatable} cores · ${free} free (+ ${osRes} OS)`
-      : `Allocated ${alloc} / ${allocatable} cores · ${free} free`,
+      ? `${alloc} / ${allocatable} cores used · ${free} free (+ ${osRes} OS)`
+      : `${alloc} / ${allocatable} cores used · ${free} free`,
   hostAllocatedMemSummary: (allocGb, allocatableGb, freeGb, osResGb) =>
     osResGb > 0
       ? `Allocated ${allocGb} / ${allocatableGb} GB · ${freeGb} GB free (+ ${osResGb} GB OS)`
       : `Allocated ${allocGb} / ${allocatableGb} GB · ${freeGb} GB free`,
   hostSharedPoolTitle: "Shared Host RAM Pool",
-  hostSharedPoolSummary: (liveGb, highGb, maxGb) =>
+  hostSharedPoolSummary: (liveGb, _highGb, maxGb) =>
     liveGb !== null
-      ? `Shared pool ${liveGb.toFixed(1)} / ${Math.round(maxGb)} GB${highGb !== null ? ` (throttle ${Math.round(highGb)} GB)` : ""}`
-      : `Shared pool — / ${Math.round(maxGb)} GB`,
+      ? `${liveGb.toFixed(1)} / ${Math.round(maxGb)} GB`
+      : `— / ${Math.round(maxGb)} GB`,
   hostSharedPoolUnavailable: "Shared RAM pool telemetry unavailable",
   hostSharedPoolStale: "Shared RAM pool telemetry stale",
   hostSharedPoolOtherLabel: "Other",
   hostSharedPoolThrottleMarker: (highGb) =>
-    `Pool throttle threshold (memory.high): ${Math.round(highGb)} GB`,
+    `Soft shared RAM limit: ${Math.round(highGb)} GB`,
   hostCpuOnlyPoolSummary: (usedCpus, maxCpus, usedMemGb, maxMemGb) => {
     const parts: string[] = [];
     if (maxCpus !== null) parts.push(`${usedCpus} / ${maxCpus} cores`);
@@ -500,13 +743,13 @@ const en: Dictionary = {
     ]
       .filter(Boolean)
       .join(" / ");
-    return `CPU-only jobs are capped at ${caps} combined to prevent GPU starvation; GPU jobs can use all ${allocCpus} cores / ${Math.round(allocMemGb)} GB.`;
+    return `CPU-only jobs can use up to ${caps} combined so GPU training keeps full host headroom; GPU jobs can use all ${allocCpus} cores / ${Math.round(allocMemGb)} GB.`;
   },
   hostObservedMemLabel: (gb) =>
     gb !== null ? `Host observed: ${gb.toFixed(1)} GB` : "Host observed: — (unavailable)",
   hostOsReservedLabel: "OS / SSH",
   hostOsReservedUnpinnedNote: (count) =>
-    `${count} cores reserved for OS / SSH (count-based CoreSpecCount, unpinned core IDs)`,
+    `${count} cores reserved for OS / SSH (unpinned core IDs)`,
   hostFreeLabel: "Free",
   hostNoActiveJobs: "No active jobs on this workstation.",
   hostPendingCoreAffinity: (jobId, cores) =>
@@ -547,7 +790,7 @@ const en: Dictionary = {
   sparklineCaption: (n) => `Last ${n} poll${n === 1 ? "" : "s"}`,
   sparklineUnavailable: "Live trend unavailable",
   vramLabel: "VRAM",
-  computeLabel: "Compute",
+  computeLabel: "GPU-Util",
   powerLabel: "Power",
   tempLabel: "Temp",
   sampledAgo: (s) => `${s}s ago`,
@@ -575,11 +818,11 @@ const en: Dictionary = {
   launchWalltime: "Walltime",
   launchCommandOptional: "Command",
   launchCommandPlaceholder: "python train.py",
-  launchQuotaHeading: "Default per-GPU quota (slurm.conf)",
+  launchQuotaHeading: "Default per-GPU quota",
   launchQuotaPerGpu: (cpus, mem) => `${cpus} vCPU · ${mem} GB RAM per GPU`,
-  launchQuotaCpuOnlyHeading: "CPU-only pool defaults (slurm.conf)",
+  launchQuotaCpuOnlyHeading: "CPU-only pool defaults",
   launchQuotaPerCpu: (memPerCpu, partition) =>
-    `${memPerCpu} GB RAM per CPU · routes to partition "${partition}"`,
+    `${memPerCpu} GB RAM per CPU · routes to "${partition}" pool`,
   launchQuotaCpuOnlyCap: (maxCpus, maxMemGb, maxWallLabel) => {
     const caps = [
       maxCpus !== null ? `${maxCpus} cores` : null,
@@ -589,12 +832,12 @@ const en: Dictionary = {
       .join(" / ");
     return caps
       ? `CPU-only pool limit: ${caps} max · walltime up to ${maxWallLabel}`
-      : `CPU-only partition walltime limit: up to ${maxWallLabel}`;
+      : `CPU-only pool walltime limit: up to ${maxWallLabel}`;
   },
   launchQuotaSelected: (gpus, cpus, mem) =>
-    `${gpus} GPU${gpus > 1 ? "s" : ""} → ${cpus} vCPU · ${mem} GB RAM (cgroup enforced)`,
+    `${gpus} GPU${gpus > 1 ? "s" : ""} → ${cpus} vCPU · ${mem} GB RAM`,
   launchQuotaSelectedCpuOnly: (cpus, mem, partition) =>
-    `CPU-only (${partition}) → ${cpus} vCPU · ${mem} GB RAM (cgroup enforced)`,
+    `CPU-only (${partition}) → ${cpus} vCPU · ${mem} GB RAM`,
   launchCustomizeQuotas: "Customize CPU / RAM",
   launchHideQuotas: "Use default CPU / RAM",
   launchCpuCoresOptional: "CPU Cores",
@@ -621,6 +864,8 @@ const en: Dictionary = {
     "Direct Web submission requires an existing local script path on this workstation.",
   launchSubmitFailed: "Job submission failed",
   launchChooseResources: "Choose GPUs or CPU only, then choose a time limit.",
+  launchRequiredCue: "Required",
+  launchApprovalTag: "Approval",
   launchSubmitSuccess: (jobId, localUser, cpus, memGb, isCpuOnly) =>
     isCpuOnly
       ? `Submitted CPU-only job #${jobId} as ${localUser} (${cpus} vCPU · ${memGb} GB RAM)`
@@ -639,9 +884,9 @@ const en: Dictionary = {
   copied: "Copied",
 
   drawerObservedTitle: "Observed Usage",
-  drawerObservedNote: "Point-in-time telemetry — never treated as free capacity.",
+  drawerObservedNote: "Live snapshot of current device usage.",
   drawerReservedTitle: "Resource Reservations",
-  drawerEnforceableTitle: "Enforceable Limits",
+  drawerEnforceableTitle: "Resource Limits",
   drawerVramPolicyLabel: "VRAM Policy",
   drawerVramPolicy: "Whole-GPU exclusive (observed, not sliced)",
   drawerGpuIsolation: "GPU Isolation",
@@ -663,7 +908,7 @@ const en: Dictionary = {
   drawerSampledAt: "Sampled",
   drawerMemCtrl: "Mem Ctrl",
   drawerNoActiveReservation: "No active scheduled job on this GPU.",
-  drawerNotEnforcedYet: "Enforced by cgroups once the job starts.",
+  drawerNotEnforcedYet: "Applied automatically once the job starts.",
   drawerQuickDebugTitle: "Quick Interactive Lease",
   drawerUseLabCmd: "lab CLI",
   drawerUseSlurmCmd: "Slurm",
@@ -734,6 +979,8 @@ const en: Dictionary = {
   pairingCodePlaceholder: "ABCD2345",
   pairingCodeSubmit: "Pair Browser",
   pairingCodeSubmitting: "Pairing…",
+  pairingModalSubtitle:
+    "Run `lab auth web` on any workstation and paste the 8-character code below.",
   pairingErrorPrefix: "Pairing failed",
   pairedAs: (name) => name,
   adminBadge: "Admin",
@@ -810,6 +1057,230 @@ const en: Dictionary = {
   swapComparisonReason: "Reason",
   swapComparisonNote: "Note",
 
+  meFilterAll: "All",
+  meFilterRunning: (n) => `Run (${n})`,
+  meFilterQueued: (n) => `Queue (${n})`,
+  meQueuedHeading: (n) => `Queued (${n})`,
+  meShowMoreRunning: (n) => `Show ${n} more running`,
+  meShowFewerRunning: "Show fewer running",
+  meShowMoreQueued: (n) => `Show ${n} more queued`,
+  meShowFewerQueued: "Show fewer queued",
+  meHistoryTemplatesTab: (n) => `Templates (${n})`,
+  meHistoryCompletedTab: (n) => `Completed (${n})`,
+  meHistorySearchPlaceholder: "Filter by command, script, or node…",
+  meHistoryNoMatches: "No matching history entries",
+  meHistoryShowMore: (n) => `Show ${n} more`,
+  meHistoryShowFewer: "Show fewer",
+  meTaskMemLabel: "Task",
+  meSharedPoolLabel: "Pool",
+  meMemCapLabel: "Cap",
+  meCpuMemTooltip: (ownGb, capGb, poolUsedGb, poolMaxGb) =>
+    poolUsedGb !== null && poolMaxGb !== null
+      ? `Blue: this job's live memory (${ownGb.toFixed(1)} GB of ${Math.round(capGb)} GB cap). Gray: rest of shared pool (${poolUsedGb.toFixed(1)} / ${Math.round(poolMaxGb)} GB total).`
+      : `This job's live memory (${ownGb.toFixed(1)} GB of ${Math.round(capGb)} GB cap).`,
+  meCopyCommandLabel: "Copy command",
+  meCopiedCommandNotice: "Command copied",
+  meInboxActiveTab: "Active",
+  meInboxAllTab: "All",
+  meInboxAllCaughtUp: "All caught up",
+  meInboxShowMore: (n) => `Show ${n} more messages`,
+  meInboxShowFewer: "Show fewer messages",
+  meQuickAccessTitle: "Quick Access",
+  meQuickAccessSubtitle: "Reach LabRack from your AI Agent or WeChat",
+  meWechatTitle: "Personal WeChat",
+  meWechatDisabled: "Disabled",
+  meWechatUnbound: "Not paired",
+  meWechatPending: "Waiting for scan",
+  meWechatBound: "Paired",
+  meWechatSingleSlotWarning:
+    "Personal WeChat supports only 1 ClawBot. Scanning here replaces any existing personal ClawBot — use Tokens (MCP) below instead.",
+  meWechatPairBtn: "Pair with QR",
+  meWechatRefreshBtn: "Refresh QR",
+  meWechatUnbindBtn: "Unbind",
+  meWechatScanHint:
+    "Scan with personal WeChat and confirm on your phone. Auto-detects pairing.",
+  meWechatBoundHint: "Message the bot anytime in WeChat to check GPUs",
+  meWechatExpired: "QR expired — generate a new code to pair.",
+  meWechatDisabledHint: "WeChat ClawBot is disabled on this Hub.",
+  meWechatCopyLinkBtn: "Copy link",
+  meTokensTitle: "Tokens",
+  meTokensTooltip:
+    "Keeps this browser signed in without passwords and authorizes CLI (lab) or AI Agents (MCP) to act on your behalf. Revoking takes effect immediately.",
+  meTokensActiveSummary: (n) => `${n} active · Browser, CLI & Agent access`,
+  meTokensManage: "Manage",
+  meTokensDone: "Done",
+  meTokensCurrentShort: "Current",
+  meTokensRevokedGroup: (n) => `Revoked (${n})`,
+  meTokensCreateShort: "Create",
+  meMcpCardHeadline: "Want your AI Agent to check GPUs or submit jobs?",
+  meMcpCardBody:
+    "Run this once on any workstation to generate ready-to-paste MCP configs.",
+  meCancelShort: "Cancel",
+  meConfirmShort: "Confirm",
+  meEtaPrefix: "ETA",
+  meHistorySelfMetricsTooltip:
+    "Click any completed job card to inspect your private resource efficiency metrics; interactive sessions are never flagged.",
+  meHistoryInteractiveBadge: "Interactive",
+  meHistoryOverReqTooltip: (requested, elapsed, fillPct) =>
+    `Requested ${requested}, ran ${elapsed} (${fillPct} used). Closer walltime estimates help Slurm backfill your jobs sooner. Visible only to you.`,
+  meHistoryVramTooltip: (usedGb, totalGb, pct) =>
+    `Mean VRAM ${usedGb.toFixed(1)} / ${Math.round(totalGb)} GB${pct !== null ? ` (${Math.round(pct)}% of card)` : ""}`,
+  meHistoryCpuTooltip: (effectiveCores, allocatedCpus, maxRssGb) => {
+    const cores =
+      effectiveCores !== null
+        ? `${effectiveCores.toFixed(1)}/${allocatedCpus}`
+        : `—/${allocatedCpus}`;
+    const rss = maxRssGb !== null ? `${maxRssGb.toFixed(1)} GB` : "—";
+    return `Effective ${cores} cores · Peak RSS ${rss}`;
+  },
+  meHistoryScrollCountHint: (total) => `${total} total (scrollable)`,
+
+  adminUsageTitle: "Usage Overview",
+  adminUsageScopeTooltip:
+    "Batch sbatch jobs (≥ 1m) only; excludes Interactive Leases and srun/salloc. Read-only indicator — never auto-kills jobs.",
+  adminUsageWorkloadAll: "All",
+  adminUsageWorkloadGpu: "GPU",
+  adminUsageWorkloadCpu: "CPU-only",
+  adminUsageFilterAria: "Workload filter",
+  adminUsageWindowAria: "Observation window",
+  adminUsagePartialOutage: (nodeIds) =>
+    `Partial data (${nodeIds.join(", ")} unreachable)`,
+  adminUsageSearchPlaceholder: (count) => `Filter ${count} users…`,
+  adminUsageNoUsers: "No qualifying batch jobs in this window.",
+  adminUsageNoMatches: "No matching users.",
+  adminUsageNoJobs: "No matching batch jobs for this user.",
+  adminUsageLoading: "Loading usage overview…",
+  adminUsageLoadingJobs: "Loading user jobs…",
+  adminUsageLoadError: "Failed to load usage overview",
+  adminUsageJobsCount: (count) => (count === 1 ? "1 job" : `${count} jobs`),
+  adminUsageGpuHoursUnit: "GPU-h",
+  adminUsageCoreHoursUnit: "Core-h",
+  adminUsageRowGpuLabel: "GPU",
+  adminUsageRowOverReqLabel: "Over",
+  adminUsageGradeAttention: "Attention",
+  adminUsageGradeWatch: "Watch",
+  adminUsageGradeHealthy: "Healthy",
+  adminUsageGradeLowSample: "Low sample",
+  adminUsageGradeHealthyTip: (gpuPct, overReqPct) =>
+    `Avg GPU utilization ≥ ${Math.round(gpuPct)}% and over-request rate < ${Math.round(overReqPct)}%`,
+  adminUsageReasonInsufficient: (minJobs) =>
+    `Fewer than ${minJobs} qualifying batch jobs in window`,
+  adminUsageReasonLowGpu: (watchPct) =>
+    `Avg GPU utilization < ${Math.round(watchPct)}%`,
+  adminUsageReasonWatchGpu: (watchPct, healthyPct) =>
+    `Avg GPU utilization ${Math.round(watchPct)}%–${Math.round(healthyPct)}%`,
+  adminUsageReasonHighOverReq: (watchPct) =>
+    `Over-request rate ≥ ${Math.round(watchPct)}%`,
+  adminUsageReasonWatchOverReq: (healthyPct, watchPct) =>
+    `Over-request rate ${Math.round(healthyPct)}%–${Math.round(watchPct)}%`,
+  adminUsageMetricGpuUtil: "GPU Util",
+  adminUsageMetricGpuUtilShort: "GPU Util",
+  adminUsageMetricGpuUtilTip:
+    "Mean NVML GPU compute utilization across sampled batch jobs; sub-caption shows sampled/total GPU jobs.",
+  adminUsageMetricGpuActive: "GPU Active",
+  adminUsageMetricGpuActiveShort: "GPU Active",
+  adminUsageMetricGpuActiveTip:
+    "Share of samples showing useful GPU activity (compute >10%, mem_ctrl >10%, or power >30% TDP).",
+  adminUsageMetricVram: "Avg VRAM",
+  adminUsageMetricVramSub: "of VRAM",
+  adminUsageMetricVramTip:
+    "Mean VRAM usage normalized to card capacity across 24G / 48G / 86G GPUs; job cards show concrete GB.",
+  adminUsageMetricCpuUtil: "CPU Util",
+  adminUsageMetricCpuUtilShort: "CPU Util",
+  adminUsageMetricCpuUtilTip:
+    "TotalCPU divided by AllocCPUS × Elapsed across all GPU and CPU-only batch jobs.",
+  adminUsageMetricWalltime: "Walltime Used",
+  adminUsageMetricWalltimeShort: "Walltime",
+  adminUsageMetricWalltimeSub: (completed) => `${completed} done`,
+  adminUsageMetricWalltimeTip:
+    "Median Elapsed / Timelimit across completed batch jobs (≥ 1m).",
+  adminUsageMetricOverReq: "Over-Requested",
+  adminUsageMetricOverReqShort: "Over-Req",
+  adminUsageMetricOverReqTip: (minHours, maxFillPct) =>
+    `Share of completed jobs with Timelimit ≥ ${Math.round(minHours)}h and Elapsed/Timelimit < ${Math.round(maxFillPct)}%, which blocks Slurm backfill.`,
+  adminUsageJobCpuRssLabel: "CPU / RSS",
+  adminUsageCpuOnlySpec: (cpus) => `${cpus}c CPU`,
+  adminUsageJobStateRunning: "Running",
+  adminUsageJobStateCompleted: "Completed",
+  adminUsageJobStateCancelled: "Cancelled",
+  adminUsageJobStateTimeout: "Timeout",
+  adminUsageJobStateFailed: "Failed",
+  adminUsageJobOverReqBadge: "Over-requested",
+  adminUsageJobOverReqTip: (requested, elapsed, fillPct, minHours, maxFillPct) =>
+    `Requested ${requested}, ran ${elapsed} (${fillPct}) — meets ≥ ${Math.round(minHours)}h and < ${Math.round(maxFillPct)}% over-request threshold.`,
+  adminUsageNullGpuTip:
+    "CPU-only job or pre-rollout run without GPU metric samples.",
+  adminUsageNullCpuRunningTip:
+    "Job is still running; CPU and MaxRSS settle upon completion.",
+  adminUsageNullCpuTip: "No CPU/RSS accounting reported by Slurm.",
+  adminWorkspaceTitle: "Admin Workspace",
+  adminWorkspaceRefresh: "Refresh",
+  adminWorkspacePendingTitle: "Pending Approvals",
+  adminWorkspacePendingEmpty: "No pending approval requests.",
+  adminWorkspaceHistoryTitle: "Approval History",
+  adminWorkspaceHistoryEmpty: "No resolved approval history yet.",
+  adminWorkspaceLeaseKind: "Interactive Lease",
+  adminWorkspaceLeaseExtKind: "Lease Extension",
+  adminWorkspaceLeaseRequestVerb: "requested",
+  adminWorkspaceLeaseExtendVerb: "extended",
+  adminWorkspaceCpuOnlyCores: (cpus) =>
+    cpus ? `CPU-only (${cpus}c)` : "CPU-only",
+  adminWorkspaceNodesTitle: "Node Controls",
+  adminWorkspaceNodesCount: (count) =>
+    count === 1 ? "1 node" : `${count} nodes`,
+  adminWorkspaceAuditTitle: "Immutable Audit Log",
+  adminWorkspaceAuditEmpty: "No audit events recorded yet.",
+  adminNodeRunningShowMore: (count) =>
+    count === 1 ? "Show 1 more running job" : `Show ${count} more running jobs`,
+  adminNodeRunningShowFewer: "Show fewer running jobs",
+  adminNodeDrainConfirmBtn: "Confirm Drain",
+  adminNodeDrainEtaShort: (formatted) => `Drain ~${formatted}`,
+  adminNodeIdleShort: "Idle",
+  adminMaintBtn: "Schedule Maintenance",
+  adminMaintDisabledOnePerNodeTip:
+    "At most 1 LabRack maintenance window per node. Cancel the existing window first.",
+  adminMaintScheduleTip:
+    "Schedule a future Slurm MAINT window without interrupting running jobs.",
+  adminMaintActiveLabel: "In Maintenance",
+  adminMaintUpcomingLabel: "Scheduled MAINT",
+  adminMaintExternalBadge: "External",
+  adminMaintExternalTip: (name) =>
+    `External non-LabRack Slurm reservation (${name}). Read-only here.`,
+  adminMaintCancelBtn: "Cancel",
+  adminMaintModalTitle: "Schedule Maintenance",
+  adminMaintModalDesc:
+    "Creates a native Slurm MAINT reservation: short jobs finishing before start still run, active jobs are untouched, and overlapping jobs wait until maintenance ends.",
+  adminMaintSuggestedDrainPrefix: "Running jobs clear around: ",
+  adminMaintSuggestedIdleHint:
+    "Node is currently idle — any future start time works.",
+  adminMaintUsePostDrainBtn: "Use post-drain time",
+  adminMaintStartLabel: "Start time (local)",
+  adminMaintPresetTonight: "Tonight 22:00",
+  adminMaintPresetEarlyMorning: "01:00 AM",
+  adminMaintDurationLabel: "Duration (15m – 7d)",
+  adminMaintDurationUnitMin: "min",
+  adminMaintCustomMinutesAria: "Custom duration in minutes",
+  adminMaintReasonLabel: "Reason (logged to audit trail)",
+  adminMaintReasonPlaceholder:
+    "e.g. C1/C2 Slurm cutover or NVIDIA driver update",
+  adminMaintPreviewLabel: "Window preview",
+  adminMaintSubmitBtn: "Schedule Maintenance",
+  adminMaintErrStartInvalid: "Choose a valid start time.",
+  adminMaintErrStartPast: "Start time must be strictly in the future.",
+  adminMaintErrDurationRange:
+    "Duration must be between 15 minutes and 7 days (10,080m).",
+  adminMaintErrReasonRequired:
+    "Enter a single-line maintenance reason (1–200 characters).",
+  adminMaintCreatedNotice: (nodeId, name) =>
+    `Scheduled maintenance window ${name} on ${nodeId}.`,
+  adminMaintCancelTitle: "Cancel Maintenance Window",
+  adminMaintCancelWarning: (nodeId) =>
+    `Delete this Slurm maintenance reservation on ${nodeId}? Jobs spanning this window will be schedulable immediately and the action is audited.`,
+  adminMaintCancelKeepBtn: "Keep Window",
+  adminMaintCancelConfirmBtn: "Cancel Maintenance",
+  adminMaintDeletedNotice: (nodeId, name) =>
+    `Cancelled maintenance window ${name} on ${nodeId}.`,
+
   loadingFleet: "Loading workstations…",
   backendErrorTitle: "Unable to reach Lab GPU helper",
   retry: "Retry",
@@ -818,8 +1289,9 @@ const en: Dictionary = {
 
 const zh: Dictionary = {
   locale: "zh",
-  appName: "实验室算力",
+  appName: "LabRack",
   navOverview: "资源总览",
+  navMe: "我的",
   navMyJobs: "我的任务",
   navInbox: "信箱",
   navAdmin: "管理员",
@@ -832,11 +1304,12 @@ const zh: Dictionary = {
   staleDemoActive: (id) => `演示过期节点: ${id}`,
   clearStaleDemo: "恢复正常",
   helpQuickStart: "60 秒上手指南",
+  githubRepoLabel: "GitHub 仓库",
   themeLight: "浅色",
   themeDark: "深色",
 
   onboardingBadge: (s) => `${s} 秒上手`,
-  onboardingTitle: "三步开始使用算力",
+  onboardingTitle: "三步开始使用实验室工作站",
   onboardingDismiss: "收起",
   onboardingStepsZh: [
     {
@@ -852,8 +1325,12 @@ const zh: Dictionary = {
       summary: "不急可一键让位，紧急实验可发起透明换位，所有提醒均为一对一私信。",
     },
   ],
+  onboardingPairInlinePlaceholder: "输入 8 位配对码",
+  onboardingPairInlineSubmit: "配对",
 
-  kpiOnlineOffline: "在线 / 离线节点",
+  kpiOnlineNodes: "在线节点",
+  kpiOfflineBadge: (n) => `${n} 离线`,
+  kpiOnlineOffline: "在线节点",
   kpiFreeTotalGpus: "空闲 / 总 GPU",
   kpiRunning: "运行中",
   kpiExclusiveReserved: "独占预留",
@@ -863,7 +1340,7 @@ const zh: Dictionary = {
   noNodesMatchFilter: "当前没有包含空闲 GPU 的工作站。",
   showAllWorkstations: "显示全部工作站",
   colGpuOwnerState: "设备 / 归属与状态",
-  colVramCompute: "显存 · 算力",
+  colVramCompute: "显存 · 利用率",
   gpusFree: (n) => `${n} 张 GPU 空闲`,
   noFreeGpus: "暂无空闲 GPU",
   staleUnavailableBanner: "监控数据已过期 — 该工作站 GPU 绝不视为空闲。",
@@ -875,8 +1352,8 @@ const zh: Dictionary = {
   healthOffline: "离线",
   healthUnknown: "未知",
   stateFree: "空闲",
-  stateBatch: "Batch",
-  stateDev: "Dev",
+  stateBatch: "训练中",
+  stateDev: "交互调试",
   stateReserved: "独占预留",
   stateExternal: "外部占用",
   stateOffline: "离线",
@@ -906,24 +1383,43 @@ const zh: Dictionary = {
   hostResourcesTitle: "CPU 与内存分配",
   hostCpuOwnershipTitle: "CPU 核心归属",
   hostMemAllocationTitle: "内存配额分段",
+  hostAllocatedCoresSimple: (alloc, allocatable, free) =>
+    `${alloc} / ${allocatable} 核已用 · ${free} 核空闲`,
+  hostOsReservedTooltip: (cores, memGb, unpinned) =>
+    unpinned
+      ? `为系统与 SSH 预留 ${cores} 核与 ${Math.round(memGb)} GB 内存（未绑定固定核号）。`
+      : `为系统与 SSH 预留 ${cores} 核与 ${Math.round(memGb)} GB 内存。`,
+  hostSharedPoolReadout: (liveGb, maxGb) =>
+    liveGb !== null
+      ? `${liveGb.toFixed(1)} / ${Math.round(maxGb)} GB`
+      : `— / ${Math.round(maxGb)} GB`,
+  hostSharedPoolSoftLimitTooltip: (maxGb, highGb, hostObservedGb) => {
+    const base =
+      highGb !== null
+        ? `所有 GPU 任务共享 ${Math.round(maxGb)} GB 主机内存。软共享上限为 ${Math.round(highGb)} GB，超过上限时系统会温和施加压力促使进程回收闲置内存，保持运行稳定。`
+        : `所有 GPU 任务共享 ${Math.round(maxGb)} GB 主机内存。`;
+    return hostObservedGb !== null
+      ? `${base} 当前主机总实测内存：${hostObservedGb.toFixed(1)} GB。`
+      : base;
+  },
   hostAllocatedCoresSummary: (alloc, allocatable, free, osRes) =>
     osRes > 0
-      ? `已分配 ${alloc} / ${allocatable} 核 · 空闲 ${free} 核（+${osRes} 核 OS 预留）`
-      : `已分配 ${alloc} / ${allocatable} 核 · 空闲 ${free} 核`,
+      ? `${alloc} / ${allocatable} 核已用 · ${free} 核空闲（+${osRes} 核 OS 预留）`
+      : `${alloc} / ${allocatable} 核已用 · ${free} 核空闲`,
   hostAllocatedMemSummary: (allocGb, allocatableGb, freeGb, osResGb) =>
     osResGb > 0
       ? `已分配 ${allocGb} / ${allocatableGb} GB · 空闲 ${freeGb} GB（+${osResGb} GB OS 预留）`
       : `已分配 ${allocGb} / ${allocatableGb} GB · 空闲 ${freeGb} GB`,
   hostSharedPoolTitle: "共享主机内存池",
-  hostSharedPoolSummary: (liveGb, highGb, maxGb) =>
+  hostSharedPoolSummary: (liveGb, _highGb, maxGb) =>
     liveGb !== null
-      ? `共享内存池 ${liveGb.toFixed(1)} / ${Math.round(maxGb)} GB${highGb !== null ? `（软限 ${Math.round(highGb)} GB）` : ""}`
-      : `共享内存池 — / ${Math.round(maxGb)} GB`,
+      ? `${liveGb.toFixed(1)} / ${Math.round(maxGb)} GB`
+      : `— / ${Math.round(maxGb)} GB`,
   hostSharedPoolUnavailable: "共享内存池遥测不可用",
   hostSharedPoolStale: "共享内存池遥测已过期",
   hostSharedPoolOtherLabel: "其他",
   hostSharedPoolThrottleMarker: (highGb) =>
-    `共享池限流阈值（memory.high）：${Math.round(highGb)} GB`,
+    `软共享内存上限：${Math.round(highGb)} GB`,
   hostCpuOnlyPoolSummary: (usedCpus, maxCpus, usedMemGb, maxMemGb) => {
     const parts: string[] = [];
     if (maxCpus !== null) parts.push(`${usedCpus} / ${maxCpus} 核`);
@@ -937,13 +1433,13 @@ const zh: Dictionary = {
     ]
       .filter(Boolean)
       .join(" / ");
-    return `纯 CPU 任务合计上限为 ${caps} 以防止 GPU 饥饿；GPU 任务可使用全部 ${allocCpus} 核 / ${Math.round(allocMemGb)} GB。`;
+    return `纯 CPU 任务合计最多使用 ${caps}，为 GPU 训练留出充足的系统余量；GPU 任务可使用全部 ${allocCpus} 核 / ${Math.round(allocMemGb)} GB。`;
   },
   hostObservedMemLabel: (gb) =>
     gb !== null ? `主机总实测：${gb.toFixed(1)} GB` : "主机总实测：—（暂不可读）",
-  hostOsReservedLabel: "OS / SSH 预留",
+  hostOsReservedLabel: "OS / SSH",
   hostOsReservedUnpinnedNote: (count) =>
-    `${count} 核预留给 OS / SSH（按数量预留 CoreSpecCount，未绑定固定核号）`,
+    `${count} 核预留给 OS / SSH（未绑定固定核号）`,
   hostFreeLabel: "空闲",
   hostNoActiveJobs: "当前工作站没有运行中的任务。",
   hostPendingCoreAffinity: (jobId, cores) =>
@@ -982,7 +1478,7 @@ const zh: Dictionary = {
   sparklineCaption: (n) => `近 ${n} 次采样`,
   sparklineUnavailable: "暂无实时趋势",
   vramLabel: "显存",
-  computeLabel: "算力",
+  computeLabel: "利用率",
   powerLabel: "功耗",
   tempLabel: "温度",
   sampledAgo: (s) => `${s} 秒前`,
@@ -1010,11 +1506,11 @@ const zh: Dictionary = {
   launchWalltime: "最长时长",
   launchCommandOptional: "执行命令",
   launchCommandPlaceholder: "python train.py",
-  launchQuotaHeading: "每卡默认配额（slurm.conf）",
+  launchQuotaHeading: "每卡默认配额",
   launchQuotaPerGpu: (cpus, mem) => `每卡默认 ${cpus} vCPU · ${mem} GB 内存`,
-  launchQuotaCpuOnlyHeading: "纯 CPU 池默认配额（slurm.conf）",
+  launchQuotaCpuOnlyHeading: "纯 CPU 池默认配额",
   launchQuotaPerCpu: (memPerCpu, partition) =>
-    `每核默认 ${memPerCpu} GB 内存 · 自动路由至 "${partition}" 分区`,
+    `每核默认 ${memPerCpu} GB 内存 · 自动路由至「${partition}」池`,
   launchQuotaCpuOnlyCap: (maxCpus, maxMemGb, maxWallLabel) => {
     const caps = [
       maxCpus !== null ? `${maxCpus} 核` : null,
@@ -1024,12 +1520,12 @@ const zh: Dictionary = {
       .join(" / ");
     return caps
       ? `纯 CPU 池总上限：${caps} · 最长时长 ${maxWallLabel}`
-      : `纯 CPU 分区最长时长：${maxWallLabel}`;
+      : `纯 CPU 池最长时长：${maxWallLabel}`;
   },
   launchQuotaSelected: (gpus, cpus, mem) =>
-    `${gpus} 卡 → ${cpus} vCPU · ${mem} GB 内存（cgroup 硬隔离）`,
+    `${gpus} 卡 → ${cpus} vCPU · ${mem} GB 内存`,
   launchQuotaSelectedCpuOnly: (cpus, mem, partition) =>
-    `纯 CPU (${partition}) → ${cpus} vCPU · ${mem} GB 内存（cgroup 硬隔离）`,
+    `纯 CPU (${partition}) → ${cpus} vCPU · ${mem} GB 内存`,
   launchCustomizeQuotas: "自定义 CPU / 内存",
   launchHideQuotas: "使用默认 CPU / 内存",
   launchCpuCoresOptional: "CPU 核数",
@@ -1051,11 +1547,13 @@ const zh: Dictionary = {
       .join(" / ");
     return `超出纯 CPU 池上限（${caps}），可能被 Slurm 拒绝或长时间挂起。`;
   },
-  launchWorkDirRequired: "请填写目标工作站上的工作目录路径（work_dir）。",
+  launchWorkDirRequired: "请填写目标工作站上的工作目录路径。",
   launchScriptRequired:
-    "网页直接提交需要填写目标工作站上已有的本地脚本路径（script_path）。",
+    "网页直接提交需要填写目标工作站上已有的本地脚本路径。",
   launchSubmitFailed: "提交任务失败",
   launchChooseResources: "请选择 GPU 数量或纯 CPU，再选择时限。",
+  launchRequiredCue: "请选择",
+  launchApprovalTag: "需审批",
   launchSubmitSuccess: (jobId, localUser, cpus, memGb, isCpuOnly) =>
     isCpuOnly
       ? `已提交纯 CPU 任务 #${jobId}（${localUser}，${cpus} vCPU · ${memGb} GB 内存）`
@@ -1073,10 +1571,10 @@ const zh: Dictionary = {
   copy: "复制",
   copied: "已复制",
 
-  drawerObservedTitle: "观测使用量",
-  drawerObservedNote: "瞬时观测数据，绝不作为空闲可分配容量。",
+  drawerObservedTitle: "实时观测",
+  drawerObservedNote: "当前实时读数，仅反映此刻使用情况。",
   drawerReservedTitle: "调度预留与归属",
-  drawerEnforceableTitle: "内核强制上限",
+  drawerEnforceableTitle: "资源配额上限",
   drawerVramPolicyLabel: "显存策略",
   drawerVramPolicy: "整卡独占（仅观测，不切分显存）",
   drawerGpuIsolation: "GPU 隔离",
@@ -1098,7 +1596,7 @@ const zh: Dictionary = {
   drawerSampledAt: "采样时间",
   drawerMemCtrl: "显存带宽",
   drawerNoActiveReservation: "当前该卡无运行中的调度任务。",
-  drawerNotEnforcedYet: "任务启动后由内核 cgroup 强制生效。",
+  drawerNotEnforcedYet: "任务开始运行后自动生效。",
   drawerQuickDebugTitle: "一键交互调试租约",
   drawerUseLabCmd: "lab 命令",
   drawerUseSlurmCmd: "Slurm",
@@ -1144,7 +1642,7 @@ const zh: Dictionary = {
   drawerReason: "用途说明",
   drawerAttentionExternal:
     "检测到非 Slurm 托管的外部进程。已自动排除调度，绝不自动强杀。",
-  drawerAttentionLowCompute: "观测到持续低算力占用。仅温和提醒，绝不自动强杀。",
+  drawerAttentionLowCompute: "观测到持续低利用率。仅温和提醒，绝不自动强杀。",
 
   pairingTitle: "10 秒零密码配对浏览器",
   pairingSubtitle:
@@ -1168,6 +1666,7 @@ const zh: Dictionary = {
   pairingCodePlaceholder: "ABCD2345",
   pairingCodeSubmit: "配对浏览器",
   pairingCodeSubmitting: "正在配对…",
+  pairingModalSubtitle: "在任意工作站运行 `lab auth web`，将 8 位配对码填入下方即可。",
   pairingErrorPrefix: "配对失败",
   pairedAs: (name) => name,
   adminBadge: "管理员",
@@ -1239,6 +1738,223 @@ const zh: Dictionary = {
   swapComparisonRequester: "请求方任务",
   swapComparisonReason: "原因",
   swapComparisonNote: "附言",
+
+  meFilterAll: "全部",
+  meFilterRunning: (n) => `运行 (${n})`,
+  meFilterQueued: (n) => `排队 (${n})`,
+  meQueuedHeading: (n) => `排队中 (${n})`,
+  meShowMoreRunning: (n) => `展开其余 ${n} 个运行中任务`,
+  meShowFewerRunning: "收起运行中任务",
+  meShowMoreQueued: (n) => `展开其余 ${n} 个排队任务`,
+  meShowFewerQueued: "收起排队列表",
+  meHistoryTemplatesTab: (n) => `模板 (${n})`,
+  meHistoryCompletedTab: (n) => `已完成 (${n})`,
+  meHistorySearchPlaceholder: "按命令、脚本或节点快速筛选…",
+  meHistoryNoMatches: "没有匹配的历史任务",
+  meHistoryShowMore: (n) => `展开其余 ${n} 条记录`,
+  meHistoryShowFewer: "收起历史列表",
+  meTaskMemLabel: "本任务",
+  meSharedPoolLabel: "共享池",
+  meMemCapLabel: "上限",
+  meCpuMemTooltip: (ownGb, capGb, poolUsedGb, poolMaxGb) =>
+    poolUsedGb !== null && poolMaxGb !== null
+      ? `蓝色为本任务当前实测内存（${ownGb.toFixed(1)} GB，配额 ${Math.round(capGb)} GB）；灰色为所在节点共享内存池其余占用（总计 ${poolUsedGb.toFixed(1)} / ${Math.round(poolMaxGb)} GB）。`
+      : `本任务当前实测内存为 ${ownGb.toFixed(1)} GB（配额 ${Math.round(capGb)} GB）。`,
+  meCopyCommandLabel: "复制命令",
+  meCopiedCommandNotice: "已复制进程命令",
+  meInboxActiveTab: "待处理",
+  meInboxAllTab: "全部",
+  meInboxAllCaughtUp: "已全部处理，暂无新消息",
+  meInboxShowMore: (n) => `展开其余 ${n} 条消息`,
+  meInboxShowFewer: "收起部分消息",
+  meQuickAccessTitle: "快捷接入",
+  meQuickAccessSubtitle: "通过 AI Agent 或个人微信随时访问 LabRack",
+  meWechatTitle: "个人微信",
+  meWechatDisabled: "未启用",
+  meWechatUnbound: "未绑定",
+  meWechatPending: "等待扫码",
+  meWechatBound: "已绑定",
+  meWechatSingleSlotWarning:
+    "个人微信仅支持绑定 1 个 ClawBot。若你已有自己的个人 ClawBot，在此扫码会覆盖原机器人——可改用下方「令牌（MCP）」接入。",
+  meWechatPairBtn: "扫码绑定微信",
+  meWechatRefreshBtn: "刷新二维码",
+  meWechatUnbindBtn: "解除绑定",
+  meWechatScanHint: "请用个人微信扫一扫并在手机上确认，系统会自动完成绑定。",
+  meWechatBoundHint: "随时在微信向机器人发消息即可查卡",
+  meWechatExpired: "二维码已过期，请重新生成后再扫。",
+  meWechatDisabledHint: "管理员暂未在当前 Hub 启用微信 ClawBot。",
+  meWechatCopyLinkBtn: "复制链接",
+  meTokensTitle: "令牌",
+  meTokensTooltip:
+    "用于保持当前浏览器免密登录，以及授权命令行工具（lab）或 AI 助手（MCP）代表你查询与提交任务。撤销后对应权限立即失效。",
+  meTokensActiveSummary: (n) => `${n} 个生效 · 管理浏览器、CLI 与 Agent 授权`,
+  meTokensManage: "管理",
+  meTokensDone: "收起",
+  meTokensCurrentShort: "当前",
+  meTokensRevokedGroup: (n) => `已撤销记录 (${n})`,
+  meTokensCreateShort: "生成",
+  meMcpCardHeadline: "想让 AI Agent 帮你查卡、提交作业或发起申请？",
+  meMcpCardBody:
+    "在任意工作站终端运行下方命令，即可自动生成 MCP 配置（支持 Codex、Cursor、Claude Code、Antigravity）。",
+  meCancelShort: "取消",
+  meConfirmShort: "确认",
+  meEtaPrefix: "预计",
+  meHistorySelfMetricsTooltip:
+    "点击任意已完成任务卡片可展开本人资源效率指标（仅本人可见）；交互式会话不标高报。",
+  meHistoryInteractiveBadge: "交互式",
+  meHistoryOverReqTooltip: (requested, elapsed, fillPct) =>
+    `本次申请 ${requested}，实际运行 ${elapsed}（使用率 ${fillPct}）。下次贴近实际耗时申请，可让任务更快通过 backfill 排入。仅本人可见。`,
+  meHistoryVramTooltip: (usedGb, totalGb, pct) =>
+    `运行期间平均显存占用 ${usedGb.toFixed(1)} / ${Math.round(totalGb)} GB${pct !== null ? `（约占卡容量 ${Math.round(pct)}%）` : ""}`,
+  meHistoryCpuTooltip: (effectiveCores, allocatedCpus, maxRssGb) => {
+    const cores =
+      effectiveCores !== null
+        ? `${effectiveCores.toFixed(1)}/${allocatedCpus}`
+        : `—/${allocatedCpus}`;
+    const rss = maxRssGb !== null ? `${maxRssGb.toFixed(1)} GB` : "—";
+    return `等效使用 ${cores} 核 · 峰值内存 (MaxRSS) ${rss}`;
+  },
+  meHistoryScrollCountHint: (total) => `共 ${total} 条（框内可滚动）`,
+
+  adminUsageTitle: "使用情况观测",
+  adminUsageScopeTooltip:
+    "仅统计运行 ≥ 1 分钟的 sbatch 批处理作业，不含交互式租约与 srun/salloc。仅作只读观测，不自动终止任务。",
+  adminUsageWorkloadAll: "全部",
+  adminUsageWorkloadGpu: "GPU",
+  adminUsageWorkloadCpu: "仅 CPU",
+  adminUsageFilterAria: "作业类型筛选",
+  adminUsageWindowAria: "统计时间窗口",
+  adminUsagePartialOutage: (nodeIds) =>
+    `部分节点离线（${nodeIds.join("、")}），仅统计在线节点`,
+  adminUsageSearchPlaceholder: (count) => `搜索成员（共 ${count} 人）…`,
+  adminUsageNoUsers: "当前时间窗口内暂无符合条件的批处理作业。",
+  adminUsageNoMatches: "没有匹配的成员。",
+  adminUsageNoJobs: "当前筛选条件下暂无作业记录。",
+  adminUsageLoading: "正在加载使用情况观测…",
+  adminUsageLoadingJobs: "正在加载该成员作业明细…",
+  adminUsageLoadError: "加载使用情况观测失败",
+  adminUsageJobsCount: (count) => `${count} 作业`,
+  adminUsageGpuHoursUnit: "卡时",
+  adminUsageCoreHoursUnit: "核时",
+  adminUsageRowGpuLabel: "GPU 利用",
+  adminUsageRowOverReqLabel: "高报",
+  adminUsageGradeAttention: "需关注",
+  adminUsageGradeWatch: "留意",
+  adminUsageGradeHealthy: "健康",
+  adminUsageGradeLowSample: "样本不足",
+  adminUsageGradeHealthyTip: (gpuPct, overReqPct) =>
+    `平均 GPU 利用率 ≥ ${Math.round(gpuPct)}% 且时长高报率 < ${Math.round(overReqPct)}%`,
+  adminUsageReasonInsufficient: (minJobs) =>
+    `窗口内有效批处理作业不足 ${minJobs} 个`,
+  adminUsageReasonLowGpu: (watchPct) =>
+    `平均 GPU 利用率低于 ${Math.round(watchPct)}%`,
+  adminUsageReasonWatchGpu: (watchPct, healthyPct) =>
+    `平均 GPU 利用率在 ${Math.round(watchPct)}%–${Math.round(healthyPct)}%`,
+  adminUsageReasonHighOverReq: (watchPct) =>
+    `时长高报率 ≥ ${Math.round(watchPct)}%`,
+  adminUsageReasonWatchOverReq: (healthyPct, watchPct) =>
+    `时长高报率在 ${Math.round(healthyPct)}%–${Math.round(watchPct)}%`,
+  adminUsageMetricGpuUtil: "GPU 利用率",
+  adminUsageMetricGpuUtilShort: "GPU 利用",
+  adminUsageMetricGpuUtilTip:
+    "批处理作业期间 NVML GPU 算力利用率的平均值；小字为有采样作业数/总 GPU 作业数。",
+  adminUsageMetricGpuActive: "GPU 活跃占比",
+  adminUsageMetricGpuActiveShort: "GPU 活跃",
+  adminUsageMetricGpuActiveTip:
+    "采样中 GPU 处于有效工作状态（算力 >10%、显存控制器 >10% 或功耗 >30% TDP）的时间占比，用于区分真在算与占卡空转。",
+  adminUsageMetricVram: "平均显存",
+  adminUsageMetricVramSub: "占卡容量",
+  adminUsageMetricVramTip:
+    "平均显存占用占所用显卡总容量的比例，便于跨 24G / 48G / 86G 显卡横向对比；下方作业卡片展示具体 GB。",
+  adminUsageMetricCpuUtil: "CPU 利用率",
+  adminUsageMetricCpuUtilShort: "CPU 利用",
+  adminUsageMetricCpuUtilTip:
+    "实际消耗 CPU 核数 ÷ 申请核数（合并统计 GPU 与纯 CPU 批处理作业）。",
+  adminUsageMetricWalltime: "时长使用率",
+  adminUsageMetricWalltimeShort: "时长使用",
+  adminUsageMetricWalltimeSub: (completed) => `${completed} 已完成`,
+  adminUsageMetricWalltimeTip:
+    "已完成作业（≥ 1 分钟）实际耗时 ÷ 申请时限的中位数，越接近 100% 说明时限预估越准确。",
+  adminUsageMetricOverReq: "时长高报率",
+  adminUsageMetricOverReqShort: "时长高报",
+  adminUsageMetricOverReqTip: (minHours, maxFillPct) =>
+    `已完成作业中，申请时限 ≥ ${Math.round(minHours)}h 但实际耗时不足申请时限 ${Math.round(maxFillPct)}% 的比例；严重高报会阻塞 Slurm 回填调度。`,
+  adminUsageJobCpuRssLabel: "CPU / 内存",
+  adminUsageCpuOnlySpec: (cpus) => `${cpus} 核 CPU`,
+  adminUsageJobStateRunning: "进行中",
+  adminUsageJobStateCompleted: "已完成",
+  adminUsageJobStateCancelled: "已取消",
+  adminUsageJobStateTimeout: "已超时",
+  adminUsageJobStateFailed: "异常结束",
+  adminUsageJobOverReqBadge: "时长高报",
+  adminUsageJobOverReqTip: (requested, elapsed, fillPct, minHours, maxFillPct) =>
+    `申请时限 ${requested}，实际运行 ${elapsed}（仅占 ${fillPct}），满足申请 ≥ ${Math.round(minHours)}h 且利用率 < ${Math.round(maxFillPct)}% 的高报阈值。`,
+  adminUsageNullGpuTip: "纯 CPU 作业或早于观测上线，无 GPU 采样数据。",
+  adminUsageNullCpuRunningTip:
+    "作业仍在运行中，CPU 与峰值内存将在作业结束后由 Slurm 结算。",
+  adminUsageNullCpuTip: "Slurm 未上报该作业的 CPU/内存统计。",
+  adminWorkspaceTitle: "管理员工作台",
+  adminWorkspaceRefresh: "刷新",
+  adminWorkspacePendingTitle: "待审批",
+  adminWorkspacePendingEmpty: "暂无待审批申请。",
+  adminWorkspaceHistoryTitle: "历史审批",
+  adminWorkspaceHistoryEmpty: "暂无已处理的审批记录。",
+  adminWorkspaceLeaseKind: "交互式租约",
+  adminWorkspaceLeaseExtKind: "交互式租约续期",
+  adminWorkspaceLeaseRequestVerb: "申请",
+  adminWorkspaceLeaseExtendVerb: "续期",
+  adminWorkspaceCpuOnlyCores: (cpus) =>
+    cpus ? `纯 CPU（${cpus} 核）` : "纯 CPU",
+  adminWorkspaceNodesTitle: "节点控制",
+  adminWorkspaceNodesCount: (count) => `${count} 节点`,
+  adminWorkspaceAuditTitle: "不可变审计日志",
+  adminWorkspaceAuditEmpty: "暂无审计记录。",
+  adminNodeRunningShowMore: (count) => `展开其余 ${count} 个运行中任务`,
+  adminNodeRunningShowFewer: "收起运行中任务",
+  adminNodeDrainConfirmBtn: "确认排水",
+  adminNodeDrainEtaShort: (formatted) => `排空约 ${formatted}`,
+  adminNodeIdleShort: "当前空闲",
+  adminMaintBtn: "预约维护",
+  adminMaintDisabledOnePerNodeTip:
+    "每个节点最多保留 1 个 LabRack 预约维护窗口，请先取消当前预约。",
+  adminMaintScheduleTip:
+    "预约未来 Slurm MAINT 维护窗口，不中断当前运行中任务。",
+  adminMaintActiveLabel: "维护进行中",
+  adminMaintUpcomingLabel: "已预约维护",
+  adminMaintExternalBadge: "外部只读",
+  adminMaintExternalTip: (name) =>
+    `外部非 LabRack Slurm 预留（${name}），仅只读展示。`,
+  adminMaintCancelBtn: "取消",
+  adminMaintModalTitle: "预约维护窗口",
+  adminMaintModalDesc:
+    "创建 Slurm 原生 MAINT 维护窗口：能在开始前完成的短任务仍正常调度，不会中断运行中任务；跨维护边界的新任务自动延后。",
+  adminMaintSuggestedDrainPrefix: "当前任务预计排空：",
+  adminMaintSuggestedIdleHint: "节点当前空闲，可随时预约未来维护窗口。",
+  adminMaintUsePostDrainBtn: "填入排空后时间",
+  adminMaintStartLabel: "开始时间（本地时区）",
+  adminMaintPresetTonight: "今晚 22:00",
+  adminMaintPresetEarlyMorning: "明早 01:00",
+  adminMaintDurationLabel: "持续时长（15 分钟 – 7 天）",
+  adminMaintDurationUnitMin: "分钟",
+  adminMaintCustomMinutesAria: "自定义分钟数",
+  adminMaintReasonLabel: "维护原因（写入不可变审计日志）",
+  adminMaintReasonPlaceholder: "例如：C1/C2 Slurm 切流或 NVIDIA 驱动升级",
+  adminMaintPreviewLabel: "预约窗口预览",
+  adminMaintSubmitBtn: "确认预约维护",
+  adminMaintErrStartInvalid: "请选择有效的开始时间。",
+  adminMaintErrStartPast: "开始时间必须晚于当前时间。",
+  adminMaintErrDurationRange:
+    "持续时长须在 15 分钟至 7 天（10080 分钟）之间。",
+  adminMaintErrReasonRequired: "请填写简短的单行维护原因（1–200 字）。",
+  adminMaintCreatedNotice: (nodeId, name) =>
+    `已为 ${nodeId} 预约维护窗口 ${name}。`,
+  adminMaintCancelTitle: "取消维护预约",
+  adminMaintCancelWarning: (nodeId) =>
+    `确认删除 ${nodeId} 上的 Slurm 维护预留？删除后节点立即恢复正常跨时段作业调度，并写入不可变审计日志。`,
+  adminMaintCancelKeepBtn: "保留预约",
+  adminMaintCancelConfirmBtn: "确认取消预约",
+  adminMaintDeletedNotice: (nodeId, name) =>
+    `已取消 ${nodeId} 的维护预约 ${name}。`,
 
   loadingFleet: "正在加载工作站状态…",
   backendErrorTitle: "暂时无法连接到算力助手服务",

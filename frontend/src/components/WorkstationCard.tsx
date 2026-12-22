@@ -2,6 +2,7 @@ import { createContext, useContext } from "react";
 import { AlertTriangle, ChevronRight } from "lucide-react";
 import { Pill, type PillTone } from "@/components/ui/pill";
 import { StatusDot } from "@/components/ui/status-dot";
+import { SimpleTooltip } from "@/components/ui/tooltip";
 import type { Dictionary } from "@/i18n/dictionary";
 import { cn } from "@/lib/utils";
 import type {
@@ -184,13 +185,13 @@ export function WorkstationCard({
     >
       <button
         type="button"
-        className="flex w-full items-start justify-between gap-3 border-0 bg-transparent p-0 text-left"
+        className="group flex w-full cursor-pointer items-start justify-between gap-3 border-0 bg-transparent p-0 text-left"
         onClick={() => onOpenNode(node.node_id)}
       >
         <div>
           <div className="flex flex-wrap items-center gap-[9px]">
             <StatusDot health={node.health} />
-            <h2 className="m-0 text-[16.5px] font-[650] tracking-[-0.02em] text-foreground">
+            <h2 className="m-0 text-[16.5px] font-[650] tracking-[-0.02em] text-foreground transition-colors duration-150 group-hover:text-tone-blue">
               {cleanNodeTitle(node.display_name)}
             </h2>
             <span className="font-mono text-[12.5px] text-text-tertiary">
@@ -214,7 +215,11 @@ export function WorkstationCard({
             </Pill>
           )}
           {!isOnline && <Pill tone={healthMeta.tone}>{healthMeta.label}</Pill>}
-          <ChevronRight size={17} aria-hidden="true" />
+          <ChevronRight
+            size={17}
+            className="transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-foreground"
+            aria-hidden="true"
+          />
         </div>
       </button>
 
@@ -349,9 +354,8 @@ export function WorkstationCard({
 
       {/* Compact dual CPU + RAM micro-segmented bar (DESIGN.md D5: below GPU rows, above footer) */}
       <div className="mt-3.5 grid grid-cols-2 items-center gap-x-5 gap-y-2 border-t border-hairline pt-3 max-[640px]:grid-cols-1">
-        <div
-          className="flex items-center gap-2.5"
-          title={
+        <SimpleTooltip
+          content={
             isOnline
               ? dict.overviewCpuStripTooltip(
                   allocatedCpus,
@@ -362,50 +366,51 @@ export function WorkstationCard({
               : dict.hostUnavailableReadout
           }
         >
-          <span className="w-[32px] shrink-0 text-[11.5px] font-semibold text-text-secondary">
-            CPU
-          </span>
-          <div
-            className={cn(
-              "flex h-1.5 flex-1 items-stretch overflow-hidden rounded-full border border-hairline",
-              isOnline ? "bg-[var(--alloc-free-bg)]" : "bg-tone-gray-fill",
-            )}
-          >
-            {isOnline && osCpuPct > 0 && (
-              <span
-                className="alloc-os-hatch h-full shrink-0"
-                style={{ width: `${osCpuPct}%` }}
-                aria-hidden="true"
-              />
-            )}
-            {isOnline && gpuCpuPct > 0 && (
-              <span
-                className="h-full shrink-0 bg-[var(--alloc-gpu-0)] transition-[width] duration-350 ease-out"
-                style={{ width: `${gpuCpuPct}%` }}
-                aria-hidden="true"
-              />
-            )}
-            {isOnline && cpuOnlyCpuPct > 0 && (
-              <span
-                className="h-full shrink-0 transition-[width] duration-350 ease-out"
-                style={{
-                  width: `${cpuOnlyCpuPct}%`,
-                  border: "1px solid var(--alloc-cpu-0)",
-                  backgroundColor:
-                    "color-mix(in srgb, var(--alloc-cpu-0) var(--alloc-cpu-mix-pct), transparent)",
-                }}
-                aria-hidden="true"
-              />
-            )}
+          <div className="flex cursor-default items-center gap-2.5" tabIndex={0}>
+            <span className="w-[32px] shrink-0 text-[11.5px] font-semibold text-text-secondary">
+              CPU
+            </span>
+            <div
+              className={cn(
+                "flex h-1.5 flex-1 items-stretch overflow-hidden rounded-full border border-hairline",
+                isOnline ? "bg-[var(--alloc-free-bg)]" : "bg-tone-gray-fill",
+              )}
+            >
+              {isOnline && osCpuPct > 0 && (
+                <span
+                  className="alloc-os-hatch h-full shrink-0"
+                  style={{ width: `${osCpuPct}%` }}
+                  aria-hidden="true"
+                />
+              )}
+              {isOnline && gpuCpuPct > 0 && (
+                <span
+                  className="h-full shrink-0 bg-[var(--alloc-gpu-0)] transition-[width] duration-350 ease-out"
+                  style={{ width: `${gpuCpuPct}%` }}
+                  aria-hidden="true"
+                />
+              )}
+              {isOnline && cpuOnlyCpuPct > 0 && (
+                <span
+                  className="h-full shrink-0 transition-[width] duration-350 ease-out"
+                  style={{
+                    width: `${cpuOnlyCpuPct}%`,
+                    border: "1px solid var(--alloc-cpu-0)",
+                    backgroundColor:
+                      "color-mix(in srgb, var(--alloc-cpu-0) var(--alloc-cpu-mix-pct), transparent)",
+                  }}
+                  aria-hidden="true"
+                />
+              )}
+            </div>
+            <span className="min-w-[58px] text-right text-[12px] text-text-secondary tabular-nums whitespace-nowrap">
+              {isOnline ? `${allocatedCpus}/${allocatableCores}c` : `—/${allocatableCores}c`}
+            </span>
           </div>
-          <span className="min-w-[58px] text-right text-[12px] text-text-secondary tabular-nums whitespace-nowrap">
-            {isOnline ? `${allocatedCpus}/${allocatableCores}c` : `—/${allocatableCores}c`}
-          </span>
-        </div>
+        </SimpleTooltip>
 
-        <div
-          className="flex items-center gap-2.5"
-          title={
+        <SimpleTooltip
+          content={
             isOnline
               ? dict.overviewMemStripTooltip(
                   Math.round(allocatedMemGb),
@@ -415,48 +420,50 @@ export function WorkstationCard({
               : dict.hostUnavailableReadout
           }
         >
-          <span className="w-[32px] shrink-0 text-[11.5px] font-semibold text-text-secondary">
-            RAM
-          </span>
-          <div
-            className={cn(
-              "flex h-1.5 flex-1 items-stretch overflow-hidden rounded-full border border-hairline",
-              isOnline ? "bg-[var(--alloc-free-bg)]" : "bg-tone-gray-fill",
-            )}
-          >
-            {isOnline && osMemPct > 0 && (
-              <span
-                className="alloc-os-hatch h-full shrink-0"
-                style={{ width: `${osMemPct}%` }}
-                aria-hidden="true"
-              />
-            )}
-            {isOnline && gpuMemPct > 0 && (
-              <span
-                className="h-full shrink-0 bg-[var(--alloc-gpu-0)] transition-[width] duration-350 ease-out"
-                style={{ width: `${gpuMemPct}%` }}
-                aria-hidden="true"
-              />
-            )}
-            {isOnline && cpuOnlyMemPct > 0 && (
-              <span
-                className="h-full shrink-0 transition-[width] duration-350 ease-out"
-                style={{
-                  width: `${cpuOnlyMemPct}%`,
-                  border: "1px solid var(--alloc-cpu-0)",
-                  backgroundColor:
-                    "color-mix(in srgb, var(--alloc-cpu-0) var(--alloc-cpu-mix-pct), transparent)",
-                }}
-                aria-hidden="true"
-              />
-            )}
+          <div className="flex cursor-default items-center gap-2.5" tabIndex={0}>
+            <span className="w-[32px] shrink-0 text-[11.5px] font-semibold text-text-secondary">
+              RAM
+            </span>
+            <div
+              className={cn(
+                "flex h-1.5 flex-1 items-stretch overflow-hidden rounded-full border border-hairline",
+                isOnline ? "bg-[var(--alloc-free-bg)]" : "bg-tone-gray-fill",
+              )}
+            >
+              {isOnline && osMemPct > 0 && (
+                <span
+                  className="alloc-os-hatch h-full shrink-0"
+                  style={{ width: `${osMemPct}%` }}
+                  aria-hidden="true"
+                />
+              )}
+              {isOnline && gpuMemPct > 0 && (
+                <span
+                  className="h-full shrink-0 bg-[var(--alloc-gpu-0)] transition-[width] duration-350 ease-out"
+                  style={{ width: `${gpuMemPct}%` }}
+                  aria-hidden="true"
+                />
+              )}
+              {isOnline && cpuOnlyMemPct > 0 && (
+                <span
+                  className="h-full shrink-0 transition-[width] duration-350 ease-out"
+                  style={{
+                    width: `${cpuOnlyMemPct}%`,
+                    border: "1px solid var(--alloc-cpu-0)",
+                    backgroundColor:
+                      "color-mix(in srgb, var(--alloc-cpu-0) var(--alloc-cpu-mix-pct), transparent)",
+                  }}
+                  aria-hidden="true"
+                />
+              )}
+            </div>
+            <span className="min-w-[74px] text-right text-[12px] text-text-secondary tabular-nums whitespace-nowrap">
+              {isOnline
+                ? `${Math.round(allocatedMemGb)}/${Math.round(allocatableMemGb)} GB`
+                : `—/${Math.round(allocatableMemGb)} GB`}
+            </span>
           </div>
-          <span className="min-w-[74px] text-right text-[12px] text-text-secondary tabular-nums whitespace-nowrap">
-            {isOnline
-              ? `${Math.round(allocatedMemGb)}/${Math.round(allocatableMemGb)} GB`
-              : `—/${Math.round(allocatableMemGb)} GB`}
-          </span>
-        </div>
+        </SimpleTooltip>
       </div>
 
       {/* Less Is More: clean availability summary + optional CPU-only activity note */}

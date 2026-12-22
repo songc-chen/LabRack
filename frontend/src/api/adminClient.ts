@@ -2,7 +2,38 @@
  * Self-contained API client and TypeScript contracts for Admin Workspace (#09).
  */
 
-import type { PublicJobView } from "../types/api";
+import type {
+  AdminMaintenanceCreateRequest,
+  AdminMaintenanceDeleteResponse,
+  AdminMaintenanceResponse,
+  AdminMaintenanceWindowState,
+  AdminMaintenanceWindowView,
+  AdminUsageGrade,
+  AdminUsageJobDetail,
+  AdminUsageSummaryResponse,
+  AdminUsageThresholds,
+  AdminUsageUserDetailResponse,
+  AdminUsageUserSummary,
+  AdminUsageWindowDays,
+  AdminUsageWorkload,
+  PublicJobView,
+} from "../types/api";
+
+export type {
+  AdminMaintenanceCreateRequest,
+  AdminMaintenanceDeleteResponse,
+  AdminMaintenanceResponse,
+  AdminMaintenanceWindowState,
+  AdminMaintenanceWindowView,
+  AdminUsageGrade,
+  AdminUsageJobDetail,
+  AdminUsageSummaryResponse,
+  AdminUsageThresholds,
+  AdminUsageUserDetailResponse,
+  AdminUsageUserSummary,
+  AdminUsageWindowDays,
+  AdminUsageWorkload,
+};
 
 const API_BASE = "/api/v1";
 
@@ -62,6 +93,7 @@ export interface AdminDrainPreview {
   running_jobs: PublicJobView[];
   estimated_drain_finish_at: string | null;
   estimated_drain_minutes: number;
+  maintenance_windows?: AdminMaintenanceWindowView[];
 }
 
 export interface LeaseReviewHistory {
@@ -222,6 +254,29 @@ export function resumeNode(nodeId: string): Promise<NodeControlResponse> {
   );
 }
 
+export function createNodeMaintenance(
+  nodeId: string,
+  payload: AdminMaintenanceCreateRequest,
+): Promise<AdminMaintenanceResponse> {
+  return requestAdminJson<AdminMaintenanceResponse>(
+    `${API_BASE}/admin/nodes/${encodeURIComponent(nodeId)}/maintenance`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function deleteNodeMaintenance(
+  nodeId: string,
+  reservationName: string,
+): Promise<AdminMaintenanceDeleteResponse> {
+  return requestAdminJson<AdminMaintenanceDeleteResponse>(
+    `${API_BASE}/admin/nodes/${encodeURIComponent(nodeId)}/maintenance/${encodeURIComponent(reservationName)}`,
+    { method: "DELETE" },
+  );
+}
+
 export function emergencyTerminateJob(
   nodeId: string,
   jobId: string,
@@ -242,6 +297,37 @@ export function fetchAuditLog(
 ): Promise<AuditLogResponse> {
   return requestAdminJson<AuditLogResponse>(
     `${API_BASE}/admin/audit?limit=${encodeURIComponent(String(limit))}`,
+    { signal },
+  );
+}
+
+export function fetchAdminUsageSummary(
+  days: AdminUsageWindowDays = 14,
+  workload: AdminUsageWorkload = "all",
+  signal?: AbortSignal,
+): Promise<AdminUsageSummaryResponse> {
+  const params = new URLSearchParams({
+    days: String(days),
+    workload,
+  });
+  return requestAdminJson<AdminUsageSummaryResponse>(
+    `${API_BASE}/admin/usage?${params.toString()}`,
+    { signal },
+  );
+}
+
+export function fetchAdminUsageUserDetail(
+  userId: string,
+  days: AdminUsageWindowDays = 14,
+  workload: AdminUsageWorkload = "all",
+  signal?: AbortSignal,
+): Promise<AdminUsageUserDetailResponse> {
+  const params = new URLSearchParams({
+    days: String(days),
+    workload,
+  });
+  return requestAdminJson<AdminUsageUserDetailResponse>(
+    `${API_BASE}/admin/usage/${encodeURIComponent(userId)}?${params.toString()}`,
     { signal },
   );
 }

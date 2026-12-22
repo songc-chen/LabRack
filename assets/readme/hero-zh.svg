@@ -1,31 +1,41 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-labelledby="title desc">
   <title id="title">LabRack — 多异构工作站资源管理系统</title>
-  <desc id="desc">LabRack 统一解决实验室多台异构服务器的 GPU、CPU 与内存资源查看、申请与管理问题，支持跨机统一 Fairshare 额度与零抢占队列协商。</desc>
+  <desc id="desc">LabRack 围绕公平、高效、便捷，统一解决实验室多台异构服务器的 GPU、CPU 与内存资源查看、申请与管理问题。</desc>
+
+  <defs>
+    <filter id="brand-shadow" x="-25%" y="-20%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#6155f5" flood-opacity="0.28"/>
+    </filter>
+  </defs>
 
   <!-- Self-contained light card surface for GitHub Light & Dark compatibility -->
   <rect x="2" y="2" width="1196" height="316" rx="22" fill="#f5f5f7" stroke="#d2d2d7" stroke-width="1.5"/>
 
   <!-- Left column: Spacious identity, 1-line value, 3 pills -->
   <g transform="translate(56, 68)">
-    <!-- Product Name -->
-    <text x="0" y="54" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif" font-size="64" font-weight="700" fill="#1d1d1f" letter-spacing="-1.6">LabRack</text>
+    <!-- Brand Mark + Product Name -->
+    <g filter="url(#brand-shadow)">
+      <rect x="0" y="2" width="60" height="60" rx="18" fill="#6155f5"/>
+    </g>
+    <path transform="translate(9.2, 11.2) scale(0.65)" d="M9 12V45Q9 52 16 52H25M37 25V52M37 41C37 31 44 25 55 25M50 40H55M50 52H55" stroke="#ffffff" stroke-width="8.5" stroke-linecap="round" fill="none"/>
+    <text x="78" y="54" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif" font-size="64" font-weight="700" fill="#1d1d1f" letter-spacing="-1.6">LabRack</text>
 
     <!-- Single clean value line -->
     <text x="0" y="108" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', 'Segoe UI', sans-serif" font-size="24" font-weight="500" fill="#515154">统一查看、申请与管理多台异构工作站资源</text>
 
-    <!-- 3 concise semantic capability pills -->
+    <!-- 3 concise value pills -->
     <g transform="translate(0, 148)">
-      <rect x="0" y="0" width="186" height="38" rx="19" fill="#e6f2ff"/>
-      <circle cx="20" cy="19" r="5" fill="#0071e3"/>
-      <text x="34" y="25" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif" font-size="18" font-weight="600" fill="#0071e3">跨机统一额度</text>
+      <rect x="0" y="0" width="96" height="38" rx="19" fill="#e6f2ff"/>
+      <circle cx="22" cy="19" r="5" fill="#0071e3"/>
+      <text x="36" y="25" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif" font-size="18" font-weight="600" fill="#0071e3">公平</text>
 
-      <rect x="198" y="0" width="148" height="38" rx="19" fill="#fff2e0"/>
-      <circle cx="218" cy="19" r="5" fill="#ff9500"/>
-      <text x="232" y="25" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif" font-size="18" font-weight="600" fill="#b25000">队列协商</text>
+      <rect x="110" y="0" width="96" height="38" rx="19" fill="#fff2e0"/>
+      <circle cx="132" cy="19" r="5" fill="#ff9500"/>
+      <text x="146" y="25" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif" font-size="18" font-weight="600" fill="#b25000">高效</text>
 
-      <rect x="358" y="0" width="186" height="38" rx="19" fill="#e6f7ea"/>
-      <circle cx="378" cy="19" r="5" fill="#34c759"/>
-      <text x="392" y="25" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif" font-size="18" font-weight="600" fill="#248a3d">多异构工作站</text>
+      <rect x="220" y="0" width="96" height="38" rx="19" fill="#e6f7ea"/>
+      <circle cx="242" cy="19" r="5" fill="#34c759"/>
+      <text x="256" y="25" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif" font-size="18" font-weight="600" fill="#248a3d">便捷</text>
     </g>
   </g>
 

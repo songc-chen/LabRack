@@ -10,10 +10,11 @@ from __future__ import annotations
 import inspect
 import logging
 import os
+import posixpath
 import re
 import subprocess
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import httpx
@@ -23,26 +24,37 @@ from labrack.adapters.ports import (
     AdapterError,
     NodePrivilegeError,
     NodeUnreachableError,
+    SlurmCommandError,
     SlurmSubmitError,
 )
 from labrack.config import HelperConfig, NodeConfig
 from labrack.models import (
     EnforceableResourceLimit,
     QosName,
+    RawAccountingJob,
     RawJobSubmission,
+    RawMaintenanceWindow,
     RawPartitionDefaults,
     RawSlurmJob,
     RawSlurmNode,
 )
 from labrack.node_agent import (
     ALLOWED_QOS,
+    build_sacct_usage_argv,
+    build_scontrol_create_maintenance_argv,
+    build_scontrol_delete_maintenance_argv,
+    build_scontrol_list_reservations_argv,
     format_slurm_minutes,
     is_absolute_path,
     validate_command,
     validate_dependency,
     validate_job_id,
+    validate_maintenance_duration_minutes,
+    validate_maintenance_reservation_name,
+    validate_maintenance_start_time,
     validate_partition,
     validate_qos,
+    validate_sacct_start_time,
     validate_single_line_reason,
     validate_username,
 )
@@ -266,6 +278,340 @@ def _parse_slurm_datetime(raw: str) -> Optional[datetime]:
     except ValueError:
         return None
     return dt.astimezone(timezone.utc)
+
+
+def _parse_slurm_utc_datetime(raw: str) -> Optional[datetime]:
+    """Parse Slurm datetime emitted under ``TZ=UTC`` (naive strings are UTC)."""
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() in {"unknown", "n/a", "none", "(null)"}:
+        return None
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_slurm_cpu_seconds(raw: str) -> Optional[float]:
+    """Parse Slurm ``TotalCPU`` or ``Elapsed`` strings (``D-HH:MM:SS``, ``HH:MM:SS``, ``MM:SS.mmm``) to seconds."""
+    cleaned = raw.strip()
+    if not cleaned or cleaned.upper() in {"N/A", "NONE", "(NULL)", "INVALID"}:
+        return None
+    days = 0
+    rest = cleaned
+    if "-" in cleaned:
+        day_part, rest = cleaned.split("-", 1)
+        if not day_part.isdigit():
+            return None
+        days = int(day_part)
+    parts = rest.split(":")
+    try:
+        if len(parts) == 3:
+            hours, mins, secs = int(parts[0]), int(parts[1]), float(parts[2])
+            total = days * 86400.0 + hours * 3600.0 + mins * 60.0 + secs
+        elif len(parts) == 2:
+            mins, secs = int(parts[0]), float(parts[1])
+            total = days * 86400.0 + mins * 60.0 + secs
+        elif len(parts) == 1:
+            total = days * 86400.0 + float(parts[0])
+        else:
+            return None
+    except ValueError:
+        return None
+    return max(0.0, total)
+
+
+_RSS_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([BKMGT]?)$", re.IGNORECASE)
+
+
+def _parse_slurm_rss_gb(raw: str) -> Optional[float]:
+    """Parse Slurm ``MaxRSS`` (e.g. ``18636800K``, ``18.2G``, ``512M``, or raw bytes) to GB."""
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() in {"n/a", "none", "(null)"}:
+        return None
+    match = _RSS_RE.match(cleaned)
+    if not match:
+        return None
+    num = float(match.group(1))
+    if num <= 0.0:
+        return None
+    unit = (match.group(2) or "B").upper()
+    divisor = {
+        "T": 1.0 / 1024.0,
+        "G": 1.0,
+        "M": 1024.0,
+        "K": 1024.0 * 1024.0,
+        "B": 1024.0 * 1024.0 * 1024.0,
+    }.get(unit, 1024.0 * 1024.0 * 1024.0)
+    return round(num / divisor, 3)
+
+
+def is_interactive_accounting_job(
+    *,
+    qos: str,
+    job_name: Optional[str],
+    comment: Optional[str],
+    submit_line: Optional[str],
+    has_interactive_step: bool = False,
+) -> bool:
+    """Return True if an accounting record belongs to an interactive lease/session."""
+    if qos.strip().lower() == "dev":
+        return True
+    if has_interactive_step:
+        return True
+    if comment and "labrack:lease:" in comment.lower():
+        return True
+    if job_name and job_name.strip().lower() == "labrack-interactive":
+        return True
+    if submit_line:
+        first_tok = submit_line.strip().split(None, 1)[0].strip("'\"") if submit_line.strip() else ""
+        if posixpath.basename(first_tok).lower() in {"srun", "salloc"}:
+            return True
+    return False
+
+
+def parse_sacct_usage_output(
+    node_id: str,
+    stdout: str,
+    *,
+    default_partition: str = "main",
+    local_username_filter: Optional[str] = None,
+) -> List[RawAccountingJob]:
+    """Parse non-`-X` ``sacct`` output (parent + step rows) into RawAccountingJob records.
+
+    Expected 16 pipe-delimited fields with ``SubmitLine`` last so embedded pipes stay intact:
+    ``JobID|User|Partition|QOS|State|AllocTRES|AllocCPUS|Timelimit|ElapsedRaw|TotalCPU|MaxRSS|JobName|Comment|Start|End|SubmitLine``
+    """
+    parents: Dict[str, Dict[str, Any]] = {}
+    steps: Dict[str, List[Dict[str, Any]]] = {}
+    order: List[str] = []
+
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("|", 15)
+        if len(parts) < 15:
+            continue
+        while len(parts) < 16:
+            parts.append("")
+        raw_job_id = parts[0].strip()
+        if not raw_job_id:
+            continue
+        if "." in raw_job_id:
+            base_id, step_suffix = raw_job_id.split(".", 1)
+            steps.setdefault(base_id, []).append(
+                {
+                    "suffix": step_suffix.strip().lower(),
+                    "total_cpu": _parse_slurm_cpu_seconds(parts[9]),
+                    "max_rss_gb": _parse_slurm_rss_gb(parts[10]),
+                }
+            )
+            continue
+
+        if raw_job_id in parents:
+            continue
+        user = parts[1].strip() or local_username_filter or "unknown"
+        if local_username_filter and user != local_username_filter:
+            continue
+        order.append(raw_job_id)
+
+        elapsed_raw_str = parts[8].strip()
+        if elapsed_raw_str.isdigit():
+            elapsed_seconds = int(elapsed_raw_str)
+        else:
+            parsed_elapsed = _parse_slurm_cpu_seconds(elapsed_raw_str)
+            elapsed_seconds = int(round(parsed_elapsed)) if parsed_elapsed is not None else 0
+
+        timelimit_raw = parts[7].strip()
+        if not timelimit_raw or timelimit_raw.upper() in {
+            "UNLIMITED",
+            "PARTITION_LIMIT",
+            "N/A",
+            "NONE",
+            "(NULL)",
+            "INVALID",
+        }:
+            timelimit_minutes: Optional[int] = None
+        else:
+            parsed_tl = _parse_slurm_duration_minutes(timelimit_raw, minimum=0)
+            timelimit_minutes = parsed_tl if parsed_tl > 0 else None
+
+        alloc_tres = parts[5].strip()
+        tres_map = _parse_tres_dict(alloc_tres)
+        gpu_count = _extract_gpu_count_from_tres(alloc_tres) or 0
+        alloc_cpus_raw = parts[6].strip()
+        if alloc_cpus_raw.isdigit() and int(alloc_cpus_raw) > 0:
+            cpus_allocated = int(alloc_cpus_raw)
+        elif tres_map.get("cpu", "").isdigit() and int(tres_map["cpu"]) > 0:
+            cpus_allocated = int(tres_map["cpu"])
+        else:
+            cpus_allocated = 1
+
+        parents[raw_job_id] = {
+            "user": user,
+            "partition": parts[2].strip() or default_partition,
+            "qos": parts[3].strip().lower() or "normal",
+            "state": parts[4].strip().split()[0].rstrip("+").upper() or "UNKNOWN",
+            "gpu_count": gpu_count,
+            "cpus_allocated": cpus_allocated,
+            "timelimit_minutes": timelimit_minutes,
+            "elapsed_seconds": max(0, elapsed_seconds),
+            "parent_total_cpu": _parse_slurm_cpu_seconds(parts[9]),
+            "parent_max_rss_gb": _parse_slurm_rss_gb(parts[10]),
+            "job_name": _clean_nullable(parts[11]),
+            "comment": _clean_nullable(parts[12]),
+            "started_at": _parse_slurm_utc_datetime(parts[13]),
+            "ended_at": _parse_slurm_utc_datetime(parts[14]),
+            "submit_line": _clean_nullable(parts[15]),
+        }
+
+    results: List[RawAccountingJob] = []
+    for job_id in order:
+        p = parents[job_id]
+        job_steps = steps.get(job_id, [])
+        has_batch_step = any(s["suffix"] == "batch" for s in job_steps)
+        has_interactive_step = any(s["suffix"] == "interactive" for s in job_steps)
+
+        non_extern_cpus = [
+            s["total_cpu"]
+            for s in job_steps
+            if s["suffix"] != "extern" and s["total_cpu"] is not None
+        ]
+        all_step_cpus = [
+            s["total_cpu"] for s in job_steps if s["total_cpu"] is not None
+        ]
+        step_cpu_sum: Optional[float] = None
+        if non_extern_cpus:
+            step_cpu_sum = sum(non_extern_cpus)
+        elif all_step_cpus:
+            step_cpu_sum = sum(all_step_cpus)
+
+        parent_cpu = p["parent_total_cpu"]
+        # Treat parent 00:00:00 with no positive step CPU as unavailable (null)
+        # per contract.md so RUNNING or jobacct_gather/none jobs never emit fake 0.0%.
+        candidate_cpu: Optional[float] = None
+        if step_cpu_sum is not None and step_cpu_sum > 0.0:
+            candidate_cpu = (
+                max(parent_cpu, step_cpu_sum)
+                if parent_cpu is not None and parent_cpu > 0.0
+                else step_cpu_sum
+            )
+        elif parent_cpu is not None and parent_cpu > 0.0:
+            candidate_cpu = parent_cpu
+        total_cpu_seconds: Optional[float] = candidate_cpu
+
+        rss_candidates = [
+            v
+            for v in [p["parent_max_rss_gb"], *(s["max_rss_gb"] for s in job_steps)]
+            if v is not None and v > 0.0
+        ]
+        max_rss_gb = max(rss_candidates) if rss_candidates else None
+
+        submit_line = p["submit_line"]
+        first_cmd = (
+            posixpath.basename(submit_line.strip().split(None, 1)[0].strip("'\"")).lower()
+            if submit_line and submit_line.strip()
+            else ""
+        )
+        # Fallback for non-`--pty` srun/salloc when SubmitLine is omitted by Slurm:
+        # sbatch jobs always produce a `.batch` step once started, whereas srun jobs
+        # produce `.0`/`.extern` without `.batch`.
+        missing_batch_step_without_sbatch = (
+            bool(job_steps) and not has_batch_step and first_cmd != "sbatch"
+        )
+        interactive = (
+            is_interactive_accounting_job(
+                qos=p["qos"],
+                job_name=p["job_name"],
+                comment=p["comment"],
+                submit_line=submit_line,
+                has_interactive_step=has_interactive_step,
+            )
+            or missing_batch_step_without_sbatch
+        )
+
+        results.append(
+            RawAccountingJob(
+                node_id=node_id,
+                job_id=job_id,
+                local_username=p["user"],
+                partition=p["partition"],
+                qos=p["qos"],
+                state=p["state"],
+                job_name=p["job_name"],
+                comment=p["comment"],
+                gpu_count=p["gpu_count"],
+                cpus_allocated=p["cpus_allocated"],
+                timelimit_minutes=p["timelimit_minutes"],
+                elapsed_seconds=p["elapsed_seconds"],
+                total_cpu_seconds=total_cpu_seconds,
+                max_rss_gb=max_rss_gb,
+                submit_line=p["submit_line"],
+                started_at=p["started_at"],
+                ended_at=p["ended_at"],
+                has_batch_step=has_batch_step,
+                is_interactive=interactive,
+            )
+        )
+    return results
+
+
+def parse_scontrol_reservations_output(
+    node_id: str,
+    stdout: str,
+    *,
+    belongs_to_other_node: Optional[Callable[[str], bool]] = None,
+) -> List[RawMaintenanceWindow]:
+    """Parse ``env TZ=UTC scontrol show reservation -o`` output into RawMaintenanceWindow list."""
+    windows: List[RawMaintenanceWindow] = []
+    seen: Set[str] = set()
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line or "ReservationName=" not in line:
+            continue
+        kv = _parse_key_value_line(line)
+        name = _clean_nullable(kv.get("ReservationName"))
+        if not name or name in seen:
+            continue
+        raw_nodes = _clean_nullable(kv.get("Nodes"))
+        if raw_nodes is not None and belongs_to_other_node is not None:
+            if belongs_to_other_node(raw_nodes):
+                continue
+
+        start_dt = _parse_slurm_utc_datetime(kv.get("StartTime", ""))
+        end_dt = _parse_slurm_utc_datetime(kv.get("EndTime", ""))
+        if start_dt is None or end_dt is None:
+            continue
+
+        parsed_dur = _parse_slurm_duration_minutes(kv.get("Duration", ""), minimum=0)
+        if parsed_dur <= 0:
+            parsed_dur = max(0, int(round((end_dt - start_dt).total_seconds() / 60.0)))
+
+        raw_flags = _clean_nullable(kv.get("Flags")) or ""
+        flags = [f.strip() for f in raw_flags.split(",") if f.strip()]
+
+        raw_state = (kv.get("State") or "").strip().upper()
+        state: str = "ACTIVE" if raw_state == "ACTIVE" else "INACTIVE"
+
+        seen.add(name)
+        windows.append(
+            RawMaintenanceWindow(
+                reservation_name=name,
+                node_id=node_id,
+                start_time=start_dt,
+                end_time=end_dt,
+                duration_minutes=parsed_dur,
+                state=state,  # type: ignore[arg-type]
+                flags=flags,
+                reason=_clean_nullable(kv.get("Comment")),
+                is_labrack_managed=name.startswith("labrack_maint_"),
+            )
+        )
+    windows.sort(key=lambda w: (w.start_time, w.reservation_name))
+    return windows
 
 
 def _parse_tres_dict(tres_str: str) -> Dict[str, str]:
@@ -1443,6 +1789,47 @@ class Route2SlurmAdapter:
         jobs.sort(key=lambda j: j.submitted_at, reverse=True)
         return jobs[:limit]
 
+    def list_accounting_jobs(
+        self,
+        node_id: str,
+        *,
+        since: datetime,
+        local_username: Optional[str] = None,
+    ) -> List[RawAccountingJob]:
+        node_cfg = self._require_node(node_id)
+        since_utc = since if since.tzinfo is not None else since.replace(tzinfo=timezone.utc)
+        start_time = validate_sacct_start_time(
+            since_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        )
+        cleaned_user: Optional[str] = None
+        if local_username is not None:
+            try:
+                cleaned_user = validate_username(local_username)
+            except ValueError as exc:
+                raise AdapterError(str(exc)) from exc
+        argv = build_sacct_usage_argv(
+            self._bin_cmd(node_cfg, "sacct"),
+            start_time=start_time,
+            local_username=cleaned_user,
+        )
+
+        rc, stdout, stderr = self._dispatch_command(
+            node_cfg,
+            agent_path="/slurm/sacct-usage",
+            agent_payload={"start_time": start_time, "local_username": cleaned_user},
+            local_argv=argv,
+        )
+        if rc != 0:
+            raise AdapterError(
+                f"sacct usage query failed on {node_id}: {stderr.strip() or f'exit {rc}'}"
+            )
+        return parse_sacct_usage_output(
+            node_id,
+            stdout,
+            default_partition=node_cfg.partition,
+            local_username_filter=cleaned_user,
+        )
+
     # ------------------------------------------------------------------
     # SlurmAdapter write mutations
     # ------------------------------------------------------------------
@@ -1860,6 +2247,127 @@ class Route2SlurmAdapter:
         if rc != 0:
             raise AdapterError(
                 f"scontrol resume failed on {node_id}: {stderr.strip() or f'exit {rc}'}"
+            )
+
+    def list_maintenance_windows(self, node_id: str) -> List[RawMaintenanceWindow]:
+        node_cfg = self._require_node(node_id)
+        local_argv = build_scontrol_list_reservations_argv(
+            self._bin_cmd(node_cfg, "scontrol")
+        )
+        rc, stdout, stderr = self._dispatch_command(
+            node_cfg,
+            agent_path="/slurm/node/maintenance/list",
+            agent_payload={},
+            local_argv=local_argv,
+        )
+        combined = f"{stdout}\n{stderr}".lower()
+        if "no reservations in the system" in combined:
+            return []
+        if rc != 0:
+            raise SlurmCommandError(
+                "scontrol show reservation",
+                rc,
+                stderr,
+                detail=f"scontrol show reservation failed on {node_id} (exit {rc}): {stderr.strip() or f'exit {rc}'}",
+            )
+        return parse_scontrol_reservations_output(
+            node_id,
+            stdout,
+            belongs_to_other_node=lambda raw_nodes: self._node_list_belongs_to_other_node(
+                node_cfg, raw_nodes
+            ),
+        )
+
+    def create_maintenance_window(
+        self,
+        node_id: str,
+        *,
+        reservation_name: str,
+        start_time: datetime,
+        duration_minutes: int,
+        reason: Optional[str] = None,
+    ) -> RawMaintenanceWindow:
+        node_cfg = self._require_node(node_id)
+        start_utc = (
+            start_time.astimezone(timezone.utc)
+            if start_time.tzinfo is not None
+            else start_time.replace(tzinfo=timezone.utc)
+        ).replace(microsecond=0)
+        start_str = start_utc.strftime("%Y-%m-%dT%H:%M:%S")
+        slurm_node = self._slurm_node_name(node_id)
+        try:
+            cleaned_name = validate_maintenance_reservation_name(reservation_name)
+            cleaned_start = validate_maintenance_start_time(start_str)
+            cleaned_duration = validate_maintenance_duration_minutes(duration_minutes)
+            local_argv = build_scontrol_create_maintenance_argv(
+                self._bin_cmd(node_cfg, "scontrol"),
+                reservation_name=cleaned_name,
+                start_time=cleaned_start,
+                duration_minutes=cleaned_duration,
+                slurm_node_name=slurm_node,
+            )
+        except ValueError as exc:
+            raise AdapterError(str(exc)) from exc
+
+        rc, _, stderr = self._dispatch_command(
+            node_cfg,
+            agent_path="/slurm/node/maintenance/create",
+            agent_payload={
+                "reservation_name": cleaned_name,
+                "start_time": cleaned_start,
+                "duration_minutes": cleaned_duration,
+                "slurm_node_name": slurm_node,
+            },
+            local_argv=local_argv,
+        )
+        if rc != 0:
+            raise SlurmCommandError(
+                "scontrol create reservation",
+                rc,
+                stderr,
+                detail=f"scontrol create reservation failed on {node_id} (exit {rc}): {stderr.strip() or f'exit {rc}'}",
+            )
+
+        end_utc = start_utc + timedelta(minutes=cleaned_duration)
+        now = self._clock()
+        state: str = "ACTIVE" if start_utc <= now < end_utc else "INACTIVE"
+        return RawMaintenanceWindow(
+            reservation_name=cleaned_name,
+            node_id=node_id,
+            start_time=start_utc,
+            end_time=end_utc,
+            duration_minutes=cleaned_duration,
+            state=state,  # type: ignore[arg-type]
+            flags=["MAINT", "IGNORE_JOBS"],
+            reason=reason,
+            is_labrack_managed=cleaned_name.startswith("labrack_maint_"),
+        )
+
+    def delete_maintenance_window(
+        self, node_id: str, reservation_name: str
+    ) -> None:
+        node_cfg = self._require_node(node_id)
+        try:
+            cleaned_name = validate_maintenance_reservation_name(reservation_name)
+            local_argv = build_scontrol_delete_maintenance_argv(
+                self._bin_cmd(node_cfg, "scontrol"),
+                reservation_name=cleaned_name,
+            )
+        except ValueError as exc:
+            raise AdapterError(str(exc)) from exc
+
+        rc, _, stderr = self._dispatch_command(
+            node_cfg,
+            agent_path="/slurm/node/maintenance/delete",
+            agent_payload={"reservation_name": cleaned_name},
+            local_argv=local_argv,
+        )
+        if rc != 0:
+            raise SlurmCommandError(
+                "scontrol delete reservation",
+                rc,
+                stderr,
+                detail=f"scontrol delete reservation failed on {node_id} (exit {rc}): {stderr.strip() or f'exit {rc}'}",
             )
 
     def validate_path(self, node_id: str, local_username: str, path: str) -> bool:

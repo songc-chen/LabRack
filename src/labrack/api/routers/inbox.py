@@ -6,7 +6,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
-from labrack.api.deps import require_non_agent_user
+from labrack.api.deps import require_non_agent_user, require_user
 from labrack.schemas.patrol import (
     InboxActionRequest,
     InboxListResponse,
@@ -62,7 +62,7 @@ def _raise_http(exc: Exception) -> None:
 @router.get("/inbox", response_model=InboxListResponse)
 def get_inbox(
     include_dismissed: bool = Query(default=False),
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     notifications: NotificationService = Depends(get_notification_service),
 ) -> InboxListResponse:
     """List the caller's strictly 1-to-1 private inbox notifications."""
@@ -74,7 +74,7 @@ def get_inbox(
 @router.post("/inbox/{message_id}/read", response_model=InboxMutationResponse)
 def mark_inbox_read(
     message_id: str,
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     notifications: NotificationService = Depends(get_notification_service),
 ) -> InboxMutationResponse:
     """Mark one 1-to-1 notification as read."""
@@ -92,7 +92,7 @@ def mark_inbox_read(
 def snooze_inbox_message(
     message_id: str,
     payload: Optional[InboxSnoozeRequest] = Body(default=None),
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     notifications: NotificationService = Depends(get_notification_service),
 ) -> InboxMutationResponse:
     """Snooze an inbox nudge card and suppress patrol re-alerts during the snooze window."""
@@ -113,7 +113,7 @@ def snooze_inbox_message(
 @router.post("/inbox/{message_id}/dismiss", response_model=InboxMutationResponse)
 def dismiss_inbox_message(
     message_id: str,
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     notifications: NotificationService = Depends(get_notification_service),
 ) -> InboxMutationResponse:
     """Dismiss a notification from the caller's active inbox."""
@@ -159,7 +159,7 @@ def execute_inbox_card_action(
 
 @router.get("/me/notifications", response_model=NotificationPrefsView)
 def get_my_notification_prefs(
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     notifications: NotificationService = Depends(get_notification_service),
 ) -> NotificationPrefsView:
     """Fetch the caller's personal 1-to-1 notification channel preferences."""
@@ -169,7 +169,7 @@ def get_my_notification_prefs(
 @router.put("/me/notifications", response_model=NotificationPrefsView)
 def update_my_notification_prefs(
     payload: NotificationPrefsUpdateRequest,
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     notifications: NotificationService = Depends(get_notification_service),
 ) -> NotificationPrefsView:
     """Update the caller's personal 1-to-1 notification channel preferences."""

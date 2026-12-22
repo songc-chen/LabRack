@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Dict, List, Optional, Protocol, Sequence, Tuple
 
 from labrack.models import (
     NotificationMessage,
     OSIdentityAssertion,
+    RawAccountingJob,
     RawJobSubmission,
+    RawMaintenanceWindow,
     RawNodeTelemetry,
     RawPartitionDefaults,
     RawSlurmJob,
@@ -26,6 +29,26 @@ class SlurmSubmitError(AdapterError):
         self.exit_code = exit_code
         self.raw_stderr = raw_stderr
         super().__init__(f"sbatch exited {exit_code}")
+
+
+class SlurmCommandError(AdapterError):
+    """A failed Slurm administrative command preserving raw exit_code and stderr."""
+
+    def __init__(
+        self,
+        command: str,
+        exit_code: int,
+        raw_stderr: str,
+        detail: Optional[str] = None,
+    ):
+        self.command = command
+        self.exit_code = exit_code
+        self.raw_stderr = raw_stderr
+        stderr_clean = raw_stderr.strip()
+        msg = detail or (
+            f"{command} failed (exit {exit_code}): {stderr_clean or f'exit {exit_code}'}"
+        )
+        super().__init__(msg)
 
 
 class NodeUnreachableError(AdapterError):
@@ -79,6 +102,15 @@ class SlurmAdapter(Protocol):
     ) -> List[RawSlurmJob]:
         """List completed/terminated historical Slurm jobs (e.g. via sacct)."""
 
+    def list_accounting_jobs(
+        self,
+        node_id: str,
+        *,
+        since: datetime,
+        local_username: Optional[str] = None,
+    ) -> List[RawAccountingJob]:
+        """List step-accurate historical Slurm accounting jobs via non-`-X` sacct."""
+
     def get_job(self, node_id: str, job_id: str) -> Optional[RawSlurmJob]:
         """Fetch a single Slurm job by node and job_id, or None if not found."""
 
@@ -110,6 +142,25 @@ class SlurmAdapter(Protocol):
 
     def resume_node(self, node_id: str) -> None:
         """Resume a drained workstation."""
+
+    def list_maintenance_windows(self, node_id: str) -> List[RawMaintenanceWindow]:
+        """List active and upcoming Slurm maintenance reservations on a workstation."""
+
+    def create_maintenance_window(
+        self,
+        node_id: str,
+        *,
+        reservation_name: str,
+        start_time: datetime,
+        duration_minutes: int,
+        reason: Optional[str] = None,
+    ) -> RawMaintenanceWindow:
+        """Create a Slurm Flags=MAINT,IGNORE_JOBS reservation on a workstation."""
+
+    def delete_maintenance_window(
+        self, node_id: str, reservation_name: str
+    ) -> None:
+        """Delete a LabRack-managed Slurm maintenance reservation on a workstation."""
 
     def validate_path(self, node_id: str, local_username: str, path: str) -> bool:
         """Verify that a target directory or script path exists on the workstation."""

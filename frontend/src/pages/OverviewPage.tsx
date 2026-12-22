@@ -16,6 +16,7 @@ interface OverviewPageProps {
   fleet: FleetStatusResponse;
   onboarding: OnboardingGuideResponse | null;
   showOnboarding: boolean;
+  isAuthenticated?: boolean;
   dict: Dictionary;
   locale: Locale;
   onDismissOnboarding: () => void;
@@ -27,6 +28,7 @@ export function OverviewPage({
   fleet,
   onboarding,
   showOnboarding,
+  isAuthenticated = false,
   dict,
   locale,
   onDismissOnboarding,
@@ -49,6 +51,7 @@ export function OverviewPage({
           guide={onboarding}
           dict={dict}
           locale={locale}
+          isAuthenticated={isAuthenticated}
           onDismiss={onDismissOnboarding}
         />
       )}

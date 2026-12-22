@@ -6,10 +6,13 @@ from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
-from labrack.api.deps import require_admin, require_non_agent_user
+from labrack.api.deps import require_admin, require_user
 from labrack.schemas.admin import (
     AdminDecisionRequest,
     AdminInboxResponse,
+    AdminMaintenanceCreateRequest,
+    AdminMaintenanceDeleteResponse,
+    AdminMaintenanceResponse,
     AdminRequestView,
     AuditLogResponse,
     EmergencyTerminateRequest,
@@ -18,14 +21,22 @@ from labrack.schemas.admin import (
     NodeDrainRequest,
     PriorityRequestCreate,
 )
+from labrack.schemas.admin_usage import (
+    AdminUsageSummaryResponse,
+    AdminUsageUserDetailResponse,
+    UsageWindowDays,
+    UsageWorkloadFilter,
+)
 from labrack.services.admin import (
     AdminConflictError,
     AdminForbiddenError,
     AdminNotFoundError,
     AdminService,
     AdminUnavailableError,
+    AdminUnprocessableError,
     AdminValidationError,
 )
+from labrack.services.admin_usage import AdminUsageNotFoundError, AdminUsageService
 from labrack.services.auth import AuthContext
 from labrack.services.notifications import NotificationService
 
@@ -62,7 +73,26 @@ def get_admin_service(request: Request) -> AdminService:
     return service
 
 
+def get_admin_usage_service(request: Request) -> AdminUsageService:
+    """Resolve or lazily construct AdminUsageService from app.state adapters."""
+    existing = getattr(request.app.state, "admin_usage_service", None)
+    if existing is not None:
+        return existing  # type: ignore[return-value]
+
+    service = AdminUsageService(
+        config=request.app.state.config,
+        slurm=request.app.state.slurm,
+        store=request.app.state.store,
+        identity=request.app.state.identity,
+        clock=request.app.state.clock,
+    )
+    request.app.state.admin_usage_service = service
+    return service
+
+
 def _raise_http(exc: Exception) -> None:
+    if isinstance(exc, AdminUnprocessableError):
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if isinstance(exc, AdminValidationError):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if isinstance(exc, AdminForbiddenError):
@@ -79,7 +109,7 @@ def _raise_http(exc: Exception) -> None:
 @router.post("/requests/priority", response_model=AdminRequestView)
 def submit_priority_request(
     payload: PriorityRequestCreate,
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     admin_service: AdminService = Depends(get_admin_service),
 ) -> AdminRequestView:
     """Request admin-approved priority QOS or extended walltime for a caller-owned job."""
@@ -218,6 +248,58 @@ def resume_node(
 
 
 @router.post(
+    "/admin/nodes/{node_id}/maintenance",
+    response_model=AdminMaintenanceResponse,
+)
+def create_node_maintenance_window(
+    node_id: str,
+    payload: AdminMaintenanceCreateRequest,
+    auth: AuthContext = Depends(require_admin),
+    admin_service: AdminService = Depends(get_admin_service),
+) -> AdminMaintenanceResponse:
+    """Schedule a future Slurm Flags=MAINT,IGNORE_JOBS reservation on a workstation."""
+    try:
+        return admin_service.create_maintenance_window(
+            auth.user.user_id, node_id, payload
+        )
+    except (
+        AdminValidationError,
+        AdminForbiddenError,
+        AdminNotFoundError,
+        AdminConflictError,
+        AdminUnavailableError,
+    ) as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+
+@router.delete(
+    "/admin/nodes/{node_id}/maintenance/{reservation_name}",
+    response_model=AdminMaintenanceDeleteResponse,
+)
+def delete_node_maintenance_window(
+    node_id: str,
+    reservation_name: str,
+    auth: AuthContext = Depends(require_admin),
+    admin_service: AdminService = Depends(get_admin_service),
+) -> AdminMaintenanceDeleteResponse:
+    """Cancel a LabRack-managed Slurm maintenance window on a workstation."""
+    try:
+        return admin_service.delete_maintenance_window(
+            auth.user.user_id, node_id, reservation_name
+        )
+    except (
+        AdminValidationError,
+        AdminForbiddenError,
+        AdminNotFoundError,
+        AdminConflictError,
+        AdminUnavailableError,
+    ) as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+
+@router.post(
     "/admin/jobs/{node_id}/{job_id}/terminate",
     response_model=EmergencyTerminateResponse,
 )
@@ -266,3 +348,46 @@ def list_audit_log(
     ) as exc:
         _raise_http(exc)
         raise  # pragma: no cover
+
+
+def parse_usage_days(days: int = Query(default=14)) -> UsageWindowDays:
+    """Validate and narrow the rolling usage window days query parameter."""
+    if days == 7:
+        return 7
+    if days == 14:
+        return 14
+    if days == 30:
+        return 30
+    raise HTTPException(
+        status_code=422, detail="days must be one of 7, 14, or 30"
+    )
+
+
+@router.get("/admin/usage", response_model=AdminUsageSummaryResponse)
+def get_admin_usage_summary(
+    days: UsageWindowDays = Depends(parse_usage_days),
+    workload: UsageWorkloadFilter = Query(default="all"),
+    auth: AuthContext = Depends(require_admin),
+    usage_service: AdminUsageService = Depends(get_admin_usage_service),
+) -> AdminUsageSummaryResponse:
+    """Administrator-only per-user batch resource usage summary (no submit_line)."""
+    _ = auth
+    return usage_service.get_usage_summary(days=days, workload=workload)
+
+
+@router.get("/admin/usage/{user_id}", response_model=AdminUsageUserDetailResponse)
+def get_admin_usage_user_detail(
+    user_id: str,
+    days: UsageWindowDays = Depends(parse_usage_days),
+    workload: UsageWorkloadFilter = Query(default="all"),
+    auth: AuthContext = Depends(require_admin),
+    usage_service: AdminUsageService = Depends(get_admin_usage_service),
+) -> AdminUsageUserDetailResponse:
+    """Administrator-only per-user batch job drill-down including submit_line."""
+    _ = auth
+    try:
+        return usage_service.get_user_usage_detail(
+            user_id, days=days, workload=workload
+        )
+    except AdminUsageNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

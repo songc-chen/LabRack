@@ -535,10 +535,28 @@ class LabApiClient:
     def dismiss_inbox(self, message_id: str) -> Dict[str, Any]:
         return self.request("POST", f"/api/v1/inbox/{message_id}/dismiss")
 
-    # ---- Admin request endpoints (priority / walltime) ----
+    # ---- Admin request & usage observability endpoints ----
 
     def submit_priority_request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self.request("POST", "/api/v1/requests/priority", json=payload)
+
+    def get_admin_usage(
+        self, *, days: int = 14, workload: str = "all"
+    ) -> Dict[str, Any]:
+        return self.request(
+            "GET",
+            "/api/v1/admin/usage",
+            params={"days": int(days), "workload": workload},
+        )
+
+    def get_admin_usage_user(
+        self, user_id: str, *, days: int = 14, workload: str = "all"
+    ) -> Dict[str, Any]:
+        return self.request(
+            "GET",
+            f"/api/v1/admin/usage/{user_id}",
+            params={"days": int(days), "workload": workload},
+        )
 
     # ---- Queue coordination & Unified Swap Handover endpoints ----
 

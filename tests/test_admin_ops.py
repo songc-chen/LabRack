@@ -335,3 +335,134 @@ def test_migration_retains_existing_credentials(tmp_path):
     store = OperationalStore(str(db))
     assert store.get_auth_token_by_id("a").scope == "agent"
     assert OperationalStore(str(db)).get_auth_token_by_id("a").scope == "agent"
+
+
+def test_in_service_cgroup_detection_and_alias_resolution(monkeypatch, tmp_path):
+    import subprocess
+
+    cg = tmp_path / "cgroup"
+    monkeypatch.setattr(wrapper, "CGROUP_FILE", cg)
+    monkeypatch.setattr(
+        wrapper.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0, stdout=b"labrack-m2-test.service\n" if argv[-1] == "labrack-agent.service" else b""
+        ),
+    )
+
+    cg.write_text("0::/system.slice/labrack-agent.service\n", encoding="utf-8")
+    assert wrapper.in_service_cgroup("labrack-agent") is True
+    assert wrapper.in_service_cgroup("labrack-helper") is False
+
+    cg.write_text("1:name=systemd:/system.slice/labrack-m2-test.service\n", encoding="utf-8")
+    assert wrapper.in_service_cgroup("labrack-agent") is True
+    assert wrapper.in_service_cgroup("labrack-helper") is False
+
+    cg.write_text("0::/system.slice/labrack-agent.service.extra\n", encoding="utf-8")
+    assert wrapper.in_service_cgroup("labrack-agent") is False
+
+    cg.write_text("0::/system.slice/run-r1234.service\n", encoding="utf-8")
+    assert wrapper.in_service_cgroup("labrack-agent") is False
+
+
+def test_detach_in_transient_cgroup_and_recursion_guard(monkeypatch):
+    import io
+    import subprocess
+
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        seen.append((argv, kwargs["input"]))
+        return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok":true}\n')
+
+    monkeypatch.delenv(wrapper.DETACHED_ENV, raising=False)
+    monkeypatch.setattr(wrapper, "trusted", lambda p: None)
+    monkeypatch.setattr(wrapper.subprocess, "run", fake_run)
+    buf = io.BytesIO()
+    monkeypatch.setattr(wrapper.sys, "stdout", type("S", (), {"buffer": buf})())
+
+    wrapper.detach_in_transient_cgroup(b'{"envelope":1}')
+    assert len(seen) == 1
+    argv, stdin_bytes = seen[0]
+    assert argv == [
+        "/usr/bin/systemd-run", "--quiet", "--pipe", "--wait", "--collect",
+        "--property=Type=oneshot", "--setenv=LABRACK_OPS_DETACHED=1",
+        "--", "/usr/local/sbin/labrack-ops-apply",
+    ]
+    assert stdin_bytes == b'{"envelope":1}'
+    assert buf.getvalue() == b'{"ok":true}\n'
+
+    # Recursion guard: refuse to re-exec if already detached
+    monkeypatch.setenv(wrapper.DETACHED_ENV, "1")
+    with pytest.raises(ValueError):
+        wrapper.detach_in_transient_cgroup(b'{"envelope":1}')
+    assert len(seen) == 1
+
+
+def test_restart_service_for_action_routing():
+    settings = {"service": "labrack-agent"}
+    assert wrapper.restart_service_for({"action": "restart-service", "target": "labrack-agent"}, settings) == "labrack-agent"
+    assert wrapper.restart_service_for({"action": "restart-service", "target": "labrack-helper"}, settings) == "labrack-helper"
+    assert wrapper.restart_service_for({"action": "config", "target": wrapper.FLEET}, settings) == "labrack-agent"
+    assert wrapper.restart_service_for({"action": "rollback", "target": "a" * 32}, settings) == "labrack-agent"
+    assert wrapper.restart_service_for({"action": "config", "target": wrapper.SLURM}, settings) is None
+    assert wrapper.restart_service_for({"action": "reload-slurm", "target": "slurm"}, settings) is None
+
+
+def test_post_restart_inactive_triggers_auto_rollback_and_restored(monkeypatch, tmp_path):
+    path = tmp_path / "fleet.yaml"
+    path.write_text("previous", encoding="utf-8")
+    calls = []
+
+    def fake_run(argv):
+        content = path.read_text(encoding="utf-8")
+        calls.append((argv, content))
+        # Simulate Type=simple: systemctl restart exits 0, but is-active fails on broken config
+        if argv == [wrapper.SYSTEMCTL, "is-active", "--quiet", "labrack-agent"] and content == "broken":
+            raise RuntimeError("unit failed after startup")
+
+    monkeypatch.setattr(wrapper, "SERVICE_CHECK_DELAYS", (0,))
+    monkeypatch.setattr(wrapper, "run", fake_run)
+    monkeypatch.setattr(wrapper, "trusted", lambda p: p.stat())
+    monkeypatch.setattr(wrapper.os, "fchown", lambda *args: None, raising=False)
+    monkeypatch.setattr(wrapper.os, "fchmod", lambda *args: None, raising=False)
+
+    outcome = wrapper.apply_file(
+        path, "previous", "broken", path.stat(),
+        [wrapper.SYSTEMCTL, "restart", "labrack-agent"],
+    )
+    assert outcome == "restored"
+    assert path.read_text(encoding="utf-8") == "previous"
+    assert calls == [
+        ([wrapper.SYSTEMCTL, "restart", "labrack-agent"], "broken"),
+        ([wrapper.SYSTEMCTL, "is-active", "--quiet", "labrack-agent"], "broken"),
+        ([wrapper.SYSTEMCTL, "restart", "labrack-agent"], "previous"),
+        ([wrapper.SYSTEMCTL, "is-active", "--quiet", "labrack-agent"], "previous"),
+    ]
+
+
+def test_check_config_entrypoints_validate_and_reject_invalid_yaml(env, monkeypatch, tmp_path):
+    import yaml
+    from labrack import __main__ as helper_main, node_agent
+
+    cfg_data = env["config"].model_dump(mode="json")
+    cfg_data["helper_hmac_secret_env"] = "LABRACK_HMAC_SECRET"
+    for node in cfg_data["nodes"]:
+        if node["node_id"] == "node-3":
+            node["agent_token_env"] = "LABRACK_AGENT_TOKEN_NODE3"
+    valid_cfg = tmp_path / "fleet.yaml"
+    valid_cfg.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+    broken_cfg = tmp_path / "broken.yaml"
+    broken_cfg.write_text("policy:\n  allow_web_submit: [not-a-bool\n", encoding="utf-8")
+
+    # Helper --check-config
+    assert helper_main.main(["--config", str(valid_cfg), "--check-config"]) is None
+    with pytest.raises(Exception):
+        helper_main.main(["--config", str(broken_cfg), "--check-config"])
+
+    # Node agent --check-config
+    monkeypatch.setenv("LABRACK_HMAC_SECRET", "test-hmac-secret-32-bytes-minimum")
+    monkeypatch.setenv("LABRACK_AGENT_TOKEN_NODE3", "test-agent-token-32-bytes-minimum")
+    assert node_agent.main(["--config", str(valid_cfg), "--node-id", "node-3", "--check-config"]) == 0
+    with pytest.raises(Exception):
+        node_agent.main(["--config", str(broken_cfg), "--node-id", "node-3", "--check-config"])

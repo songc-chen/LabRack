@@ -77,9 +77,14 @@ class LeaseService:
     def __init__(self, config, store, slurm, clock):
         self.config, self.store, self.slurm, self.clock = config, store, slurm, clock
         self.db = store._conn
+        self._wechat_push_hook = None
         with store._lock, self.db:
             self.db.executescript(_SCHEMA)
             self._resolve_reviews()
+
+    def set_wechat_push_hook(self, hook):
+        """Attach an optional active-window 1-to-1 WeChat ClawBot push hook."""
+        self._wechat_push_hook = hook
 
     def _resolve_reviews(self, lease_id=None):
         # Also repair earlier cards on startup, without disturbing an open extension.
@@ -177,6 +182,7 @@ class LeaseService:
 
     def deliver(self):
         """Retry undelivered private cards without repeating scheduler operations."""
+        to_push = []
         with self.store._lock, self.db:
             for eid, payload in self.db.execute(
                 "SELECT id,payload FROM lease_events WHERE delivered=0"
@@ -194,14 +200,39 @@ class LeaseService:
                     (eid, event["recipient_id"], category, kind,
                      f"{event['node_id']} · {kind}", payload, event["occurred_at"]),
                 )
+                resolved_immediately = False
                 if kind == "lease.review_requested":
                     current = self._load(event["lease_id"])
                     if not current or current.get("review_id") != event["data"]["review_id"]:
+                        resolved_immediately = True
                         self.db.execute(
                             "UPDATE notifications SET status='acted', acted_at=? WHERE message_id=? AND status IN ('unread','read')",
                             (_iso(self.clock()), eid),
                         )
                 self.db.execute("UPDATE lease_events SET delivered=1 WHERE id=?", (eid,))
+                if not resolved_immediately and kind in {
+                    "lease.started",
+                    "lease.expiring",
+                    "lease.idle",
+                    "lease.review_requested",
+                    "lease.decided",
+                    "lease.adjusted",
+                }:
+                    to_push.append((eid, event["recipient_id"], category, kind, event))
+        if self._wechat_push_hook is not None:
+            for eid, recipient_id, category, kind, event in to_push:
+                try:
+                    self._wechat_push_hook(
+                        recipient_id,
+                        title=kind,
+                        body=f"{event['node_id']} · {kind}",
+                        deep_link=None,
+                        category=category,
+                        action_payload=event,
+                        message_id=eid,
+                    )
+                except Exception:  # noqa: BLE001 - silent fallback to Inbox by contract
+                    pass
 
     def _flush(self):
         try:

@@ -243,6 +243,20 @@ class FairshareAccumulatorRecord:
 
 
 @dataclass(frozen=True)
+class JobGpuMetricsRecord:
+    node_id: str
+    job_id: str
+    sample_count: int
+    active_samples: int
+    util_sum: float
+    vram_sum_gb: float
+    vram_total_gb: float
+    power_sum_watts: float
+    first_seen_at: datetime
+    last_seen_at: datetime
+
+
+@dataclass(frozen=True)
 class WeChatBindingRecord:
     owner_user_id: str
     ilink_user_id: str
@@ -484,6 +498,22 @@ CREATE TABLE IF NOT EXISTS wechat_seen_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_wechat_seen_messages_seen_at
     ON wechat_seen_messages(seen_at);
+
+CREATE TABLE IF NOT EXISTS job_gpu_metrics (
+    node_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    active_samples INTEGER NOT NULL DEFAULT 0,
+    util_sum REAL NOT NULL DEFAULT 0.0,
+    vram_sum_gb REAL NOT NULL DEFAULT 0.0,
+    vram_total_gb REAL NOT NULL DEFAULT 0.0,
+    power_sum_watts REAL NOT NULL DEFAULT 0.0,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    PRIMARY KEY(node_id, job_id)
+);
+CREATE INDEX IF NOT EXISTS idx_job_gpu_metrics_last_seen_at
+    ON job_gpu_metrics(last_seen_at);
 """
 
 
@@ -2498,3 +2528,160 @@ class OperationalStore:
                 (max(100, int(max_rows)),),
             )
             return True
+
+    # ------------------------------------------------------------------
+    # Single-row per-job GPU metrics accumulator (admin usage observability)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_job_gpu_metrics(row: sqlite3.Row) -> JobGpuMetricsRecord:
+        return JobGpuMetricsRecord(
+            node_id=row["node_id"],
+            job_id=row["job_id"],
+            sample_count=int(row["sample_count"]),
+            active_samples=int(row["active_samples"]),
+            util_sum=float(row["util_sum"]),
+            vram_sum_gb=float(row["vram_sum_gb"]),
+            vram_total_gb=float(row["vram_total_gb"]),
+            power_sum_watts=float(row["power_sum_watts"]),
+            first_seen_at=_from_iso_req(row["first_seen_at"]),
+            last_seen_at=_from_iso_req(row["last_seen_at"]),
+        )
+
+    def record_job_gpu_sample(
+        self,
+        node_id: str,
+        job_id: str,
+        *,
+        util_pct: float,
+        vram_used_gb: float,
+        vram_total_gb: float,
+        power_watts: float,
+        is_active: bool,
+        sampled_at: Optional[datetime] = None,
+    ) -> JobGpuMetricsRecord:
+        """Atomically accumulate one NVML tick into the single-row job_gpu_metrics table."""
+        now = sampled_at or self._clock()
+        now_iso = _to_iso(now)
+        active_inc = 1 if is_active else 0
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO job_gpu_metrics (
+                    node_id, job_id, sample_count, active_samples,
+                    util_sum, vram_sum_gb, vram_total_gb, power_sum_watts,
+                    first_seen_at, last_seen_at
+                )
+                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(node_id, job_id) DO UPDATE SET
+                    sample_count = sample_count + 1,
+                    active_samples = active_samples + excluded.active_samples,
+                    util_sum = util_sum + excluded.util_sum,
+                    vram_sum_gb = vram_sum_gb + excluded.vram_sum_gb,
+                    vram_total_gb = excluded.vram_total_gb,
+                    power_sum_watts = power_sum_watts + excluded.power_sum_watts,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (
+                    node_id,
+                    job_id,
+                    active_inc,
+                    float(util_pct),
+                    float(vram_used_gb),
+                    float(vram_total_gb),
+                    float(power_watts),
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM job_gpu_metrics WHERE node_id = ? AND job_id = ?",
+                (node_id, job_id),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_job_gpu_metrics(row)
+
+    def upsert_job_gpu_metrics(self, record: JobGpuMetricsRecord) -> None:
+        """Insert or replace a full JobGpuMetricsRecord row (for seeding/tests)."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO job_gpu_metrics (
+                    node_id, job_id, sample_count, active_samples,
+                    util_sum, vram_sum_gb, vram_total_gb, power_sum_watts,
+                    first_seen_at, last_seen_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(node_id, job_id) DO UPDATE SET
+                    sample_count = excluded.sample_count,
+                    active_samples = excluded.active_samples,
+                    util_sum = excluded.util_sum,
+                    vram_sum_gb = excluded.vram_sum_gb,
+                    vram_total_gb = excluded.vram_total_gb,
+                    power_sum_watts = excluded.power_sum_watts,
+                    first_seen_at = excluded.first_seen_at,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (
+                    record.node_id,
+                    record.job_id,
+                    int(record.sample_count),
+                    int(record.active_samples),
+                    float(record.util_sum),
+                    float(record.vram_sum_gb),
+                    float(record.vram_total_gb),
+                    float(record.power_sum_watts),
+                    _to_iso(record.first_seen_at),
+                    _to_iso(record.last_seen_at),
+                ),
+            )
+
+    def get_job_gpu_metrics(
+        self, node_id: str, job_id: str
+    ) -> Optional[JobGpuMetricsRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM job_gpu_metrics WHERE node_id = ? AND job_id = ?",
+                (node_id, job_id),
+            ).fetchone()
+        return self._row_to_job_gpu_metrics(row) if row is not None else None
+
+    def list_job_gpu_metrics(
+        self,
+        *,
+        node_id: Optional[str] = None,
+        since: Optional[datetime] = None,
+    ) -> Dict[tuple[str, str], JobGpuMetricsRecord]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if node_id is not None:
+            clauses.append("node_id = ?")
+            params.append(node_id)
+        if since is not None:
+            clauses.append("last_seen_at >= ?")
+            params.append(_to_iso(since))
+        sql = "SELECT * FROM job_gpu_metrics"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return {
+            (row["node_id"], row["job_id"]): self._row_to_job_gpu_metrics(row)
+            for row in rows
+        }
+
+    def prune_job_gpu_metrics(
+        self,
+        retention_days: int = 90,
+        *,
+        now: Optional[datetime] = None,
+    ) -> int:
+        """Delete job_gpu_metrics rows whose last_seen_at is older than retention_days."""
+        ref_now = now or self._clock()
+        cutoff = ref_now - timedelta(days=max(1, int(retention_days)))
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM job_gpu_metrics WHERE last_seen_at < ?",
+                (_to_iso(cutoff),),
+            )
+            return int(cur.rowcount or 0)

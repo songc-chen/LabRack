@@ -835,20 +835,88 @@ def _handle_wechat(
 ) -> int:
     sub = getattr(args, "wechat_cmd", None)
     if sub == "pair":
-        res = client.wechat_pair(wait=bool(getattr(args, "wait", False)))
-        if getattr(args, "json", False):
+        import time
+        from labrack._qr import render_terminal_qr
+
+        explicit_wait = bool(getattr(args, "wait", False))
+        no_wait = bool(getattr(args, "no_wait", False))
+        as_json = bool(getattr(args, "json", False))
+        timeout_s = max(1, int(getattr(args, "timeout", 180) or 180))
+
+        res = client.wechat_pair(wait=False)
+        if as_json and not explicit_wait:
             out.write(json.dumps(res, indent=2) + "\n")
             return 0
         if res.get("bound"):
-            out.write(
-                f"WeChat ClawBot paired for {res['owner_user_id']} "
-                f"({res.get('ilink_user_id_masked', '***')}).\n"
-            )
+            if as_json:
+                out.write(json.dumps(res, indent=2) + "\n")
+            else:
+                out.write(
+                    f"WeChat ClawBot paired for {res['owner_user_id']} "
+                    f"({res.get('ilink_user_id_masked', '***')}).\n"
+                )
             return 0
-        out.write("Scan this QR URL with personal WeChat (ClawBot plugin):\n")
-        out.write(f"  {res.get('qrcode_url') or res.get('qrcode')}\n")
-        out.write("Then run `lab wechat status` to confirm pairing.\n")
-        return 0
+
+        qr_url = str(res.get("qrcode_url") or res.get("qrcode") or "")
+        if not as_json:
+            out.write(
+                "Note: Personal WeChat supports 1 ClawBot per account. "
+                "If you already use your own OpenClaw/ClawBot, use `labrack-mcp` "
+                "instead to avoid replacing it.\n\n"
+            )
+            rendered = render_terminal_qr(qr_url) if qr_url else None
+            if rendered:
+                out.write(rendered + "\n\n")
+            out.write("Scan the QR code above with personal WeChat (or open fallback URL):\n")
+            out.write(f"  {qr_url}\n")
+            out.flush()
+
+        is_tty = bool(getattr(out, "isatty", lambda: False)())
+        should_poll = (explicit_wait or (is_tty and not as_json)) and not no_wait
+        if not should_poll:
+            if not as_json:
+                out.write("Then run `lab wechat status` (or `lab wechat pair --wait`) to confirm pairing.\n")
+            return 0
+
+        if not as_json:
+            out.write("Waiting for confirmation on your phone (Ctrl+C to stop)...\n")
+            out.flush()
+
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                status_res = client.wechat_status(poll=True)
+            except KeyboardInterrupt:
+                if not as_json:
+                    out.write("\nStopped waiting. Run `lab wechat status` to check later.\n")
+                return 130
+            if status_res.get("bound"):
+                if as_json:
+                    out.write(json.dumps(status_res, indent=2) + "\n")
+                else:
+                    out.write(
+                        f"WeChat ClawBot paired for {status_res['owner_user_id']} "
+                        f"({status_res.get('ilink_user_id_masked', '***')}).\n"
+                    )
+                return 0
+            if status_res.get("pairing_status") != "pending":
+                if as_json:
+                    out.write(json.dumps(status_res, indent=2) + "\n")
+                else:
+                    err.write("QR code expired before confirmation. Run `lab wechat pair` again.\n")
+                return 1
+            if time.monotonic() >= deadline:
+                if as_json:
+                    out.write(json.dumps(status_res, indent=2) + "\n")
+                else:
+                    err.write("Timed out waiting for QR confirmation. Run `lab wechat status` or pair again.\n")
+                return 1
+            try:
+                time.sleep(min(2.0, max(0.05, deadline - time.monotonic())))
+            except KeyboardInterrupt:
+                if not as_json:
+                    out.write("\nStopped waiting. Run `lab wechat status` to check later.\n")
+                return 130
 
     if sub == "status":
         poll = not bool(getattr(args, "no_poll", False))
@@ -1079,7 +1147,20 @@ def build_parser(
         "pair", parents=[common], help="Start 1-to-1 WeChat ClawBot QR pairing"
     )
     wc_pair.add_argument(
-        "--wait", action="store_true", help="Poll once immediately for confirmation"
+        "--wait",
+        action="store_true",
+        help="Keep polling until QR confirmation or expiry (default on TTY)",
+    )
+    wc_pair.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="Print QR code and return immediately without polling",
+    )
+    wc_pair.add_argument(
+        "--timeout",
+        type=int,
+        default=180,
+        help="Max seconds to wait for QR confirmation when polling (default: 180)",
     )
     wc_pair.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -1099,6 +1180,48 @@ def build_parser(
     )
     wc_unbind.add_argument("--json", action="store_true", help="Emit JSON output")
 
+    # admin (administrator-only governance tools)
+    admin_p = subparsers.add_parser(
+        "admin",
+        parents=[common],
+        help="Administrator-only fleet governance & usage audit commands",
+    )
+    admin_sub = admin_p.add_subparsers(dest="admin_cmd")
+
+    admin_audit = admin_sub.add_parser(
+        "audit",
+        parents=[common],
+        help="Inspect per-user batch GPU/CPU usage and walltime discipline",
+    )
+    admin_audit.add_argument(
+        "--days",
+        type=int,
+        choices=[7, 14, 30],
+        default=14,
+        help="Rolling lookback window in days (default: 14)",
+    )
+    admin_audit.add_argument(
+        "--user",
+        dest="target_user",
+        default=None,
+        help="Drill down into a single user_id's batch jobs",
+    )
+    admin_audit.add_argument(
+        "--show-cmd",
+        action="store_true",
+        help="Include private SubmitLine commands in --user drill-down output",
+    )
+    admin_audit.add_argument(
+        "--workload",
+        choices=["all", "gpu", "cpu"],
+        default="all",
+        help="Filter batch jobs by workload type (default: all)",
+    )
+    admin_audit.add_argument("--json", action="store_true", help="Emit JSON output")
+    admin_audit.add_argument(
+        "--markdown", action="store_true", help="Emit Markdown table output"
+    )
+
     register_coord_commands(subparsers)
 
     # Optional extension registrars
@@ -1106,6 +1229,276 @@ def build_parser(
         registrar(subparsers)
 
     return parser
+
+
+def _fmt_pct(value: Optional[float]) -> str:
+    if value is None:
+        return "—"
+    return f"{value:.1f}%"
+
+
+def _fmt_over_req(count: int, total: int, pct: Optional[float]) -> str:
+    if pct is None or total == 0:
+        return "—"
+    return f"{count}/{total} ({pct:.1f}%)"
+
+
+def _md_escape(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+
+
+def _handle_admin(
+    args: argparse.Namespace,
+    client: LabApiClient,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    if getattr(args, "admin_cmd", None) != "audit":
+        err.write("Error: unknown admin subcommand.\n")
+        return 2
+
+    target_user: Optional[str] = getattr(args, "target_user", None)
+    show_cmd = bool(getattr(args, "show_cmd", False))
+    days = int(getattr(args, "days", 14))
+    workload = str(getattr(args, "workload", "all"))
+    as_json = bool(getattr(args, "json", False))
+    as_markdown = bool(getattr(args, "markdown", False))
+
+    if show_cmd and not target_user:
+        err.write(
+            "Error: --show-cmd requires --user <user_id> "
+            "(submit lines are only returned in per-user drill-down).\n"
+        )
+        return 2
+
+    if target_user:
+        data = client.get_admin_usage_user(target_user, days=days, workload=workload)
+        if as_json:
+            out.write(json.dumps(data, indent=2) + "\n")
+            return 0
+        _render_admin_usage_detail(
+            data, show_cmd=show_cmd, as_markdown=as_markdown, out=out
+        )
+        return 0
+
+    data = client.get_admin_usage(days=days, workload=workload)
+    if as_json:
+        out.write(json.dumps(data, indent=2) + "\n")
+        return 0
+    _render_admin_usage_summary(data, as_markdown=as_markdown, out=out)
+    return 0
+
+
+def _render_admin_usage_summary(
+    data: Dict[str, Any],
+    *,
+    as_markdown: bool,
+    out: TextIO,
+) -> None:
+    window_days = data.get("window_days", 14)
+    workload = data.get("workload", "all")
+    unavailable = data.get("unavailable_node_ids") or []
+    users = data.get("users") or []
+
+    if as_markdown:
+        out.write(
+            f"### Batch Resource Usage Audit ({window_days}d · workload={workload})\n\n"
+        )
+        if unavailable:
+            out.write(
+                f"> Warning: unreachable nodes excluded: {', '.join(unavailable)}\n\n"
+            )
+        if not users:
+            out.write("_No qualifying batch jobs (Elapsed >= 60s) in this window._\n")
+            return
+        out.write(
+            "| User | Grade | Jobs (GPU/CPU) | GPU-h | Core-h | Avg GPU | Active GPU | Avg VRAM | Avg CPU | Med Fill | Severe Over-Req |\n"
+        )
+        out.write(
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+        )
+        for u in users:
+            label = f"{u.get('display_name') or u.get('user_id')} (`{u.get('user_id')}`)"
+            jobs_col = f"{u.get('qualifying_job_count', 0)} ({u.get('gpu_job_count', 0)}/{u.get('cpu_job_count', 0)})"
+            over_col = _fmt_over_req(
+                int(u.get("severe_over_req_count", 0)),
+                int(u.get("severe_over_req_total", 0)),
+                u.get("severe_over_req_pct"),
+            )
+            out.write(
+                f"| {_md_escape(label)} | {str(u.get('grade', 'gray')).upper()} | {jobs_col} "
+                f"| {float(u.get('gpu_hours', 0.0)):.1f} | {float(u.get('cpu_core_hours', 0.0)):.1f} "
+                f"| {_fmt_pct(u.get('avg_gpu_util_pct'))} | {_fmt_pct(u.get('active_gpu_ratio_pct'))} "
+                f"| {_fmt_pct(u.get('avg_vram_pct'))} | {_fmt_pct(u.get('avg_cpu_util_pct'))} "
+                f"| {_fmt_pct(u.get('median_walltime_fill_pct'))} | {over_col} |\n"
+            )
+        return
+
+    out.write(
+        f"Batch Resource Usage Audit (last {window_days}d, workload={workload})\n"
+    )
+    if unavailable:
+        out.write(
+            f"Warning: unreachable nodes excluded: {', '.join(unavailable)}\n"
+        )
+    if not users:
+        out.write("No qualifying batch jobs (Elapsed >= 60s) in this window.\n")
+        return
+
+    header = (
+        f"{'USER':<16} {'GRADE':<7} {'JOBS':>6} {'GPU-H':>7} {'CORE-H':>8} "
+        f"{'GPU%':>7} {'ACT%':>7} {'VRAM%':>7} {'CPU%':>7} {'FILL%':>7} {'OVER-REQ':>14}"
+    )
+    out.write(header + "\n")
+    out.write("-" * len(header) + "\n")
+    for u in users:
+        uid = str(u.get("user_id", ""))
+        grade = str(u.get("grade", "gray")).upper()
+        over_col = _fmt_over_req(
+            int(u.get("severe_over_req_count", 0)),
+            int(u.get("severe_over_req_total", 0)),
+            u.get("severe_over_req_pct"),
+        )
+        out.write(
+            f"{uid:<16} {grade:<7} {int(u.get('qualifying_job_count', 0)):>6} "
+            f"{float(u.get('gpu_hours', 0.0)):>7.1f} {float(u.get('cpu_core_hours', 0.0)):>8.1f} "
+            f"{_fmt_pct(u.get('avg_gpu_util_pct')):>7} {_fmt_pct(u.get('active_gpu_ratio_pct')):>7} "
+            f"{_fmt_pct(u.get('avg_vram_pct')):>7} {_fmt_pct(u.get('avg_cpu_util_pct')):>7} "
+            f"{_fmt_pct(u.get('median_walltime_fill_pct')):>7} {over_col:>14}\n"
+        )
+
+
+def _format_usage_job_cells(
+    job: Dict[str, Any], *, as_markdown: bool
+) -> Dict[str, str]:
+    tl = job.get("timelimit_minutes")
+    el_min = float(job.get("elapsed_minutes", 0.0))
+    if as_markdown:
+        el_lim = f"{el_min:.1f}m / {tl}m" if tl else f"{el_min:.1f}m / —"
+    else:
+        el_lim = f"{el_min:.1f}/{tl}m" if tl else f"{el_min:.1f}/—"
+
+    fill = _fmt_pct(job.get("walltime_fill_pct"))
+    if job.get("is_severe_over_request"):
+        fill = f"**{fill}!**" if as_markdown else f"{fill}*"
+
+    vram = (
+        f"{job['avg_vram_used_gb']:.1f}/{job['vram_total_gb']:.0f}G"
+        if job.get("avg_vram_used_gb") is not None
+        and job.get("vram_total_gb") is not None
+        else "—"
+    )
+    rss = f"{job['max_rss_gb']:.1f}G" if job.get("max_rss_gb") is not None else "—"
+    if as_markdown:
+        cpu = (
+            f"{job['avg_cpu_util_pct']:.1f}% ({job['effective_cpu_cores']:.1f}/{job['cpus_allocated']})"
+            if job.get("avg_cpu_util_pct") is not None
+            and job.get("effective_cpu_cores") is not None
+            else "—"
+        )
+    else:
+        cpu = _fmt_pct(job.get("avg_cpu_util_pct"))
+    return {
+        "el_lim": el_lim,
+        "fill": fill,
+        "vram": vram,
+        "rss": rss,
+        "cpu": cpu,
+        "gpu": _fmt_pct(job.get("avg_gpu_util_pct")),
+        "act": _fmt_pct(job.get("active_gpu_ratio_pct")),
+    }
+
+
+def _render_admin_usage_detail(
+    data: Dict[str, Any],
+    *,
+    show_cmd: bool,
+    as_markdown: bool,
+    out: TextIO,
+) -> None:
+    window_days = data.get("window_days", 14)
+    workload = data.get("workload", "all")
+    unavailable = data.get("unavailable_node_ids") or []
+    summary = data.get("summary") or {}
+    jobs = data.get("jobs") or []
+
+    uid = str(summary.get("user_id", ""))
+    display_name = str(summary.get("display_name") or uid)
+    grade = str(summary.get("grade", "gray")).upper()
+    reasons = summary.get("grade_reasons") or []
+    reason_str = f" ({', '.join(reasons)})" if reasons else ""
+
+    if as_markdown:
+        out.write(
+            f"### Usage Drill-Down: {display_name} (`{uid}`) — {grade}{reason_str} ({window_days}d · workload={workload})\n\n"
+        )
+        if unavailable:
+            out.write(
+                f"> Warning: unreachable nodes excluded: {', '.join(unavailable)}\n\n"
+            )
+        if not jobs:
+            out.write("_No qualifying batch jobs in this window._\n")
+            return
+        cmd_hdr = " SubmitLine |" if show_cmd else ""
+        cmd_sep = " :--- |" if show_cmd else ""
+        out.write(
+            f"| Node | Job | Type | State | GPUs | Elapsed/Limit | Fill | Avg GPU | Active | VRAM | CPU | MaxRSS |{cmd_hdr}\n"
+        )
+        out.write(
+            f"| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |{cmd_sep}\n"
+        )
+        for j in jobs:
+            cells = _format_usage_job_cells(j, as_markdown=True)
+            cmd_cell = f" `{_md_escape(str(j.get('submit_line') or '—'))}` |" if show_cmd else ""
+            out.write(
+                f"| {j.get('node_id')} | {j.get('job_id')} | {j.get('workload_type')} | {j.get('state')} "
+                f"| {j.get('gpu_count', 0)} | {cells['el_lim']} | {cells['fill']} "
+                f"| {cells['gpu']} | {cells['act']} "
+                f"| {cells['vram']} | {cells['cpu']} | {cells['rss']} |{cmd_cell}\n"
+            )
+        return
+
+    out.write(
+        f"Usage Drill-Down: {display_name} ({uid}) — {grade}{reason_str} "
+        f"(last {window_days}d, workload={workload})\n"
+    )
+    if unavailable:
+        out.write(
+            f"Warning: unreachable nodes excluded: {', '.join(unavailable)}\n"
+        )
+    out.write(
+        f"Summary: jobs={summary.get('qualifying_job_count', 0)} "
+        f"(gpu={summary.get('gpu_job_count', 0)}, cpu={summary.get('cpu_job_count', 0)}), "
+        f"gpu_h={float(summary.get('gpu_hours', 0.0)):.1f}, "
+        f"core_h={float(summary.get('cpu_core_hours', 0.0)):.1f}, "
+        f"avg_gpu={_fmt_pct(summary.get('avg_gpu_util_pct'))}, "
+        f"active_gpu={_fmt_pct(summary.get('active_gpu_ratio_pct'))}, "
+        f"avg_vram={_fmt_pct(summary.get('avg_vram_pct'))}, "
+        f"avg_cpu={_fmt_pct(summary.get('avg_cpu_util_pct'))}, "
+        f"med_fill={_fmt_pct(summary.get('median_walltime_fill_pct'))}, "
+        f"over_req={_fmt_over_req(int(summary.get('severe_over_req_count', 0)), int(summary.get('severe_over_req_total', 0)), summary.get('severe_over_req_pct'))}\n"
+    )
+    if not jobs:
+        out.write("No qualifying batch jobs in this window.\n")
+        return
+
+    header = (
+        f"{'NODE':<10} {'JOB':<8} {'TYPE':<5} {'STATE':<10} {'GPU':>3} "
+        f"{'ELAPSED/LIM':>15} {'FILL%':>7} {'GPU%':>7} {'ACT%':>7} {'VRAM':>11} {'CPU%':>7} {'RSS':>7}"
+    )
+    out.write(header + "\n")
+    out.write("-" * len(header) + "\n")
+    for j in jobs:
+        cells = _format_usage_job_cells(j, as_markdown=False)
+        out.write(
+            f"{str(j.get('node_id', '')):<10} {str(j.get('job_id', '')):<8} "
+            f"{str(j.get('workload_type', '')):<5} {str(j.get('state', '')):<10} "
+            f"{int(j.get('gpu_count', 0)):>3} {cells['el_lim']:>15} {cells['fill']:>7} "
+            f"{cells['gpu']:>7} {cells['act']:>7} "
+            f"{cells['vram']:>11} {cells['cpu']:>7} {cells['rss']:>7}\n"
+        )
+        if show_cmd:
+            out.write(f"    cmd: {j.get('submit_line') or '—'}\n")
 
 
 def main(
@@ -1141,6 +1534,10 @@ def main(
 
     if args.command_name == "wechat" and not getattr(args, "wechat_cmd", None):
         parser.parse_args(["wechat", "--help"])
+        return 0
+
+    if args.command_name == "admin" and not getattr(args, "admin_cmd", None):
+        parser.parse_args(["admin", "--help"])
         return 0
 
     url_override = getattr(args, "url", None)
@@ -1192,6 +1589,8 @@ def main(
                 return _handle_request(args, client, out, err)
             if args.command_name == "wechat":
                 return _handle_wechat(args, client, out, err)
+            if args.command_name == "admin":
+                return _handle_admin(args, client, out, err)
     except LabHelperOfflineError as exc:
         err.write(
             f"Thin Helper Layer is offline or unreachable at {exc.base_url} ({exc.reason}).\n"

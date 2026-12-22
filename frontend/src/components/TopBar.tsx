@@ -1,6 +1,7 @@
-import { HelpCircle, Menu, Moon, Sun } from "lucide-react";
+import { Github, HelpCircle, Menu, Moon, Sun } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SegmentedControl } from "@/components/ui/segmented-control";
+import { SimpleTooltip } from "@/components/ui/tooltip";
 import type { ThemeMode } from "@/hooks/usePreferences";
 import type { Dictionary, Locale } from "@/i18n/dictionary";
 import { cn } from "@/lib/utils";
@@ -19,6 +20,8 @@ interface TopBarProps {
   onToggleTheme: () => void;
   onClearStaleNode: () => void;
 }
+
+const GITHUB_REPO_URL = "https://github.com/songc-chen/LabRack";
 
 const LOCALE_OPTIONS: Array<{ value: Locale; label: string }> = [
   { value: "en", label: "EN" },
@@ -88,16 +91,30 @@ export function TopBar({
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="icon"
-            onClick={onShowOnboarding}
-            title={dict.helpQuickStart}
-            aria-label={dict.helpQuickStart}
-          >
-            <HelpCircle size={16} />
-          </Button>
+          <SimpleTooltip content={dict.helpQuickStart} side="bottom">
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              onClick={onShowOnboarding}
+              aria-label={dict.helpQuickStart}
+            >
+              <HelpCircle size={16} />
+            </Button>
+          </SimpleTooltip>
+
+          <SimpleTooltip content={dict.githubRepoLabel} side="bottom">
+            <Button asChild variant="outline" size="icon">
+              <a
+                href={GITHUB_REPO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={dict.githubRepoLabel}
+              >
+                <Github size={16} aria-hidden="true" />
+              </a>
+            </Button>
+          </SimpleTooltip>
 
           <SegmentedControl
             options={LOCALE_OPTIONS}
@@ -106,16 +123,20 @@ export function TopBar({
             ariaLabel="Language"
           />
 
-          <Button
-            type="button"
-            variant="outline"
-            size="icon"
-            onClick={onToggleTheme}
-            title={theme === "dark" ? dict.themeLight : dict.themeDark}
-            aria-label={theme === "dark" ? dict.themeLight : dict.themeDark}
+          <SimpleTooltip
+            content={theme === "dark" ? dict.themeLight : dict.themeDark}
+            side="bottom"
           >
-            {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
-          </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              onClick={onToggleTheme}
+              aria-label={theme === "dark" ? dict.themeLight : dict.themeDark}
+            >
+              {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+            </Button>
+          </SimpleTooltip>
         </div>
       </div>
     </header>

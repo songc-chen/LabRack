@@ -10,8 +10,9 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 RELEASE_KEY = Path("/etc/labrack-update/release.pub")
@@ -86,7 +87,22 @@ class _AssetRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _download(url, target):
+class _LatestRedirect(HTTPRedirectHandler):
+    def __init__(self, repository):
+        self.repository = repository
+        self.revision = None
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        pattern = rf"^/{re.escape(self.repository)}/releases/tag/labrack-([0-9a-f]{{40}})$"
+        match = re.fullmatch(pattern, target.path)
+        _require(target.scheme == "https" and target.netloc == "github.com" and match,
+                 "Unexpected latest release redirect")
+        self.revision = match.group(1)
+        return None
+
+
+def _proxy_handler():
     proxy = os.environ.get("LABRACK_UPDATE_PROXY", "")
     if proxy:
         try:
@@ -98,7 +114,32 @@ def _download(url, target):
         except ValueError:
             valid = False
         _require(valid, "Invalid update proxy; expected http://HOST:PORT")
-    client = build_opener(ProxyHandler({"https": proxy} if proxy else {}), _AssetRedirect())
+    return ProxyHandler({"https": proxy} if proxy else {})
+
+
+def latest_revision(cfg):
+    """Resolve the newest labrack-<40-hex-SHA> release tag from GitHub."""
+    repository = cfg["repository"]
+    _require(re.fullmatch(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", repository),
+             "Invalid release repository")
+    url = f"https://github.com/{repository}/releases/latest"
+    redirect = _LatestRedirect(repository)
+    client = build_opener(_proxy_handler(), redirect)
+    resp = None
+    try:
+        resp = client.open(Request(url, method="HEAD"), timeout=30)
+    except HTTPError:
+        if redirect.revision is None:
+            raise
+    finally:
+        if resp is not None:
+            resp.close()
+    _require(redirect.revision is not None, "Could not resolve latest labrack-<SHA> release")
+    return redirect.revision
+
+
+def _download(url, target):
+    client = build_opener(_proxy_handler(), _AssetRedirect())
     print(f"Downloading {target.name}", flush=True)
     remaining = 65536 if target.name.startswith("release.json") else 512 * 1024**2
     with client.open(url, timeout=60) as response, target.open("xb") as out:

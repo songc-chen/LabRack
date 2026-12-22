@@ -97,6 +97,8 @@ export function GpuLiveCard({
       : "";
 
   const slotTone = barTone(gpu.state);
+  const showSampleAge =
+    !isOnline || (telemetryAgeSeconds !== null && telemetryAgeSeconds > 15);
 
   return (
     <button
@@ -170,7 +172,7 @@ export function GpuLiveCard({
         </div>
       </div>
 
-      {/* Browser-RAM-only sliding-window SVG sparkline (last ~30 samples, zero backend TSDB). */}
+      {/* Browser-RAM-only sliding-window SVG sparkline (zero backend TSDB). */}
       <div className="flex flex-col gap-[5px] rounded-[10px] bg-surface-subtle px-3 pt-[9px] pb-[7px]">
         {isOnline && samples.length > 0 ? (
           <>
@@ -211,10 +213,34 @@ export function GpuLiveCard({
                 strokeLinejoin="round"
               />
             </svg>
-            <div className="flex items-center justify-between text-[11px] text-text-tertiary tabular-nums">
-              <span>{dict.sparklineCaption(samples.length)}</span>
-              <span>
-                {dict.computeLabel} — · {dict.vramLabel} - -
+            <div className="flex items-center justify-end gap-3 text-[11px] text-text-tertiary">
+              <span className="inline-flex items-center gap-1.5">
+                <svg width="14" height="6" viewBox="0 0 14 6" aria-hidden="true">
+                  <line
+                    x1="0"
+                    y1="3"
+                    x2="14"
+                    y2="3"
+                    stroke="var(--color-blue-solid)"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <span>{dict.computeLabel}</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <svg width="14" height="6" viewBox="0 0 14 6" aria-hidden="true">
+                  <line
+                    x1="0"
+                    y1="3"
+                    x2="14"
+                    y2="3"
+                    stroke="var(--text-tertiary)"
+                    strokeWidth="1.5"
+                    strokeDasharray="3 2.5"
+                  />
+                </svg>
+                <span>{dict.vramLabel}</span>
               </span>
             </div>
           </>
@@ -242,11 +268,13 @@ export function GpuLiveCard({
             </span>
           </span>
         </div>
-        <span>
-          {isOnline && telemetryAgeSeconds !== null
-            ? dict.sampledAgo(telemetryAgeSeconds)
-            : dict.sampledUnavailable}
-        </span>
+        {showSampleAge && (
+          <span className={!isOnline ? "text-tone-amber" : "text-text-tertiary"}>
+            {isOnline && telemetryAgeSeconds !== null
+              ? dict.sampledAgo(telemetryAgeSeconds)
+              : dict.sampledUnavailable}
+          </span>
+        )}
       </div>
     </button>
   );

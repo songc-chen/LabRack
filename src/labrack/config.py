@@ -38,6 +38,15 @@ class PolicyConfig(BaseModel):
     fairshare_sync_interval_seconds: int = Field(default=45, ge=10)
     fairshare_reference_gpu_hours: float = Field(default=48.0, gt=0.0)
     fairshare_cpu_ram_weight: float = Field(default=0.1, ge=0.0, le=2.0)
+    # Admin usage observability & read-only grading thresholds
+    usage_min_sample_jobs: int = Field(default=3, ge=1)
+    usage_gpu_util_healthy_pct: float = Field(default=50.0, ge=0.0, le=100.0)
+    usage_gpu_util_watch_pct: float = Field(default=20.0, ge=0.0, le=100.0)
+    usage_over_req_healthy_pct: float = Field(default=20.0, ge=0.0, le=100.0)
+    usage_over_req_watch_pct: float = Field(default=50.0, ge=0.0, le=100.0)
+    usage_over_req_min_walltime_hours: float = Field(default=24.0, gt=0.0)
+    usage_over_req_max_fill_pct: float = Field(default=20.0, ge=0.0, le=100.0)
+    usage_metrics_retention_days: int = Field(default=90, ge=1)
 
 
 class NodeConfig(BaseModel):

@@ -1,4 +1,16 @@
-"""FastAPI dependency helpers for auth, store, and role/scope enforcement."""
+"""FastAPI dependency helpers for auth, store, and role/scope enforcement.
+
+Explicit Hub ``agent``-scope allowlist (M3):
+- Permitted (via ``require_user``): ``/agent/*``, ``/jobs``, ``/jobs/{node}/{job}``,
+  ``/jobs/{node}/{job}/cancel``, ``/jobs/{node}/{job}/yield``, ``/leases`` (owner
+  list/get/create/extensions/release only), ``/requests/priority``, ``/my/history``,
+  ``/my/history/{template_id}/rerun``, ``/inbox`` (list/read/snooze/dismiss),
+  ``/me/notifications``, ``/swaps*``, ``/fairshare/me``, plus ``GET /auth/me``.
+- Fail-closed HTTP 403 (via ``require_non_agent_user``, ``reject_agent_scope``,
+  ``require_admin``, or ``require_operator``): ``/auth/tokens*``, ``/auth/sessions*``,
+  ``/auth/pair/*``, ``/auth/logout``, ``/admin/*``, ``/ops/*``, ``/wechat/*``,
+  ``/leases/{id}/{decisions,adjustments}``, ``/inbox/{id}/action``, and ``/my/jobs``.
+"""
 
 from __future__ import annotations
 
@@ -76,9 +88,21 @@ def require_authenticated(
 
 
 def require_user(auth: AuthContext = Depends(require_authenticated)) -> AuthContext:
-    """Keep proposal-only credentials out of all existing user and admin routes."""
-    if auth.scope == "admin_agent":
+    """Allow standard user scopes (`web`, `cli`, `agent`); reject `admin_agent`."""
+    if auth.scope not in {"web", "cli", "agent"}:
         raise HTTPException(status_code=403, detail="Use the administrator proposal API")
+    return auth
+
+
+def reject_agent_scope(
+    auth: Optional[AuthContext] = Depends(get_optional_auth),
+) -> Optional[AuthContext]:
+    """Fail closed with HTTP 403 whenever an `agent` or `admin_agent` token is presented."""
+    if auth is not None and auth.scope not in {"web", "cli"}:
+        raise HTTPException(
+            status_code=403,
+            detail="Agent-scoped tokens are not permitted on this endpoint",
+        )
     return auth
 
 

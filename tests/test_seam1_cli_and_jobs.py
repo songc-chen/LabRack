@@ -440,7 +440,8 @@ def test_job_endpoints_require_auth_and_enforce_agent_scope(tmp_path):
         assert anon.post("/api/v1/my/history/tpl_missing/rerun").status_code == 401
         assert anon.delete("/api/v1/jobs/node-1/101").status_code == 401
 
-        # Agent-scoped token may submit and cancel jobs, but cannot access human-only /my/* routes.
+        # M3: Agent-scoped token may submit/cancel and access owner-private /my/history + rerun,
+        # while /my/jobs stays human-only (403).
         agent_tok = _mint_bearer_token(
             app,
             clock,
@@ -451,10 +452,10 @@ def test_job_endpoints_require_auth_and_enforce_agent_scope(tmp_path):
         )
         headers = {"Authorization": f"Bearer {agent_tok}"}
         assert anon.get("/api/v1/my/jobs", headers=headers).status_code == 403
-        assert anon.get("/api/v1/my/history", headers=headers).status_code == 403
+        assert anon.get("/api/v1/my/history", headers=headers).status_code == 200
         assert (
             anon.post("/api/v1/my/history/tpl_missing/rerun", headers=headers).status_code
-            == 403
+            == 404
         )
 
         sub = anon.post(

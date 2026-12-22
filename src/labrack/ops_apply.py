@@ -23,6 +23,10 @@ SETTINGS = Path("/etc/labrack-ops.json")
 RECEIPTS = Path("/var/lib/labrack-ops/receipts")
 OUTCOMES = {"applied", "restored", "recovery_failed", "unknown", "rejected"}
 SYSTEMCTL = "/usr/bin/systemctl"
+SYSTEMD_RUN = "/usr/bin/systemd-run"
+CGROUP_FILE = Path("/proc/self/cgroup")
+DETACHED_ENV = "LABRACK_OPS_DETACHED"
+SERVICE_CHECK_DELAYS = (0.3, 0.5, 0.7)
 RELOAD = ["/usr/bin/scontrol", "reconfigure"]
 ACTIONS = {
     ("reload-slurm", "slurm"): RELOAD,
@@ -182,6 +186,77 @@ def run(argv):
                    env={"PATH": "/usr/sbin:/usr/bin", "LANG": "C"}, cwd="/")
 
 
+def reload_and_verify(reload_command):
+    run(reload_command)
+    if len(reload_command) == 3 and reload_command[:2] == [SYSTEMCTL, "restart"]:
+        service = reload_command[2]
+        for delay in SERVICE_CHECK_DELAYS:
+            if delay > 0:
+                time.sleep(delay)
+            run([SYSTEMCTL, "is-active", "--quiet", service])
+
+
+def restart_service_for(payload, settings):
+    action, target = payload["action"], payload["target"]
+    if action in {"restart-service", "reapply-gpu-perms"}:
+        return target if (action, target) in ACTIONS else None
+    if action == "rollback" or (action == "config" and target == FLEET):
+        service = settings.get("service")
+        return service if service in {"labrack-agent", "labrack-helper"} else None
+    return None
+
+
+def unit_names(service):
+    unit = service if service.endswith(".service") else service + ".service"
+    names = {unit}
+    try:
+        proc = subprocess.run(
+            [SYSTEMCTL, "show", "-p", "Id", "--value", unit],
+            check=False, timeout=5, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={"PATH": "/usr/sbin:/usr/bin", "LANG": "C"}, cwd="/",
+        )
+        canonical_id = proc.stdout.decode("utf-8", errors="ignore").strip()
+        if canonical_id.endswith(".service"):
+            names.add(canonical_id)
+    except Exception:
+        pass
+    return names
+
+
+def in_service_cgroup(service):
+    try:
+        text = CGROUP_FILE.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    targets = unit_names(service)
+    for line in text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and any(seg in targets for seg in parts[2].strip("/").split("/")):
+            return True
+    return False
+
+
+def detach_in_transient_cgroup(raw):
+    check(os.environ.get(DETACHED_ENV) != "1")
+    trusted(Path(SYSTEMD_RUN))
+    proc = subprocess.run(
+        [
+            SYSTEMD_RUN, "--quiet", "--pipe", "--wait", "--collect",
+            "--property=Type=oneshot", f"--setenv={DETACHED_ENV}=1",
+            "--", "/usr/local/sbin/labrack-ops-apply",
+        ],
+        input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=75, check=True,
+        env={"PATH": "/usr/sbin:/usr/bin", "LANG": "C"}, cwd="/",
+    )
+    try:
+        sys.stdout.buffer.write(proc.stdout)
+        sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        pass
+
+
 def sync_directory(path):
     if os.name == "posix":
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
@@ -212,13 +287,13 @@ def replace(path, contents, info):
 def apply_file(path, previous, candidate, info, reload_command):
     replace(path, candidate, info)
     try:
-        run(reload_command)
+        reload_and_verify(reload_command)
     except Exception:
         try:
             current = trusted(path)
             check(path.read_bytes() == candidate.encode())
             replace(path, previous, current)
-            run(reload_command)
+            reload_and_verify(reload_command)
             check(path.read_bytes() == previous.encode())
         except Exception:
             return "recovery_failed"
@@ -231,7 +306,7 @@ def dispatch(body, folder, settings):
     p = body["payload"]
     target, action = p["target"], p["action"]
     if (action, target) in ACTIONS:
-        run(ACTIONS[action, target])
+        reload_and_verify(ACTIONS[action, target])
         return "applied"
     if action == "rollback":
         check(re.fullmatch("[a-f0-9]{32}", target))
@@ -286,6 +361,11 @@ def main():
     raw = sys.stdin.buffer.read(65537)
     check(len(raw) <= 65536)
     envelope = json.loads(raw)
+    payload = verify(envelope, settings["node_id"], settings["key"], time.time())
+    target_service = restart_service_for(payload, settings)
+    if target_service and in_service_cgroup(target_service):
+        detach_in_transient_cgroup(raw)
+        return
     with (BACKUPS / "audit.jsonl").open("ab", buffering=0) as log:
         fcntl.flock(log, fcntl.LOCK_EX)
         verify(envelope, settings["node_id"], settings["key"], time.time())
@@ -305,7 +385,10 @@ def main():
         log.write(canonical(dict(entry, result=outcome, backup_id=backup_id)) + b"\n")
         os.fsync(log.fileno())
         persist_receipt(result)
-        print(json.dumps(result))
+        try:
+            print(json.dumps(result), flush=True)
+        except BrokenPipeError:
+            pass
 
 
 if __name__ == "__main__":

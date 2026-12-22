@@ -130,7 +130,7 @@ def get_my_jobs(
 
 @router.get("/my/history", response_model=MyHistoryResponse)
 def get_my_history(
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     jobs_service: JobsService = Depends(get_jobs_service),
 ) -> MyHistoryResponse:
     """List strictly owner-private job templates and completed Slurm jobs."""
@@ -141,7 +141,7 @@ def get_my_history(
 def rerun_template(
     template_id: str,
     payload: Optional[JobRerunRequest] = Body(default=None),
-    auth: AuthContext = Depends(require_non_agent_user),
+    auth: AuthContext = Depends(require_user),
     jobs_service: JobsService = Depends(get_jobs_service),
 ) -> JobSubmitResponse:
     """Re-submit an owner-private template under the caller's real Linux identity."""
@@ -150,7 +150,7 @@ def rerun_template(
             auth.user.user_id,
             template_id,
             overrides=payload,
-            source="web",
+            source=auth.scope,
         )
     except (JobChoiceError, SlurmSubmitError) as exc:
         return submission_error_response(exc)

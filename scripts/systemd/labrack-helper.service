@@ -26,6 +26,7 @@ Environment=LABRACK_LOG_FILE=/var/log/labrack/helper.log
 EnvironmentFile=/etc/labrack/helper.env
 # Alternative if invoking via uv directly:
 # ExecStart=/usr/local/bin/uv run --no-sync python -m labrack --config /etc/labrack/fleet.yaml --host 0.0.0.0 --port 8000
+ExecStartPre=/opt/labrack/.venv/bin/python -m labrack --config /etc/labrack/fleet.yaml --check-config
 ExecStart=/opt/labrack/.venv/bin/python -m labrack --config /etc/labrack/fleet.yaml --host 0.0.0.0 --port 8000
 Restart=on-failure
 RestartSec=5

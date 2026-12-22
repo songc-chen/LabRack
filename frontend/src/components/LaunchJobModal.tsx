@@ -55,6 +55,14 @@ export interface LaunchJobModalProps {
 
 const BATCH_DURATION_MINUTES = [240, 720, 1440, 4320] as const;
 const CPU_DURATION_MINUTES = [60, 240, 720, 1440] as const;
+const INTERACTIVE_DURATION_CHIPS: Array<{ minutes: number; label: string; approval?: boolean }> = [
+  { minutes: 30, label: "30m" },
+  { minutes: 60, label: "1h" },
+  { minutes: 120, label: "2h" },
+  { minutes: 360, label: "6h", approval: true },
+  { minutes: 1440, label: "1d", approval: true },
+  { minutes: 4320, label: "3d", approval: true },
+];
 
 function formatDurationToken(totalMinutes: number): string {
   const mins = Math.max(1, Math.round(totalMinutes));
@@ -732,41 +740,116 @@ export function LaunchJobModal({
               mode === "batch" ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1",
             )}
           >
-              <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[12.5px] font-semibold text-text-secondary">
                   {dict.launchGpuCount}
                 </span>
-                <SegmentedControl
-                  value={String(gpuCount)}
-                  onChange={handleGpuChange}
-                  ariaLabel={dict.launchGpuCount}
-                  className="w-full"
-                  options={gpuOptions}
-                />
+                {gpuCount < 0 && (
+                  <span className="text-[11px] font-medium text-tone-blue">
+                    {dict.launchRequiredCue}
+                  </span>
+                )}
               </div>
-
-            {mode === "dev" ? (
-              <label className="grid gap-1 text-[12.5px] font-semibold text-text-secondary">
-                {lease.duration}
-                <Input type="number" min={1} max={isCpuOnly ? maxCpuWalltimeMin : 10080}
-                  value={walltimeMinutes || ""} onChange={(event) => setWalltimeMinutes(Number(event.target.value))} />
-              </label>
-            ) : (
-            <div className="flex flex-col gap-1.5">
-              <span className="text-[12.5px] font-semibold text-text-secondary">
-                {dict.launchWalltime}
-              </span>
               <SegmentedControl
-                value={String(effectiveWalltimeMinutes)}
-                onChange={(v) => setWalltimeMinutes(Number.parseInt(v, 10))}
-                ariaLabel={dict.launchWalltime}
-                className="w-full"
-                options={availableDurationMinutes.map((mins) => ({
-                  value: String(mins),
-                  label: formatDurationToken(mins),
-                }))}
+                value={String(gpuCount)}
+                onChange={handleGpuChange}
+                ariaLabel={dict.launchGpuCount}
+                className={cn(
+                  "w-full",
+                  gpuCount < 0 && "ring-1 ring-tone-blue-solid/40",
+                )}
+                options={gpuOptions}
               />
             </div>
+
+            {mode === "dev" ? (
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="launch-dev-duration"
+                    className="text-[12.5px] font-semibold text-text-secondary"
+                  >
+                    {lease.duration}
+                  </label>
+                  {walltimeMinutes <= 0 && (
+                    <span className="text-[11px] font-medium text-tone-blue">
+                      {dict.launchRequiredCue}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Input
+                    id="launch-dev-duration"
+                    type="number"
+                    min={1}
+                    max={isCpuOnly ? maxCpuWalltimeMin : 10080}
+                    className={cn(
+                      "w-[116px] tabular-nums",
+                      walltimeMinutes <= 0 && "ring-1 ring-tone-blue-solid/40",
+                    )}
+                    value={walltimeMinutes || ""}
+                    onChange={(event) => setWalltimeMinutes(Number(event.target.value))}
+                  />
+                  {INTERACTIVE_DURATION_CHIPS.filter(
+                    (chip) => !isCpuOnly || chip.minutes <= maxCpuWalltimeMin,
+                  ).map((chip) => {
+                    const active = walltimeMinutes === chip.minutes;
+                    return (
+                      <button
+                        key={chip.minutes}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          setWalltimeMinutes(chip.minutes);
+                          setSubmitError(null);
+                        }}
+                        className={cn(
+                          "inline-flex h-8 items-center gap-1 rounded-[8px] border px-2.5 text-[12px] font-medium tabular-nums transition-colors",
+                          active
+                            ? chip.approval
+                              ? "border-tone-amber-solid/50 bg-tone-amber-soft text-tone-amber"
+                              : "border-tone-blue-solid/50 bg-tone-blue-soft text-tone-blue"
+                            : "border-hairline bg-surface-subtle text-text-secondary hover:border-strong hover:text-foreground",
+                        )}
+                      >
+                        <span>{chip.label}</span>
+                        {chip.approval && (
+                          <span className="text-[10.5px] opacity-80">
+                            · {dict.launchApprovalTag}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12.5px] font-semibold text-text-secondary">
+                    {dict.launchWalltime}
+                  </span>
+                  {walltimeMinutes <= 0 && (
+                    <span className="text-[11px] font-medium text-tone-blue">
+                      {dict.launchRequiredCue}
+                    </span>
+                  )}
+                </div>
+                <SegmentedControl
+                  value={String(effectiveWalltimeMinutes)}
+                  onChange={(v) => setWalltimeMinutes(Number.parseInt(v, 10))}
+                  ariaLabel={dict.launchWalltime}
+                  className={cn(
+                    "w-full",
+                    walltimeMinutes <= 0 && "ring-1 ring-tone-blue-solid/40",
+                  )}
+                  options={availableDurationMinutes.map((mins) => ({
+                    value: String(mins),
+                    label: formatDurationToken(mins),
+                  }))}
+                />
+              </div>
             )}
           </div>
 

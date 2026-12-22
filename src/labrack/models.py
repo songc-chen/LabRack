@@ -120,6 +120,48 @@ class RawSlurmJob(BaseModel):
     stderr_path: Optional[str] = None
 
 
+class RawAccountingJob(BaseModel):
+    """Raw accounting record parsed from non-`-X` ``sacct`` (parent + step rows).
+
+    Carries private ``submit_line`` which MUST ONLY be exposed on admin-only
+    per-user drill-down endpoints (never on public or summary endpoints).
+    """
+
+    node_id: str
+    job_id: str
+    local_username: str
+    partition: str = "main"
+    qos: str = "normal"
+    state: str = "COMPLETED"
+    job_name: Optional[str] = None
+    comment: Optional[str] = None
+    gpu_count: int = Field(default=0, ge=0)
+    cpus_allocated: int = Field(default=1, ge=1)
+    timelimit_minutes: Optional[int] = None
+    elapsed_seconds: int = Field(default=0, ge=0)
+    total_cpu_seconds: Optional[float] = None
+    max_rss_gb: Optional[float] = None
+    submit_line: Optional[str] = None
+    started_at: Optional[datetime] = None
+    ended_at: Optional[datetime] = None
+    has_batch_step: bool = False
+    is_interactive: bool = False
+
+
+class RawMaintenanceWindow(BaseModel):
+    """Raw Slurm maintenance reservation parsed from ``scontrol show reservation -o``."""
+
+    reservation_name: str
+    node_id: str
+    start_time: datetime
+    end_time: datetime
+    duration_minutes: int = Field(ge=0)
+    state: Literal["INACTIVE", "ACTIVE"] = "INACTIVE"
+    flags: List[str] = Field(default_factory=list)
+    reason: Optional[str] = None
+    is_labrack_managed: bool = False
+
+
 class RawJobSubmission(BaseModel):
     """Raw job submission payload dispatched to a SlurmAdapter."""
 

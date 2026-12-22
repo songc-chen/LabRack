@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 from labrack.adapters.ports import (
@@ -14,6 +14,7 @@ from labrack.adapters.ports import (
     SlurmAdapter,
     SlurmSubmitError,
 )
+from labrack.adapters.slurm_route2 import is_interactive_accounting_job
 
 if TYPE_CHECKING:
     from labrack.services.nice_reconciler import NiceReconciler
@@ -22,6 +23,8 @@ from labrack.identity import IdentityResolver
 from labrack.models import (
     JobOwnerRef,
     PublicJobView,
+    QosName,
+    RawAccountingJob,
     RawJobSubmission,
     RawSlurmJob,
 )
@@ -35,7 +38,9 @@ from labrack.schemas.jobs import (
     JobTemplateView,
     MyHistoryResponse,
     MyJobsResponse,
+    PrivateJobView,
 )
+from labrack.services.admin_usage import compute_job_efficiency_metrics
 from labrack.services.partition_defaults import (
     fetch_node_partition_defaults,
     is_gpu_shared_ram_mode,
@@ -718,8 +723,14 @@ class JobsService:
     def get_my_jobs(self, owner_user_id: str) -> MyJobsResponse:
         now = self._clock()
         owner_ref = self._resolve_owner_ref(owner_user_id)
-        running_jobs: List[PublicJobView] = []
-        pending_jobs: List[PublicJobView] = []
+        template_records = self._store.list_job_templates(owner_user_id)
+        template_by_node_job: dict[Tuple[str, str], JobTemplateRecord] = {}
+        for tpl in template_records:
+            if tpl.last_job_id:
+                template_by_node_job[(tpl.node_id, tpl.last_job_id)] = tpl
+
+        running_jobs: List[PrivateJobView] = []
+        pending_jobs: List[PrivateJobView] = []
         unavailable: List[str] = []
 
         for node in self._config.nodes:
@@ -738,21 +749,28 @@ class JobsService:
                 if job_owner.user_id != owner_user_id:
                     continue
                 normalized = normalize_slurm_state(raw_job.raw_state)
+                fallback_tpl = template_by_node_job.get(
+                    (raw_job.node_id, raw_job.job_id)
+                )
                 if normalized in _ACTIVE_RUNNING_STATES:
-                    running_jobs.append(self._to_public_job(raw_job, now))
+                    running_jobs.append(
+                        self._to_private_job(
+                            raw_job,
+                            now,
+                            fallback_template=fallback_tpl,
+                        )
+                    )
                 elif normalized == "pending":
                     pending_jobs.append(
-                        self._to_public_job(
+                        self._to_private_job(
                             raw_job,
                             now,
                             queue_position=queue_rank_by_id.get(raw_job.job_id),
+                            fallback_template=fallback_tpl,
                         )
                     )
 
-        templates = [
-            self._to_template_view(tpl)
-            for tpl in self._store.list_job_templates(owner_user_id)
-        ]
+        templates = [self._to_template_view(tpl) for tpl in template_records]
         return MyJobsResponse(
             generated_at=now,
             owner=owner_ref,
@@ -768,11 +786,13 @@ class JobsService:
         owner_ref = self._resolve_owner_ref(owner_user_id)
         template_records = self._store.list_job_templates(owner_user_id)
         templates = [self._to_template_view(tpl) for tpl in template_records]
+        policy = self._config.policy
+        metrics_map = self._store.list_job_gpu_metrics()
 
-        template_by_node_job: dict[Tuple[str, str], str] = {}
+        template_by_node_job: dict[Tuple[str, str], JobTemplateRecord] = {}
         for tpl in template_records:
             if tpl.last_job_id:
-                template_by_node_job[(tpl.node_id, tpl.last_job_id)] = tpl.template_id
+                template_by_node_job[(tpl.node_id, tpl.last_job_id)] = tpl
 
         completed_jobs: List[CompletedJobView] = []
         unavailable: List[str] = []
@@ -791,6 +811,43 @@ class JobsService:
                 unavailable.append(node.node_id)
                 continue
 
+            # Enrich with non-`-X` sacct accounting (filtered to this user's local account).
+            # Fail-soft if an older agent or test double raises AdapterError on sacct-usage.
+            acct_since = now - timedelta(days=30)
+            for rj in raw_completed:
+                ref_dt = rj.started_at or rj.submitted_at
+                if ref_dt.tzinfo is None:
+                    ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+                else:
+                    ref_dt = ref_dt.astimezone(timezone.utc)
+                if ref_dt < acct_since:
+                    acct_since = ref_dt - timedelta(hours=1)
+
+            acct_by_job_id: Dict[str, RawAccountingJob] = {}
+            try:
+                raw_acct = self._slurm.list_accounting_jobs(
+                    node.node_id,
+                    since=acct_since,
+                    local_username=local_username,
+                )
+                for acct in raw_acct:
+                    if (
+                        self._identity.resolve(node.node_id, acct.local_username).user_id
+                        != owner_user_id
+                    ):
+                        continue
+                    acct_by_job_id[acct.job_id] = acct
+            except AdapterError as exc:
+                logger.debug(
+                    "Non--X sacct enrichment skipped for %s/%s (fail-soft): %s",
+                    node.node_id,
+                    local_username,
+                    exc,
+                )
+
+            node_entries: List[CompletedJobView] = []
+            seen_ids: set[str] = set()
+
             for raw_job in raw_completed:
                 if (
                     self._identity.resolve(
@@ -799,12 +856,65 @@ class JobsService:
                     != owner_user_id
                 ):
                     continue
-                completed_jobs.append(
+                seen_ids.add(raw_job.job_id)
+                acct = acct_by_job_id.get(raw_job.job_id)
+                gpu_metrics = metrics_map.get((raw_job.node_id, raw_job.job_id))
+                normalized_state = normalize_slurm_state(raw_job.raw_state)
+                is_interactive = bool(
+                    raw_job.lease_id
+                    or raw_job.qos == "dev"
+                    or (
+                        acct is not None
+                        and (
+                            acct.is_interactive
+                            or is_interactive_accounting_job(
+                                qos=acct.qos,
+                                job_name=acct.job_name,
+                                comment=acct.comment,
+                                submit_line=acct.submit_line,
+                            )
+                        )
+                    )
+                )
+                elapsed_seconds = (
+                    acct.elapsed_seconds
+                    if (
+                        acct is not None
+                        and (acct.elapsed_seconds > 0 or raw_job.elapsed_minutes == 0)
+                    )
+                    else raw_job.elapsed_minutes * 60
+                )
+                timelimit_minutes = (
+                    acct.timelimit_minutes
+                    if acct is not None and acct.timelimit_minutes is not None
+                    else raw_job.walltime_limit_minutes
+                )
+                cpus_allocated = (
+                    acct.cpus_allocated
+                    if acct is not None and acct.cpus_allocated > 0
+                    else raw_job.cpus
+                )
+                eff = compute_job_efficiency_metrics(
+                    state=normalized_state,
+                    is_interactive=is_interactive,
+                    gpu_count=raw_job.gpu_count,
+                    cpus_allocated=cpus_allocated,
+                    timelimit_minutes=timelimit_minutes,
+                    elapsed_seconds=elapsed_seconds,
+                    total_cpu_seconds=acct.total_cpu_seconds if acct is not None else None,
+                    max_rss_gb=acct.max_rss_gb if acct is not None else None,
+                    node_gpu_model=node.gpu_model,
+                    gpu_metrics=gpu_metrics,
+                    over_req_min_walltime_hours=policy.usage_over_req_min_walltime_hours,
+                    over_req_max_fill_pct=policy.usage_over_req_max_fill_pct,
+                )
+                tpl_rec = template_by_node_job.get((raw_job.node_id, raw_job.job_id))
+                node_entries.append(
                     CompletedJobView(
                         job_id=raw_job.job_id,
                         node_id=raw_job.node_id,
                         local_username=raw_job.local_username,
-                        state=normalize_slurm_state(raw_job.raw_state),
+                        state=normalized_state,
                         qos=raw_job.qos,
                         gpu_count=raw_job.gpu_count,
                         cpus=raw_job.cpus,
@@ -813,15 +923,101 @@ class JobsService:
                         elapsed_minutes=raw_job.elapsed_minutes,
                         submitted_at=raw_job.submitted_at,
                         started_at=raw_job.started_at,
+                        ended_at=acct.ended_at if acct is not None else None,
                         reservation_name=raw_job.reservation_name,
                         work_dir=raw_job.work_dir,
                         script_path=raw_job.script_path,
                         command=raw_job.command,
-                        template_id=template_by_node_job.get(
-                            (raw_job.node_id, raw_job.job_id)
-                        ),
+                        template_id=tpl_rec.template_id if tpl_rec is not None else None,
+                        is_interactive=is_interactive,
+                        gpu_model=eff.gpu_model,
+                        walltime_fill_pct=eff.walltime_fill_pct,
+                        is_severe_over_request=eff.is_severe_over_request,
+                        avg_gpu_util_pct=eff.avg_gpu_util_pct,
+                        active_gpu_ratio_pct=eff.active_gpu_ratio_pct,
+                        avg_vram_used_gb=eff.avg_vram_used_gb,
+                        vram_total_gb=eff.vram_total_gb,
+                        avg_vram_pct=eff.avg_vram_pct,
+                        avg_cpu_util_pct=eff.avg_cpu_util_pct,
+                        effective_cpu_cores=eff.effective_cpu_cores,
+                        max_rss_gb=eff.max_rss_gb,
                     )
                 )
+
+            # Include terminal jobs from 30d non-`-X` accounting that fell outside `sacct -X`'s
+            # default same-day window, strictly scoped to the authenticated owner.
+            for job_id, acct in acct_by_job_id.items():
+                if job_id in seen_ids:
+                    continue
+                normalized_state = normalize_slurm_state(acct.state)
+                if normalized_state not in _TERMINAL_STATES:
+                    continue
+                is_interactive = bool(
+                    acct.is_interactive
+                    or is_interactive_accounting_job(
+                        qos=acct.qos,
+                        job_name=acct.job_name,
+                        comment=acct.comment,
+                        submit_line=acct.submit_line,
+                    )
+                )
+                gpu_metrics = metrics_map.get((node.node_id, job_id))
+                eff = compute_job_efficiency_metrics(
+                    state=normalized_state,
+                    is_interactive=is_interactive,
+                    gpu_count=acct.gpu_count,
+                    cpus_allocated=acct.cpus_allocated,
+                    timelimit_minutes=acct.timelimit_minutes,
+                    elapsed_seconds=acct.elapsed_seconds,
+                    total_cpu_seconds=acct.total_cpu_seconds,
+                    max_rss_gb=acct.max_rss_gb,
+                    node_gpu_model=node.gpu_model,
+                    gpu_metrics=gpu_metrics,
+                    over_req_min_walltime_hours=policy.usage_over_req_min_walltime_hours,
+                    over_req_max_fill_pct=policy.usage_over_req_max_fill_pct,
+                )
+                tpl_rec = template_by_node_job.get((node.node_id, job_id))
+                resolved_qos: QosName = (
+                    acct.qos  # type: ignore[assignment]
+                    if acct.qos in {"dev", "normal", "long", "priority"}
+                    else "normal"
+                )
+                node_entries.append(
+                    CompletedJobView(
+                        job_id=job_id,
+                        node_id=node.node_id,
+                        local_username=acct.local_username,
+                        state=normalized_state,
+                        qos=resolved_qos,
+                        gpu_count=acct.gpu_count,
+                        cpus=acct.cpus_allocated,
+                        mem_gb=tpl_rec.mem_gb if tpl_rec is not None else 0.0,
+                        walltime_limit_minutes=acct.timelimit_minutes or 0,
+                        elapsed_minutes=int(round(acct.elapsed_seconds / 60.0)),
+                        submitted_at=acct.started_at or acct.ended_at or now,
+                        started_at=acct.started_at,
+                        ended_at=acct.ended_at,
+                        work_dir=tpl_rec.work_dir if tpl_rec is not None else None,
+                        script_path=tpl_rec.script_path if tpl_rec is not None else None,
+                        command=tpl_rec.command if tpl_rec is not None else acct.submit_line,
+                        template_id=tpl_rec.template_id if tpl_rec is not None else None,
+                        is_interactive=is_interactive,
+                        gpu_model=eff.gpu_model,
+                        walltime_fill_pct=eff.walltime_fill_pct,
+                        is_severe_over_request=eff.is_severe_over_request,
+                        avg_gpu_util_pct=eff.avg_gpu_util_pct,
+                        active_gpu_ratio_pct=eff.active_gpu_ratio_pct,
+                        avg_vram_used_gb=eff.avg_vram_used_gb,
+                        vram_total_gb=eff.vram_total_gb,
+                        avg_vram_pct=eff.avg_vram_pct,
+                        avg_cpu_util_pct=eff.avg_cpu_util_pct,
+                        effective_cpu_cores=eff.effective_cpu_cores,
+                        max_rss_gb=eff.max_rss_gb,
+                    )
+                )
+
+            node_entries.sort(key=lambda j: j.submitted_at, reverse=True)
+            completed_jobs.extend(node_entries[:50])
 
         completed_jobs.sort(key=lambda j: j.submitted_at, reverse=True)
         return MyHistoryResponse(
@@ -1026,6 +1222,24 @@ class JobsService:
             reservation_name=tpl.reservation_name,
             created_at=tpl.created_at,
             updated_at=tpl.updated_at,
+        )
+
+    def _to_private_job(
+        self,
+        raw: RawSlurmJob,
+        now: datetime,
+        *,
+        queue_position: Optional[int] = None,
+        fallback_template: Optional[JobTemplateRecord] = None,
+    ) -> PrivateJobView:
+        public = self._to_public_job(raw, now, queue_position=queue_position)
+        return PrivateJobView(
+            **public.model_dump(),
+            command=raw.command or (fallback_template.command if fallback_template else None),
+            script_path=raw.script_path
+            or (fallback_template.script_path if fallback_template else None),
+            work_dir=raw.work_dir
+            or (fallback_template.work_dir if fallback_template else None),
         )
 
     def _to_public_job(

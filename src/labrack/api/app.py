@@ -44,6 +44,7 @@ from labrack.models import (
     QueueResponse,
 )
 from labrack.services.admin import AdminService
+from labrack.services.admin_usage import AdminUsageService
 from labrack.services.auth import AuthService
 from labrack.services.fairshare import FairshareService
 from labrack.services.fleet import FleetService
@@ -84,6 +85,7 @@ def create_app(
     jobs_service: Optional[JobsService] = None,
     swap_service: Optional[SwapService] = None,
     admin_service: Optional[AdminService] = None,
+    admin_usage_service: Optional[AdminUsageService] = None,
     wechat_transport: Optional[ILinkClawBotTransport] = None,
     wechat_clawbot_service: Optional[WeChatClawBotService] = None,
 ) -> FastAPI:
@@ -178,6 +180,13 @@ def create_app(
         identity=identity,
         clock=clock,
     )
+    resolved_admin_usage = admin_usage_service or AdminUsageService(
+        config=config,
+        slurm=slurm,
+        store=resolved_store,
+        identity=identity,
+        clock=clock,
+    )
     fleet_service = FleetService(
         config=config,
         slurm=slurm,
@@ -198,10 +207,12 @@ def create_app(
         lease_service=resolved_leases,
         swap_service=resolved_swaps,
         admin_service=resolved_admin,
+        notifications=resolved_notifications,
         identity=identity,
         clock=clock,
     )
     resolved_notifications.set_wechat_push_hook(resolved_wechat.push_active_window_sync)
+    resolved_leases.set_wechat_push_hook(resolved_wechat.push_active_window_sync)
 
     if demo_stale_services is not None and patrol_service is None:
         resolved_patrol.run_tick()
@@ -223,6 +234,7 @@ def create_app(
     app.state.lease_service = resolved_leases
     app.state.swap_service = resolved_swaps
     app.state.admin_service = resolved_admin
+    app.state.admin_usage_service = resolved_admin_usage
     app.state.fleet_service = fleet_service
     app.state.wechat_clawbot_transport = resolved_wechat_transport
     app.state.wechat_clawbot_service = resolved_wechat

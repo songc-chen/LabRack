@@ -872,7 +872,8 @@ def test_agent_scope_rejected_403_on_privileged_and_cross_user_endpoints_even_fo
     )
     bob_agt_headers = {"Authorization": f"Bearer {bob_agent['token']}"}
 
-    # EVEN admin user's agent token must receive 403 on token/session/inbox/my-history endpoints.
+    # EVEN admin user's agent token must receive 403 on auth/token/session/pair/logout,
+    # inbox card action, /my/jobs, admin, ops, and wechat endpoints.
     forbidden_for_admin_agent = [
         ("GET", "/api/v1/auth/tokens", None),
         ("GET", "/api/v1/auth/sessions", None),
@@ -883,20 +884,24 @@ def test_agent_scope_rejected_403_on_privileged_and_cross_user_endpoints_even_fo
         ),
         ("DELETE", f"/api/v1/auth/tokens/{alice_cli['token_id']}", None),
         ("DELETE", f"/api/v1/auth/sessions/{alice_cli['token_id']}", None),
-        ("GET", "/api/v1/inbox", None),
-        ("POST", "/api/v1/inbox/msg_alice_1/read", None),
-        ("POST", "/api/v1/inbox/msg_alice_1/snooze", {"minutes": 30}),
-        ("POST", "/api/v1/inbox/msg_alice_1/dismiss", None),
+        ("POST", "/api/v1/auth/pair/exchange", {"code": "ABCDEFGH", "label": "hijack"}),
+        ("POST", "/api/v1/auth/logout", None),
         ("POST", "/api/v1/inbox/msg_alice_1/action", {"confirm": True}),
-        ("GET", "/api/v1/me/notifications", None),
-        ("PUT", "/api/v1/me/notifications", {"inbox_enabled": True, "enabled_channels": ["inbox"]}),
         ("GET", "/api/v1/my/jobs", None),
-        ("GET", "/api/v1/my/history", None),
-        ("POST", f"/api/v1/my/history/{template_id}/rerun", None),
+        ("GET", "/api/v1/admin/inbox", None),
+        ("GET", "/api/v1/ops/overview", None),
+        ("GET", "/api/v1/wechat/status", None),
     ]
     for method, path, body in forbidden_for_admin_agent:
         resp = client.request(method, path, headers=alice_agt_headers, json=body)
         assert resp.status_code == 403, f"Expected 403 on {method} {path}, got {resp.status_code}: {resp.text}"
+
+    # M3 owner-scoped standard user routes allow caller's own agent token, while blocking cross-user access.
+    assert client.get("/api/v1/inbox", headers=alice_agt_headers).status_code == 200
+    assert client.get("/api/v1/me/notifications", headers=alice_agt_headers).status_code == 200
+    assert client.get("/api/v1/my/history", headers=alice_agt_headers).status_code == 200
+    assert client.post("/api/v1/inbox/msg_alice_1/read", headers=bob_agt_headers).status_code == 403
+    assert client.post(f"/api/v1/my/history/{template_id}/rerun", headers=bob_agt_headers).status_code == 403
 
     # Cross-user cancel via agent endpoint is 403 for BOTH non-admin bob and admin alice's agent token!
     bob_cancel_alice = client.delete("/api/v1/agent/jobs/node-3/302", headers=bob_agt_headers)
@@ -1308,6 +1313,15 @@ def test_mcp_serve_registers_four_tools_via_fake_fastmcp_and_invokes_them(
         "explain_job",
         "submit_job",
         "cancel_job",
+        "manage_lease",
+        "request_approval",
+        "job_history",
+        "rerun_job",
+        "manage_inbox",
+        "notification_prefs",
+        "yield_job",
+        "manage_swap",
+        "my_fairshare",
     }
     assert "reservation_name" not in inspect.signature(registered_tools["submit_job"]).parameters
 

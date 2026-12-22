@@ -40,6 +40,8 @@ class LeaseRoute(APIRoute):
             except HTTPException as exc:
                 if exc.status_code == 401:
                     return _error(401, "UNAUTHORIZED")
+                if exc.status_code == 403 and exc.detail == "ADMIN_REQUIRED":
+                    return _error(403, "ADMIN_REQUIRED")
                 raise
 
         return handle
@@ -50,6 +52,15 @@ Positive = Annotated[int, Field(gt=0)]
 Count = Annotated[int, Field(ge=0)]
 Text = Annotated[str, Field(min_length=1)]
 Caller = Annotated[AuthContext, Depends(require_user)]
+
+
+def _require_lease_admin(auth: AuthContext = Depends(require_user)) -> AuthContext:
+    if auth.scope not in {"web", "cli"}:
+        raise HTTPException(status_code=403, detail="ADMIN_REQUIRED")
+    return auth
+
+
+AdminCaller = Annotated[AuthContext, Depends(_require_lease_admin)]
 Key = Annotated[str, Header(alias="Idempotency-Key", pattern=r"^\S+$")]
 
 
@@ -172,7 +183,7 @@ def create_lease(request: Request, auth: Caller, key: Key, payload: Create):
 
 
 @router.post("/{lease_id}/decisions")
-def decide(request: Request, auth: Caller, key: Key, lease_id: str, payload: Decision):
+def decide(request: Request, auth: AdminCaller, key: Key, lease_id: str, payload: Decision):
     return _execute(request, auth, "decisions", lease_id, payload, key)
 
 
@@ -182,7 +193,7 @@ def extend(request: Request, auth: Caller, key: Key, lease_id: str, payload: Ext
 
 
 @router.post("/{lease_id}/adjustments")
-def adjust(request: Request, auth: Caller, key: Key, lease_id: str, payload: Adjustment):
+def adjust(request: Request, auth: AdminCaller, key: Key, lease_id: str, payload: Adjustment):
     return _execute(request, auth, "adjustments", lease_id, payload, key)
 
 

@@ -1,7 +1,7 @@
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { gpuStatePillMeta } from "@/components/WorkstationCard";
 import { Pill } from "@/components/ui/pill";
-import { SegmentedControl } from "@/components/ui/segmented-control";
+import { SimpleTooltip } from "@/components/ui/tooltip";
 import type { Dictionary } from "@/i18n/dictionary";
 import { leaseCopy } from "@/i18n/leases";
 import { cn } from "@/lib/utils";
@@ -10,16 +10,12 @@ import type {
   NodeStatusView,
   PublicJobView,
 } from "@/types/api";
-import { formatEtaWindow, formatMinutes } from "@/utils/format";
+import { formatClockTime, formatEtaWindow, formatMinutes } from "@/utils/format";
 import { isCpuOnlyJob } from "@/utils/resourceColors";
 
-type HorizonHours = 12 | 24 | 72;
-
-const HORIZON_OPTIONS: Array<{ value: HorizonHours; label: string }> = [
-  { value: 12, label: "12h" },
-  { value: 24, label: "24h" },
-  { value: 72, label: "72h" },
-];
+const HORIZON_LADDER_HOURS = [
+  4, 8, 12, 24, 36, 48, 72, 96, 120, 144, 168, 240, 336,
+] as const;
 
 interface TimelineSegment {
   id: string;
@@ -28,6 +24,19 @@ interface TimelineSegment {
   widthPct: number;
   label: string;
   subLabel: string;
+  tooltipLines: string[];
+  selection: DrawerSelection;
+}
+
+interface PlannedSegment {
+  id: string;
+  gpuIndex: number;
+  kind: TimelineSegment["kind"];
+  startMin: number;
+  endMin: number;
+  label: string;
+  subLabel: string;
+  tooltipLines: string[];
   selection: DrawerSelection;
 }
 
@@ -52,33 +61,66 @@ function minutesBetween(startMs: number, endMs: number): number {
   return (endMs - startMs) / 60000;
 }
 
+export function pickHorizonHours(maxSpanMinutes: number, hasActivity: boolean): number {
+  if (!hasActivity || !Number.isFinite(maxSpanMinutes) || maxSpanMinutes <= 0) {
+    return 12;
+  }
+  const spanHours = maxSpanMinutes / 60;
+  for (const candidate of HORIZON_LADDER_HOURS) {
+    if (spanHours <= candidate) return candidate;
+  }
+  // Beyond 14d (336h), step cleanly in multiples of 4d (96h) so 4 ticks are exact integers.
+  return Math.ceil(spanHours / 96) * 96;
+}
+
+export function buildTimelineTicks(
+  horizonHours: number,
+  nowLabel: string,
+): Array<{ pct: number; label: string }> {
+  if (horizonHours <= 48) {
+    const steps = 4;
+    return Array.from({ length: steps + 1 }, (_, i) => {
+      const hours = Math.round((horizonHours / steps) * i);
+      return {
+        pct: (i / steps) * 100,
+        label: i === 0 ? nowLabel : `+${hours}h`,
+      };
+    });
+  }
+
+  const totalDays = Math.round(horizonHours / 24);
+  let stepDays = 1;
+  if (totalDays > 14) {
+    stepDays = Math.max(1, Math.round(totalDays / 4));
+  } else if (totalDays === 6 || totalDays === 10 || totalDays === 14) {
+    stepDays = 2;
+  }
+
+  const steps = Math.max(1, Math.round(totalDays / stepDays));
+  return Array.from({ length: steps + 1 }, (_, i) => {
+    const days = stepDays * i;
+    return {
+      pct: (i / steps) * 100,
+      label: i === 0 ? nowLabel : `+${days}d`,
+    };
+  });
+}
+
 export function GpuTimeline({
   node,
   referenceTimeIso,
   dict,
   onSelect,
 }: GpuTimelineProps) {
-  const [horizon, setHorizon] = useState<HorizonHours>(24);
-  const horizonMinutes = horizon * 60;
   const nowMs = useMemo(() => {
     const parsed = new Date(referenceTimeIso).getTime();
     return Number.isNaN(parsed) ? Date.now() : parsed;
   }, [referenceTimeIso]);
 
-  const ticks = useMemo(() => {
-    const steps = 4;
-    return Array.from({ length: steps + 1 }, (_, i) => {
-      const hours = (horizon / steps) * i;
-      return {
-        pct: (i / steps) * 100,
-        label: i === 0 ? dict.timelineNow : `+${hours}h`,
-      };
-    });
-  }, [horizon, dict.timelineNow]);
-
-  const { laneSegments, offTimelineJobs } = useMemo(() => {
+  const { laneSegments, offTimelineJobs, ticks } = useMemo(() => {
     const segmentsByGpu = new Map<number, TimelineSegment[]>();
     const laneBusyUntilMin = new Map<number, number>();
+    const planned: PlannedSegment[] = [];
 
     for (const gpu of node.gpus) {
       segmentsByGpu.set(gpu.index, []);
@@ -88,57 +130,41 @@ export function GpuTimeline({
     const isOnline = node.health === "online";
     const gpuQueue = node.queue.filter((job) => !isCpuOnlyJob(job));
     const projected = new Set<PublicJobView>();
-
-    // 1. Place non-online or externally occupied indicators.
-    for (const gpu of node.gpus) {
-      const list = segmentsByGpu.get(gpu.index) ?? [];
-      if (!isOnline) {
-        list.push({
-          id: `unavail-${gpu.index}`,
-          kind: "unavailable",
-          startPct: 0,
-          widthPct: 100,
-          label: gpuStatePillMeta(gpu.state, dict).label,
-          subLabel: "",
-          selection: { kind: "gpu", nodeId: node.node_id, gpuIndex: gpu.index },
-        });
-        laneBusyUntilMin.set(gpu.index, horizonMinutes);
-      } else if (gpu.state === "externally_occupied") {
-        list.push({
-          id: `ext-${gpu.index}`,
-          kind: "external",
-          startPct: 0,
-          widthPct: 35,
-          label: dict.stateExternal,
-          subLabel: "",
-          selection: { kind: "gpu", nodeId: node.node_id, gpuIndex: gpu.index },
-        });
-        laneBusyUntilMin.set(gpu.index, horizonMinutes);
-      }
-      segmentsByGpu.set(gpu.index, list);
-    }
+    let maxSpanMin = 0;
+    let hasTimedActivity = false;
 
     if (isOnline) {
-      // 2. Place running GPU jobs (solid blue for batch, solid teal for dev); exclude CPU-only jobs.
+      // 1. Plan running GPU jobs (solid blue for batch, solid teal for interactive/dev).
       for (const job of node.running_jobs) {
         if (isCpuOnlyJob(job) || job.allocated_gpu_indices.length === 0) continue;
-        const remaining =
+        const remaining = Math.max(
+          15,
           job.remaining_minutes ??
-          Math.max(15, job.walltime_limit_minutes - job.elapsed_minutes);
-        const clampedEnd = Math.min(horizonMinutes, Math.max(20, remaining));
-        const widthPct = Math.max(7, (clampedEnd / horizonMinutes) * 100);
-        const kind = job.qos === "dev" || job.badges.includes("Interactive Lease") ? "dev" : "batch";
+            Math.max(15, job.walltime_limit_minutes - job.elapsed_minutes),
+        );
+        const kind =
+          job.qos === "dev" || job.badges.includes("Interactive Lease")
+            ? "dev"
+            : "batch";
+        const gpuLabel = `${job.gpu_count} GPU`;
+        const durationLabel = formatMinutes(remaining);
+        hasTimedActivity = true;
+        maxSpanMin = Math.max(maxSpanMin, remaining);
 
         for (const gpuIdx of job.allocated_gpu_indices) {
-          const list = segmentsByGpu.get(gpuIdx);
-          if (!list) continue;
-          list.push({
+          if (!segmentsByGpu.has(gpuIdx)) continue;
+          planned.push({
             id: `run-${job.job_id}-${gpuIdx}`,
+            gpuIndex: gpuIdx,
             kind,
-            startPct: 0,
-            widthPct,
+            startMin: 0,
+            endMin: remaining,
             label: `#${job.job_id} · ${job.owner.display_name}`,
-            subLabel: formatMinutes(remaining),
+            subLabel: durationLabel,
+            tooltipLines: [
+              `#${job.job_id} · ${job.owner.display_name}`,
+              `${gpuLabel} · ${dict.drawerTimeLeft(durationLabel)}`,
+            ],
             selection: {
               kind: "job",
               nodeId: node.node_id,
@@ -152,16 +178,15 @@ export function GpuTimeline({
         }
       }
 
-      // Only remove a job from the chip strip once every requested lane fits.
+      // 2. Plan all queued GPU jobs with estimated_start_at != null (all-or-nothing multi-GPU).
       for (const job of gpuQueue) {
         if (!job.estimated_start_at) continue;
         const estMs = new Date(job.estimated_start_at).getTime();
         const startMin = Math.max(0, minutesBetween(nowMs, estMs));
-        if (!Number.isFinite(startMin) || startMin >= horizonMinutes) continue;
+        if (!Number.isFinite(startMin)) continue;
 
         const durationMin = Math.max(20, job.walltime_limit_minutes);
 
-        // Pick the earliest-available GPU lanes matching requested gpu_count.
         const sortedLanes = [...node.gpus]
           .filter(
             (g) =>
@@ -176,95 +201,138 @@ export function GpuTimeline({
               (laneBusyUntilMin.get(b.index) ?? 0),
           );
         const chosen = sortedLanes.slice(0, job.gpu_count);
-        if (
-          chosen.length !== job.gpu_count ||
-          chosen.some((gpu) => (laneBusyUntilMin.get(gpu.index) ?? 0) >= horizonMinutes)
-        ) continue;
+        if (chosen.length !== job.gpu_count) continue;
+
+        // Multi-GPU gang start: all requested lanes start together once the last chosen lane frees.
+        const gangBusyUntil = chosen.reduce(
+          (acc, gpu) => Math.max(acc, laneBusyUntilMin.get(gpu.index) ?? 0),
+          0,
+        );
+        const actualStartMin = Math.max(startMin, gangBusyUntil);
+        const actualEndMin = actualStartMin + durationMin;
 
         projected.add(job);
+        hasTimedActivity = true;
+        maxSpanMin = Math.max(maxSpanMin, actualEndMin);
+
         const etaText = formatEtaWindow(job.estimated_start_at, referenceTimeIso);
+        const etaClock = formatClockTime(job.estimated_start_at);
+        const durText = formatMinutes(job.walltime_limit_minutes);
 
         for (const laneGpu of chosen) {
-          const list = segmentsByGpu.get(laneGpu.index);
-          if (!list) continue;
-          const busyUntil = laneBusyUntilMin.get(laneGpu.index) ?? 0;
-          const actualStartMin = Math.max(startMin, busyUntil);
-
-          const laneEndMin = Math.min(horizonMinutes, actualStartMin + durationMin);
-          const adjustedStartPct = (actualStartMin / horizonMinutes) * 100;
-          const adjustedWidthPct = Math.max(
-            6,
-            Math.min(
-              100 - adjustedStartPct,
-              ((laneEndMin - actualStartMin) / horizonMinutes) * 100,
-            ),
-          );
-
-          list.push({
+          planned.push({
             id: `proj-${job.job_id}-${laneGpu.index}`,
+            gpuIndex: laneGpu.index,
             kind: "projected",
-            startPct: adjustedStartPct,
-            widthPct: adjustedWidthPct,
+            startMin: actualStartMin,
+            endMin: actualEndMin,
             label: `#${job.job_id} · ${job.owner.display_name}`,
-            subLabel: etaText
-              ? `${etaText} · ${job.gpu_count}G`
-              : `${job.gpu_count}G`,
+            subLabel: etaText ? `${etaText} · ${job.gpu_count}G` : `${job.gpu_count}G`,
+            tooltipLines: [
+              `#${job.job_id} · ${job.owner.display_name}`,
+              `${job.gpu_count} GPU · ${durText}`,
+              `${dict.drawerEstimatedStart}: ${etaText ?? "—"} (${etaClock})`,
+            ],
             selection: {
               kind: "job",
               nodeId: node.node_id,
               jobId: job.job_id,
             },
           });
-          laneBusyUntilMin.set(
-            laneGpu.index,
-            Math.max(busyUntil, actualStartMin + durationMin),
-          );
+          laneBusyUntilMin.set(laneGpu.index, actualEndMin);
         }
       }
+    }
+
+    const horizonHours = pickHorizonHours(maxSpanMin, hasTimedActivity);
+    const horizonMinutes = horizonHours * 60;
+
+    // 3. Place non-online / externally occupied lane markers.
+    for (const gpu of node.gpus) {
+      const list = segmentsByGpu.get(gpu.index) ?? [];
+      if (!isOnline) {
+        const label = gpuStatePillMeta(gpu.state, dict).label;
+        list.push({
+          id: `unavail-${gpu.index}`,
+          kind: "unavailable",
+          startPct: 0,
+          widthPct: 100,
+          label,
+          subLabel: "",
+          tooltipLines: [`GPU ${gpu.index} · ${label}`],
+          selection: { kind: "gpu", nodeId: node.node_id, gpuIndex: gpu.index },
+        });
+      } else if (gpu.state === "externally_occupied") {
+        list.push({
+          id: `ext-${gpu.index}`,
+          kind: "external",
+          startPct: 0,
+          widthPct: 35,
+          label: dict.stateExternal,
+          subLabel: "",
+          tooltipLines: [`GPU ${gpu.index} · ${dict.stateExternal}`],
+          selection: { kind: "gpu", nodeId: node.node_id, gpuIndex: gpu.index },
+        });
+      }
+      segmentsByGpu.set(gpu.index, list);
+    }
+
+    // 4. Convert planned segments into percentage positions with minimum clickable floor.
+    for (const seg of planned) {
+      const list = segmentsByGpu.get(seg.gpuIndex);
+      if (!list) continue;
+      const startPct = Math.min(96, Math.max(0, (seg.startMin / horizonMinutes) * 100));
+      const rawWidthPct = ((seg.endMin - seg.startMin) / horizonMinutes) * 100;
+      const widthPct = Math.max(
+        4,
+        Math.min(100 - startPct, rawWidthPct),
+      );
+      list.push({
+        id: seg.id,
+        kind: seg.kind,
+        startPct,
+        widthPct,
+        label: seg.label,
+        subLabel: seg.subLabel,
+        tooltipLines: seg.tooltipLines,
+        selection: seg.selection,
+      });
     }
 
     return {
       laneSegments: segmentsByGpu,
       offTimelineJobs: gpuQueue.filter((job) => !projected.has(job)),
+      ticks: buildTimelineTicks(horizonHours, dict.timelineNow),
     };
-  }, [node, horizonMinutes, nowMs, referenceTimeIso, dict]);
+  }, [node, nowMs, referenceTimeIso, dict]);
 
   return (
     <section
       className="flex flex-col gap-[18px] rounded-[var(--radius-xl)] border border-hairline bg-surface px-6 pt-[22px] pb-5 shadow-[var(--shadow-card)]"
       aria-label={dict.timelineTitle}
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3.5">
-          <h2 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
-            {dict.timelineTitle}
-          </h2>
-          <div className="flex flex-wrap items-center gap-4 text-[12px] text-text-secondary">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-2 w-3 rounded-[3px] bg-tone-blue-solid" aria-hidden="true" />
-              {dict.legendRunning}
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-2 w-3 rounded-[3px] bg-tone-teal-solid" aria-hidden="true" />
-              {dict.legendDev}
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span
-                className="h-2 w-3 rounded-[3px] border-[1.5px] border-dashed border-tone-blue bg-tone-blue-soft"
-                aria-hidden="true"
-              />
-              {dict.legendProjected}
-            </span>
-          </div>
+      {/* Calm header: title and legend only (single auto-scaling horizon, no manual switcher) */}
+      <div className="flex flex-wrap items-center gap-3.5">
+        <h2 className="m-0 text-[16px] font-[650] tracking-[-0.015em] text-foreground">
+          {dict.timelineTitle}
+        </h2>
+        <div className="flex flex-wrap items-center gap-4 text-[12px] text-text-secondary">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2 w-3 rounded-[3px] bg-tone-blue-solid" aria-hidden="true" />
+            {dict.legendRunning}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2 w-3 rounded-[3px] bg-tone-teal-solid" aria-hidden="true" />
+            {dict.legendDev}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className="h-2 w-3 rounded-[3px] border-[1.5px] border-dashed border-tone-blue bg-tone-blue-soft"
+              aria-hidden="true"
+            />
+            {dict.legendProjected}
+          </span>
         </div>
-
-        <SegmentedControl
-          options={HORIZON_OPTIONS}
-          value={horizon}
-          onChange={setHorizon}
-          ariaLabel="Timeline horizon"
-          tabular
-        />
       </div>
 
       <div className="grid grid-cols-[92px_1fr] items-end gap-3.5 max-[640px]:grid-cols-[68px_1fr] max-[640px]:gap-2.5">
@@ -343,29 +411,53 @@ export function GpuTimeline({
                     {dict.stateFree}
                   </button>
                 ) : (
-                  segments.map((seg) => (
-                    <button
-                      key={seg.id}
-                      type="button"
-                      className={cn(
-                        "absolute inset-y-1.5 flex items-center justify-between gap-2 overflow-hidden rounded-[9px] px-[11px] text-[12.5px] font-semibold whitespace-nowrap transition-[transform,filter] duration-150 hover:-translate-y-px hover:brightness-[1.04]",
-                        SEGMENT_KIND_CLASSES[seg.kind],
-                      )}
-                      style={{
-                        left: `${seg.startPct}%`,
-                        width: `${seg.widthPct}%`,
-                      }}
-                      title={`${seg.label}${seg.subLabel ? ` (${seg.subLabel})` : ""}`}
-                      onClick={() => onSelect(seg.selection)}
-                    >
-                      <span className="truncate">{seg.label}</span>
-                      {seg.subLabel && (
-                        <span className="shrink-0 text-[11.5px] opacity-88 tabular-nums">
-                          {seg.subLabel}
-                        </span>
-                      )}
-                    </button>
-                  ))
+                  segments.map((seg) => {
+                    const showSubLabel = Boolean(seg.subLabel) && seg.widthPct >= 14;
+                    const showLabel = seg.widthPct >= 6;
+                    return (
+                      <SimpleTooltip
+                        key={seg.id}
+                        content={
+                          <div className="flex flex-col gap-0.5 tabular-nums">
+                            {seg.tooltipLines.map((line, i) => (
+                              <span
+                                key={i}
+                                className={
+                                  i === 0
+                                    ? "font-semibold text-foreground"
+                                    : "text-text-secondary"
+                                }
+                              >
+                                {line}
+                              </span>
+                            ))}
+                          </div>
+                        }
+                      >
+                        <button
+                          type="button"
+                          aria-label={seg.tooltipLines.join(" · ")}
+                          className={cn(
+                            "absolute inset-y-1.5 flex items-center justify-between gap-2 overflow-hidden rounded-[9px] text-[12.5px] font-semibold whitespace-nowrap transition-[transform,filter] duration-150 hover:-translate-y-px hover:brightness-[1.04]",
+                            showLabel ? "px-[11px]" : "px-1",
+                            SEGMENT_KIND_CLASSES[seg.kind],
+                          )}
+                          style={{
+                            left: `${seg.startPct}%`,
+                            width: `${seg.widthPct}%`,
+                          }}
+                          onClick={() => onSelect(seg.selection)}
+                        >
+                          {showLabel && <span className="truncate">{seg.label}</span>}
+                          {showSubLabel && (
+                            <span className="shrink-0 text-[11.5px] opacity-88 tabular-nums">
+                              {seg.subLabel}
+                            </span>
+                          )}
+                        </button>
+                      </SimpleTooltip>
+                    );
+                  })
                 )}
               </div>
             </div>

@@ -1,4 +1,5 @@
 import { Gauge, Server, Zap } from "lucide-react";
+import { Pill } from "@/components/ui/pill";
 import type { Dictionary } from "@/i18n/dictionary";
 import type { FleetSummary } from "@/types/api";
 
@@ -8,6 +9,10 @@ interface KpiStripProps {
 }
 
 export function KpiStrip({ summary, dict }: KpiStripProps) {
+  const totalNodes =
+    summary.total_nodes ||
+    summary.online_nodes + summary.stale_or_offline_nodes;
+
   return (
     <section
       className="grid grid-cols-3 gap-4 rounded-[var(--radius-lg)] border border-hairline bg-surface px-6 py-[18px] shadow-[var(--shadow-card)] max-[960px]:grid-cols-2"
@@ -21,15 +26,22 @@ export function KpiStrip({ summary, dict }: KpiStripProps) {
           <Server size={19} />
         </span>
         <div className="min-w-0">
-          <div className="text-[22px] leading-[1.15] font-bold tracking-[-0.025em] text-foreground tabular-nums">
-            <span>{summary.online_nodes}</span>
-            <span className="text-[16px] font-medium text-text-tertiary">
-              {" "}
-              / {summary.stale_or_offline_nodes}
+          <div className="flex flex-wrap items-center gap-2 text-[22px] leading-[1.15] font-bold tracking-[-0.025em] text-foreground tabular-nums">
+            <span>
+              <span>{summary.online_nodes}</span>
+              <span className="text-[16px] font-medium text-text-tertiary">
+                {" "}
+                / {totalNodes}
+              </span>
             </span>
+            {summary.stale_or_offline_nodes > 0 && (
+              <Pill tone="amber" size="sm" className="tabular-nums">
+                {dict.kpiOfflineBadge(summary.stale_or_offline_nodes)}
+              </Pill>
+            )}
           </div>
           <div className="mt-0.5 text-[12.5px] text-text-secondary">
-            {dict.kpiOnlineOffline}
+            {dict.kpiOnlineNodes}
           </div>
         </div>
       </div>
@@ -71,7 +83,6 @@ export function KpiStrip({ summary, dict }: KpiStripProps) {
           </div>
         </div>
       </div>
-
     </section>
   );
 }

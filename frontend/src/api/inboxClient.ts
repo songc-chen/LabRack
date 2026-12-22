@@ -176,3 +176,59 @@ export function updateNotificationPrefs(
     },
   );
 }
+
+export interface WeChatStatusView {
+  enabled: boolean;
+  owner_user_id: string;
+  bound: boolean;
+  pairing_status: "unbound" | "pending" | "bound" | "expired";
+  ilink_user_id_masked: string | null;
+  active_window: boolean;
+  context_expires_at: string | null;
+  created_at: string | null;
+  pending_qrcode: string | null;
+  pending_qrcode_url: string | null;
+  pending_qrcode_matrix?: number[][] | null;
+}
+
+export interface WeChatPairResponse {
+  owner_user_id: string;
+  bound: boolean;
+  pairing_status: "pending" | "bound" | "expired";
+  qrcode?: string | null;
+  qrcode_url?: string | null;
+  qrcode_matrix?: number[][] | null;
+  ilink_user_id_masked?: string | null;
+  created_at?: string | null;
+}
+
+export interface WeChatUnbindResponse {
+  ok: boolean;
+  owner_user_id: string;
+  bound: boolean;
+  revoked_at: string;
+}
+
+export function fetchWeChatStatus(
+  poll = true,
+  signal?: AbortSignal,
+): Promise<WeChatStatusView> {
+  const qs = poll ? "" : "?poll=false";
+  return requestInboxJson<WeChatStatusView>(
+    `${API_BASE}/wechat/status${qs}`,
+    { signal },
+  );
+}
+
+export function startWeChatPair(): Promise<WeChatPairResponse> {
+  return requestInboxJson<WeChatPairResponse>(`${API_BASE}/wechat/pair`, {
+    method: "POST",
+    body: JSON.stringify({ wait: false }),
+  });
+}
+
+export function unbindWeChat(): Promise<WeChatUnbindResponse> {
+  return requestInboxJson<WeChatUnbindResponse>(`${API_BASE}/wechat/binding`, {
+    method: "DELETE",
+  });
+}

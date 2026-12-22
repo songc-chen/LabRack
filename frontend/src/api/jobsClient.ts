@@ -1,4 +1,12 @@
-import type { JobOwnerRef, JobQos, PublicJobView } from "../types/api";
+import type {
+  CompletedJobView,
+  JobOwnerRef,
+  JobQos,
+  PrivateJobView,
+  PublicJobView,
+} from "../types/api";
+
+export type { CompletedJobView };
 
 const API_BASE = "/api/v1";
 
@@ -77,32 +85,12 @@ export interface JobTemplateView {
   updated_at: string;
 }
 
-export interface CompletedJobView {
-  job_id: string;
-  node_id: string;
-  local_username: string;
-  state: string;
-  qos: JobQos;
-  gpu_count: number;
-  cpus: number;
-  mem_gb: number;
-  walltime_limit_minutes: number;
-  elapsed_minutes: number;
-  submitted_at: string;
-  started_at: string | null;
-  reservation_name: string | null;
-  work_dir: string | null;
-  script_path: string | null;
-  command: string | null;
-  template_id: string | null;
-}
-
 export interface MyJobsResponse {
   generated_at: string;
   owner: JobOwnerRef;
-  jobs: PublicJobView[];
-  running_jobs: PublicJobView[];
-  pending_jobs: PublicJobView[];
+  jobs: PrivateJobView[];
+  running_jobs: PrivateJobView[];
+  pending_jobs: PrivateJobView[];
   templates: JobTemplateView[];
   unavailable_node_ids: string[];
 }
