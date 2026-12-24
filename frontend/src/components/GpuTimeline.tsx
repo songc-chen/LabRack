@@ -23,11 +23,14 @@ const HORIZON_LADDER_HOURS = [
   4, 8, 12, 24, 36, 48, 72, 96, 120, 144, 168, 240, 336,
 ] as const;
 
+export const TIMELINE_AUTOSCALE_MAX_MINUTES = 7 * 24 * 60;
+
 interface TimelineSegment {
   id: string;
   kind: "batch" | "dev" | "reserved" | "projected" | "external" | "unavailable";
   startPct: number;
   widthPct: number;
+  clippedRight?: boolean;
   label: string;
   subLabel: string;
   tooltipLines: string[];
@@ -143,11 +146,17 @@ export function GpuTimeline({
     const isOnline = node.health === "online";
     const gpuQueue = node.queue.filter((job) => !isCpuOnlyJob(job));
     const projected = new Set<PublicJobView>();
+    const plannedPending: Array<{
+      job: PublicJobView;
+      startMin: number;
+      segments: PlannedSegment[];
+    }> = [];
     let maxSpanMin = 0;
     let hasTimedActivity = false;
 
     if (isOnline) {
       // 1. Plan running GPU jobs (solid blue for batch, solid teal for interactive/dev).
+      // Jobs with >7d remaining fill their lane to 100% without stretching the dynamic axis.
       for (const job of node.running_jobs) {
         if (isCpuOnlyJob(job) || job.allocated_gpu_indices.length === 0) continue;
         const remaining = Math.max(
@@ -161,8 +170,10 @@ export function GpuTimeline({
             : "batch";
         const gpuLabel = `${job.gpu_count} GPU`;
         const durationLabel = formatMinutes(remaining);
-        hasTimedActivity = true;
-        maxSpanMin = Math.max(maxSpanMin, remaining);
+        if (remaining <= TIMELINE_AUTOSCALE_MAX_MINUTES) {
+          hasTimedActivity = true;
+          maxSpanMin = Math.max(maxSpanMin, remaining);
+        }
 
         for (const gpuIdx of job.allocated_gpu_indices) {
           if (!segmentsByGpu.has(gpuIdx)) continue;
@@ -191,7 +202,8 @@ export function GpuTimeline({
         }
       }
 
-      // 2. Plan all queued GPU jobs with estimated_start_at != null (all-or-nothing multi-GPU).
+      // 2. Plan queued GPU jobs with estimated_start_at != null (all-or-nothing multi-GPU).
+      // Jobs starting beyond 7d or exceeding 7d duration never stretch the axis past 7d.
       for (const job of gpuQueue) {
         if (!job.estimated_start_at) continue;
         const estMs = new Date(job.estimated_start_at).getTime();
@@ -224,16 +236,29 @@ export function GpuTimeline({
         const actualStartMin = Math.max(startMin, gangBusyUntil);
         const actualEndMin = actualStartMin + durationMin;
 
-        projected.add(job);
-        hasTimedActivity = true;
-        maxSpanMin = Math.max(maxSpanMin, actualEndMin);
+        if (actualStartMin < TIMELINE_AUTOSCALE_MAX_MINUTES) {
+          if (durationMin <= TIMELINE_AUTOSCALE_MAX_MINUTES) {
+            hasTimedActivity = true;
+            maxSpanMin = Math.max(
+              maxSpanMin,
+              Math.min(actualEndMin, TIMELINE_AUTOSCALE_MAX_MINUTES),
+            );
+          } else if (actualStartMin > 0) {
+            hasTimedActivity = true;
+            maxSpanMin = Math.max(
+              maxSpanMin,
+              Math.min(actualStartMin + 60, TIMELINE_AUTOSCALE_MAX_MINUTES),
+            );
+          }
+        }
 
         const etaText = formatEtaWindow(job.estimated_start_at, referenceTimeIso);
         const etaClock = formatClockTime(job.estimated_start_at);
         const durText = formatMinutes(job.walltime_limit_minutes);
+        const jobSegments: PlannedSegment[] = [];
 
         for (const laneGpu of chosen) {
-          planned.push({
+          jobSegments.push({
             id: `proj-${job.job_id}-${laneGpu.index}`,
             gpuIndex: laneGpu.index,
             kind: "projected",
@@ -254,6 +279,11 @@ export function GpuTimeline({
           });
           laneBusyUntilMin.set(laneGpu.index, actualEndMin);
         }
+        plannedPending.push({
+          job,
+          startMin: actualStartMin,
+          segments: jobSegments,
+        });
       }
     }
 
@@ -266,15 +296,26 @@ export function GpuTimeline({
         if (Number.isFinite(eMin) && eMin > 0) {
           maintStartMin = Math.max(0, Number.isFinite(sMin) ? sMin : 0);
           maintEndMin = eMin;
-          if (maintStartMin <= 7 * 24 * 60) {
+          if (maintStartMin < TIMELINE_AUTOSCALE_MAX_MINUTES) {
             hasTimedActivity = true;
-            maxSpanMin = Math.max(maxSpanMin, eMin + 60);
+            maxSpanMin = Math.max(
+              maxSpanMin,
+              Math.min(eMin + 60, TIMELINE_AUTOSCALE_MAX_MINUTES),
+            );
           }
         }
       }
 
     const horizonHours = pickHorizonHours(maxSpanMin, hasTimedActivity);
     const horizonMinutes = horizonHours * 60;
+
+    // Only project pending jobs whose gang start fits inside the resolved horizon.
+    for (const entry of plannedPending) {
+      if (entry.startMin < horizonMinutes) {
+        projected.add(entry.job);
+        planned.push(...entry.segments);
+      }
+    }
 
     // 3. Place non-online / externally occupied lane markers.
     for (const gpu of node.gpus) {
@@ -310,19 +351,20 @@ export function GpuTimeline({
     for (const seg of planned) {
       const list = segmentsByGpu.get(seg.gpuIndex);
       if (!list) continue;
+      const clippedRight = seg.endMin > horizonMinutes;
       const startPct = Math.min(96, Math.max(0, (seg.startMin / horizonMinutes) * 100));
       const rawWidthPct = ((seg.endMin - seg.startMin) / horizonMinutes) * 100;
-      const widthPct = Math.max(
-        4,
-        Math.min(100 - startPct, rawWidthPct),
-      );
+      const widthPct = clippedRight
+        ? Math.max(4, 100 - startPct)
+        : Math.max(4, Math.min(100 - startPct, rawWidthPct));
       list.push({
         id: seg.id,
         kind: seg.kind,
         startPct,
         widthPct,
+        clippedRight,
         label: seg.label,
-        subLabel: seg.subLabel,
+        subLabel: clippedRight && seg.subLabel ? `${seg.subLabel} →` : seg.subLabel,
         tooltipLines: seg.tooltipLines,
         selection: seg.selection,
       });
@@ -541,7 +583,8 @@ export function GpuTimeline({
                           type="button"
                           aria-label={seg.tooltipLines.join(" · ")}
                           className={cn(
-                            "absolute inset-y-1.5 z-[2] flex items-center justify-between gap-2 overflow-hidden rounded-[9px] text-[12.5px] font-semibold whitespace-nowrap transition-[transform,filter] duration-150 hover:-translate-y-px hover:brightness-[1.04]",
+                            "absolute inset-y-1.5 z-[2] flex items-center justify-between gap-2 overflow-hidden text-[12.5px] font-semibold whitespace-nowrap transition-[transform,filter] duration-150 hover:-translate-y-px hover:brightness-[1.04]",
+                            seg.clippedRight ? "rounded-l-[9px] rounded-r-[3px]" : "rounded-[9px]",
                             showLabel ? "px-[11px]" : "px-1",
                             SEGMENT_KIND_CLASSES[seg.kind],
                           )}

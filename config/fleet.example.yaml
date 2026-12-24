@@ -28,8 +28,9 @@ policy:
   dashboard_refresh_seconds: 5
   dev_qos_max_walltime_minutes: 120
   normal_qos_max_walltime_minutes: 4320
-  long_qos_max_walltime_minutes: 10080
-  priority_qos_max_walltime_minutes: 10080
+  # null = unlimited for admin-approved long/priority QOS (set an integer in minutes to cap)
+  long_qos_max_walltime_minutes: null
+  priority_qos_max_walltime_minutes: null
   max_submit_jobs_per_user: 5
   fairshare_half_life_hours: 72
   idle_squatting_window_minutes: 30

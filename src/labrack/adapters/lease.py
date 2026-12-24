@@ -382,7 +382,7 @@ def local_action(action: str, record: dict, minutes: int | None = None):
             except (FileNotFoundError, PermissionError) as exc:
                 raise cancel_not_sent() from exc
         elif action == "update" and obs["state"] == "RUNNING":
-            if type(minutes) is not int or not 1 <= minutes <= 10080:
+            if type(minutes) is not int or minutes < 1:
                 raise AdapterError("Invalid allocation duration")
             end = datetime.fromisoformat(obs["started_at"]) + timedelta(minutes=minutes)
             if end <= datetime.now(timezone.utc) or obs["duration_minutes"] != record["duration_minutes"]:

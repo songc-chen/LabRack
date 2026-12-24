@@ -47,8 +47,6 @@ def _payload(args, node, parse_walltime):
     if count is None or count < 0 or not args.time:
         raise LabCliError("For a new lease specify --time and either --gpus N or --cpu-only.")
     minutes = parse_walltime(args.time)
-    if minutes > 10080:
-        raise LabCliError("Lease duration cannot exceed seven days.")
     if (minutes > 120 or count > 1) and not (args.reason or "").strip():
         raise LabCliError("Above one GPU or two hours, supply --reason for approval.")
     body = dict(node_id=node, gpu_count=count, cpu_only=count == 0,

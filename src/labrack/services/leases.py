@@ -299,8 +299,12 @@ class LeaseService:
         cpus, mem = n.estimate_job_resources(gpu_count=gpus, cpus=r["cpus"], mem_gb=r["mem_gb"])
         maximum = getattr(policy, r["qos"] + "_qos_max_walltime_minutes")
         if not gpus:
-            maximum = min(maximum, n.cpu_partition_max_walltime_minutes)
-        if (not 1 <= duration <= min(10080, maximum) or not 0 <= gpus <= n.gpu_count
+            maximum = (
+                n.cpu_partition_max_walltime_minutes
+                if maximum is None
+                else min(maximum, n.cpu_partition_max_walltime_minutes)
+            )
+        if (duration < 1 or (maximum is not None and duration > maximum) or not 0 <= gpus <= n.gpu_count
                 or cpus > (n.allocatable_cpus if gpus else n.resolved_cpu_partition_max_cpus)
                 or (not shared_ram and mem > (n.allocatable_mem_gb if gpus else n.resolved_cpu_partition_max_mem_gb))):
             raise Rejected(422, "LIMIT_EXCEEDED")
@@ -527,7 +531,9 @@ class LeaseService:
             if r["review_id"]:
                 raise Rejected(409, "REVIEW_OPEN")
             node = self.config.get_node(r["node_id"])
-            if (total <= r["duration_minutes"] or total > 10080
+            ext_max = self.config.policy.priority_qos_max_walltime_minutes
+            if (total <= r["duration_minutes"]
+                    or (ext_max is not None and total > ext_max)
                     or (not r["gpu_count"] and total > node.cpu_partition_max_walltime_minutes)):
                 raise Rejected(422, "LIMIT_EXCEEDED")
             try:

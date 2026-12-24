@@ -417,13 +417,19 @@ class JobsService:
                     "and request an extended walltime exception."
                 )
         elif req.qos == "long":
-            if walltime_minutes > policy.long_qos_max_walltime_minutes:
+            if (
+                policy.long_qos_max_walltime_minutes is not None
+                and walltime_minutes > policy.long_qos_max_walltime_minutes
+            ):
                 raise JobValidationError(
                     f"Requested walltime {walltime_minutes}m exceeds long QOS limit "
                     f"({policy.long_qos_max_walltime_minutes}m)."
                 )
         elif req.qos == "priority":
-            if walltime_minutes > policy.priority_qos_max_walltime_minutes:
+            if (
+                policy.priority_qos_max_walltime_minutes is not None
+                and walltime_minutes > policy.priority_qos_max_walltime_minutes
+            ):
                 raise JobValidationError(
                     f"Requested walltime {walltime_minutes}m exceeds priority QOS limit "
                     f"({policy.priority_qos_max_walltime_minutes}m)."
@@ -439,10 +445,14 @@ class JobsService:
 
         ceiling = getattr(policy, f"{req.qos}_qos_max_walltime_minutes")
         if is_cpu_only:
-            ceiling = min(ceiling, node.cpu_partition_max_walltime_minutes)
+            ceiling = (
+                node.cpu_partition_max_walltime_minutes
+                if ceiling is None
+                else min(ceiling, node.cpu_partition_max_walltime_minutes)
+            )
         walltime_warning = (
             "This time limit is near the maximum. Finishing or releasing early returns resources immediately."
-            if walltime_minutes * 10 >= ceiling * 9
+            if ceiling is not None and walltime_minutes * 10 >= ceiling * 9
             else None
         )
         warning_parts = [w for w in (stripped_ram_warning, walltime_warning) if w]

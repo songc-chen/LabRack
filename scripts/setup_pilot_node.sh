@@ -387,7 +387,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "    CLI Symlinks:  /usr/local/bin/labrack -> /opt/labrack/.venv/bin/labrack, /usr/local/bin/lab -> /opt/labrack/.venv/bin/lab, /usr/local/bin/labrack-mcp -> /opt/labrack/.venv/bin/labrack-mcp"
     echo "    Groups/Users: group 'gpu-monitor', service user 'labrack' (in gpu-monitor)"
     echo "    Slurm QOS:    dev (Prio=2000, 2h), normal (Prio=1000, 72h, MaxSubmit=5),"
-    echo "                  long (Prio=1000, 7d, MaxSubmit=5, admin-only), priority (Prio=5000, 7d, admin-only),"
+    echo "                  long (Prio=1000, unlimited, PartitionTimeLimit, MaxSubmit=5, admin-only), priority (Prio=5000, unlimited, PartitionTimeLimit, admin-only),"
     echo "                  cpu_pool (Partition QOS on 'cpu', GrpTRES=cpu=${CPU_PART_MAX_CPUS},mem=${CPU_PART_MAX_MEM_MB}M,gres/gpu=0, MaxWall=24h, Flags=DenyOnLimit)"
     echo "    Slurm Admin:  labrack registered with AdminLevel=Operator (supports signed Nice -10000..+10000 & reservations)"
     if [ "${SKIP_SLURM_APT}" -eq 1 ]; then
@@ -624,18 +624,20 @@ sacctmgr -i modify qos normal set \
     MaxWall=3-00:00:00 \
     MaxSubmitJobsPerUser=5
 
-# long: admin-granted extended walltime (7d max, same Priority=1000 as normal so no queue jump)
+# long: admin-granted extended walltime (unlimited via PartitionTimeLimit, same Priority=1000 as normal so no queue jump)
 sacctmgr -i add qos long || true
 sacctmgr -i modify qos long set \
     Priority=1000 \
-    MaxWall=7-00:00:00 \
+    MaxWall=-1 \
+    Flags=PartitionTimeLimit \
     MaxSubmitJobsPerUser=5
 
-# priority: admin-granted urgent exception (7d max, non-preemptive, not in user default QOS list)
+# priority: admin-granted urgent exception (unlimited via PartitionTimeLimit, non-preemptive, not in user default QOS list)
 sacctmgr -i add qos priority || true
 sacctmgr -i modify qos priority set \
     Priority=5000 \
-    MaxWall=7-00:00:00
+    MaxWall=-1 \
+    Flags=PartitionTimeLimit
 
 # main_gpu_only: Partition QOS attached to PartitionName=main rejecting 0-GPU bypass
 sacctmgr -i add qos main_gpu_only || true

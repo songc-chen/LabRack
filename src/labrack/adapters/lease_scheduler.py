@@ -19,7 +19,7 @@ class LeaseCommand(BaseModel):
     submitted_at: str | None = None
     earliest_start: str | None = None
     gpu_count: int = Field(ge=0)
-    duration_minutes: int = Field(ge=1, le=10080)
+    duration_minutes: int = Field(ge=1)
     qos: Literal["dev", "priority"]
     cpus: int | None = Field(default=None, ge=1)
     mem_gb: float | None = Field(default=None, gt=0)

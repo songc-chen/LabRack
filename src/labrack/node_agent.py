@@ -688,7 +688,7 @@ class ValidatePathResponse(BaseModel):
 
 class LeaseActionRequest(BaseModel):
     command: LeaseCommand
-    minutes: Optional[int] = Field(default=None, strict=True, ge=1, le=10080)
+    minutes: Optional[int] = Field(default=None, strict=True, ge=1)
 
 
 class ScancelRequest(BaseModel):

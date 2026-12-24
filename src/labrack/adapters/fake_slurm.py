@@ -80,11 +80,11 @@ class FakeSlurmAdapter:
         self._existing_paths: Set[Tuple[str, str, str]] = set()
         self._allow_all_paths = allow_all_paths
         self._max_submit_jobs_per_user = max_submit_jobs_per_user
-        self._qos_max_walltime: Dict[str, int] = {
+        self._qos_max_walltime: Dict[str, Optional[int]] = {
             "dev": 120,
             "normal": 4320,
-            "long": 10080,
-            "priority": 10080,
+            "long": None,
+            "priority": None,
         }
         self._clock = clock
         self._next_job_seq = 5000
@@ -302,7 +302,7 @@ class FakeSlurmAdapter:
         if submission.qos == "dev" and submission.gpu_count > 1:
             raise AdapterError("dev QOS allows at most 1 GPU per job")
         max_wall = self._qos_max_walltime[submission.qos]
-        if submission.walltime_limit_minutes > max_wall:
+        if max_wall is not None and submission.walltime_limit_minutes > max_wall:
             raise AdapterError(
                 f"Walltime {submission.walltime_limit_minutes}m exceeds {submission.qos} QOS limit ({max_wall}m)"
             )

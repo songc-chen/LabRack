@@ -319,7 +319,7 @@ export function LaunchJobModal({
   const resourcesSelected =
     gpuCount >= 0 && gpuCount <= activeNode.gpu_count &&
     (mode === "dev"
-      ? Number.isInteger(walltimeMinutes) && walltimeMinutes > 0 && walltimeMinutes <= 10080
+      ? Number.isInteger(walltimeMinutes) && walltimeMinutes > 0
       : availableDurationMinutes.includes(walltimeMinutes)) &&
     (!isCpuOnly || walltimeMinutes <= maxCpuWalltimeMin);
   const canSubmitLease = resourcesSelected && !leaseSubmitted &&
@@ -783,7 +783,7 @@ export function LaunchJobModal({
                     id="launch-dev-duration"
                     type="number"
                     min={1}
-                    max={isCpuOnly ? maxCpuWalltimeMin : 10080}
+                    max={isCpuOnly ? maxCpuWalltimeMin : undefined}
                     className={cn(
                       "w-[116px] tabular-nums",
                       walltimeMinutes <= 0 && "ring-1 ring-tone-blue-solid/40",

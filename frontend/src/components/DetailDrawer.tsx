@@ -329,7 +329,7 @@ export function DetailDrawer({
       : null;
     if (
       (walltimeOnly && parsedWall === null) ||
-      (parsedWall !== null && (!Number.isInteger(parsedWall) || parsedWall < 1 || parsedWall > 10080))
+      (parsedWall !== null && (!Number.isInteger(parsedWall) || parsedWall < 1))
     ) {
       setActionError(dict.drawerWalltimeError);
       return;
@@ -1011,7 +1011,6 @@ export function DetailDrawer({
                           <Input
                             type="number"
                             min={1}
-                            max={10080}
                             className="tabular-nums"
                             value={requestedWalltime}
                             required={walltimeOnly}

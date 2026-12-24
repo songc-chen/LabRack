@@ -569,19 +569,59 @@ def test_priority_qos_and_extended_walltime_long_qos_approval_and_decline() -> N
     )
     assert running_prio.status_code == 400
 
-    # Walltime > 7 days (10080m) rejected (400)
-    too_long = client.post(
+    # Walltime < 1m rejected (400), while > 7 days (e.g. 30d = 43200m) is allowed when unbounded
+    invalid_zero = client.post(
         "/api/v1/requests/priority",
         headers=_auth(bob_cli),
         json={
             "node_id": "node-1",
             "job_id": "101",
             "requested_qos": "long",
-            "requested_walltime_minutes": 10081,
-            "reason": "8 days",
+            "requested_walltime_minutes": 0,
+            "reason": "Zero minutes",
         },
     )
-    assert too_long.status_code == 400
+    assert invalid_zero.status_code in (400, 422)
+
+    long_30d = client.post(
+        "/api/v1/requests/priority",
+        headers=_auth(bob_cli),
+        json={
+            "node_id": "node-1",
+            "job_id": "101",
+            "requested_qos": "long",
+            "requested_walltime_minutes": 43200,
+            "reason": "30-day long project run",
+        },
+    )
+    assert long_30d.status_code == 200, long_30d.text
+    approve_30d = client.post(
+        f"/api/v1/admin/requests/{long_30d.json()['request_id']}/approve",
+        headers=_auth(alice_cli),
+        json={"note": "Approved 30d run"},
+    )
+    assert approve_30d.status_code == 200, approve_30d.text
+    job_101_30d = slurm.get_job("node-1", "101")
+    assert job_101_30d is not None
+    assert job_101_30d.qos == "long"
+    assert job_101_30d.walltime_limit_minutes == 43200
+
+    # Optional explicit integer PolicyConfig cap is still enforced when configured
+    capped_client, _, _, _, _, _, capped_clock = _build_m6_harness(jobs=jobs)
+    capped_client.app.state.config.policy.long_qos_max_walltime_minutes = 10080
+    capped_bob = _mint_token(capped_client, capped_clock, node_id="node-1", local_username="bob")
+    capped_reject = capped_client.post(
+        "/api/v1/requests/priority",
+        headers=_auth(capped_bob),
+        json={
+            "node_id": "node-1",
+            "job_id": "101",
+            "requested_qos": "long",
+            "requested_walltime_minutes": 10081,
+            "reason": "Exceeds explicit cap",
+        },
+    )
+    assert capped_reject.status_code == 400
 
     # 1) Extended Walltime (>72h = 5760m = 4 days) on pending job 101 -> promotes to 'long' QOS (Priority=1000 tier, NOT 5000!)
     long_req = client.post(

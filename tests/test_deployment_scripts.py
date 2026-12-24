@@ -188,10 +188,10 @@ def test_setup_pilot_node_dry_run_rtx6000d_4gpu() -> None:
     out = proc.stdout
 
     # 4th long QOS + dev/normal/priority QOS + cpu_pool Partition QOS plan
-    assert "long (Prio=1000, 7d" in out
+    assert "long (Prio=1000, unlimited" in out
     assert "dev (Prio=2000" in out
     assert "normal (Prio=1000" in out
-    assert "priority (Prio=5000" in out
+    assert "priority (Prio=5000, unlimited" in out
     assert "cpu_pool (Partition QOS on 'cpu'" in out
     assert "Flags=DenyOnLimit" in out
 
@@ -601,7 +601,8 @@ def test_slurm_and_fleet_example_configs_validate() -> None:
     setup_sh = (SCRIPTS_DIR / "setup_pilot_node.sh").read_text(encoding="utf-8")
     assert "sacctmgr -i add qos long" in setup_sh
     assert "Priority=1000" in setup_sh
-    assert "MaxWall=7-00:00:00" in setup_sh
+    assert "MaxWall=-1" in setup_sh
+    assert "Flags=PartitionTimeLimit" in setup_sh
     assert "AdminLevel=Operator" in setup_sh
     assert "PriorityWeightQOS=10000" in setup_sh
     assert "apt-mark hold" in setup_sh
@@ -612,7 +613,8 @@ def test_slurm_and_fleet_example_configs_validate() -> None:
     cfg = load_config(fleet_path)
     assert cfg.topology == "route2"
     assert len(cfg.nodes) == 3
-    assert cfg.policy.long_qos_max_walltime_minutes == 10080
+    assert cfg.policy.long_qos_max_walltime_minutes is None
+    assert cfg.policy.priority_qos_max_walltime_minutes is None
     assert cfg.get_node("node-1") is not None
     assert cfg.get_node("node-1").slurm_version == "23.11"
     assert cfg.get_node("node-2") is not None

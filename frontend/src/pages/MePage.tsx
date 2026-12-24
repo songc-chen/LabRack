@@ -351,7 +351,7 @@ function LeaseBannerStrip({
   function handleExtend(e: FormEvent) {
     e.preventDefault();
     const total = Number(minutes);
-    if (!Number.isInteger(total) || total <= lease.duration_minutes || total > 10080) {
+    if (!Number.isInteger(total) || total <= lease.duration_minutes) {
       setError(copy.invalid);
       return;
     }
@@ -506,7 +506,6 @@ function LeaseBannerStrip({
               type="number"
               className="h-8 text-[12px]"
               min={lease.duration_minutes + 1}
-              max={10080}
               value={minutes}
               required
               onChange={(e) => setMinutes(e.target.value)}

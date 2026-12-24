@@ -113,3 +113,68 @@ test("unavailable lanes and offline nodes never produce partial projections", ()
   const inside = render({ queue });
   assert.equal(buttons(inside, "283").length, 2);
 });
+
+test("running jobs over 7d do not stretch the dynamic axis and render full-width with overflow cue", () => {
+  const longRunning = {
+    job_id: "501",
+    owner: { display_name: "LongUser" },
+    gpu_count: 1,
+    qos: "priority",
+    badges: ["Interactive Lease"],
+    allocated_gpu_indices: [0],
+    walltime_limit_minutes: 180 * 1440,
+    elapsed_minutes: 0,
+    remaining_minutes: 180 * 1440,
+  };
+  const shortRunning = {
+    job_id: "502",
+    owner: { display_name: "ShortUser" },
+    gpu_count: 1,
+    qos: "normal",
+    badges: [],
+    allocated_gpu_indices: [1],
+    walltime_limit_minutes: 360,
+    elapsed_minutes: 0,
+    remaining_minutes: 360,
+  };
+
+  // Mixed 180d + 6h -> axis snaps to 8h (ignoring 180d), 180d fills 100% with overflow arrow
+  const mixedHtml = render({
+    queue: [],
+    running_jobs: [longRunning, shortRunning],
+  });
+  assert.match(mixedHtml, /\+8h/);
+  assert.doesNotMatch(mixedHtml, /\+180d/);
+  const longBtn = buttons(mixedHtml, "501")[0];
+  assert.ok(longBtn);
+  assert.match(longBtn.attrs, /width:100%/);
+  assert.match(longBtn.text, /180d →/);
+  const shortBtn = buttons(mixedHtml, "502")[0];
+  assert.ok(shortBtn);
+  assert.match(shortBtn.attrs, /width:75%/);
+  assert.doesNotMatch(shortBtn.text, /→/);
+
+  // Only a 180d job -> axis stays at default 12h, job fills 100% with overflow arrow
+  const onlyLongHtml = render({
+    queue: [],
+    running_jobs: [longRunning],
+  });
+  assert.match(onlyLongHtml, /\+12h/);
+  assert.match(buttons(onlyLongHtml, "501")[0].attrs, /width:100%/);
+
+  // Pending job blocked behind a 180d job (ETA 180d) falls into Not on timeline strip
+  const blockedPending = {
+    ...pending,
+    job_id: "503",
+    gpu_count: 1,
+    estimated_start_at: eta(180 * 24),
+  };
+  const blockedHtml = render({
+    gpus: [{ index: 0, state: "allocated" }],
+    running_jobs: [longRunning],
+    queue: [blockedPending],
+  });
+  assert.match(blockedHtml, /\+12h/);
+  assert.match(blockedHtml, /Not on timeline/);
+  assert.equal(buttons(blockedHtml, "503").length, 1);
+});

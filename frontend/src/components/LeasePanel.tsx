@@ -79,7 +79,7 @@ function LeaseCard({ lease, copy, review, onChanged }: {
     }
     const total = Number(minutes);
     const gpuCount = Number(count);
-    if (decision === "approve" && (!minutes || !Number.isInteger(total) || total <= 0 || total > 10080 ||
+    if (decision === "approve" && (!minutes || !Number.isInteger(total) || total <= 0 ||
         (createReview && (!count || !Number.isInteger(gpuCount) || gpuCount < 0)) ||
         (!createReview && total <= lease.duration_minutes))) {
       setError(copy.invalid);
@@ -100,7 +100,7 @@ function LeaseCard({ lease, copy, review, onChanged }: {
   function extend(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const total = Number(minutes);
-    if (!Number.isInteger(total) || total <= lease.duration_minutes || total > 10080) {
+    if (!Number.isInteger(total) || total <= lease.duration_minutes) {
       setError(copy.invalid);
       return;
     }
@@ -129,7 +129,7 @@ function LeaseCard({ lease, copy, review, onChanged }: {
             <>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {createReview && <label className="grid gap-1">{copy.gpu}<Input type="number" min={0} value={count} onChange={(event) => setCount(event.target.value)} /></label>}
-                <label className="grid gap-1">{createReview ? copy.duration : copy.total}<Input type="number" min={1} max={10080} value={minutes} onChange={(event) => setMinutes(event.target.value)} /></label>
+                <label className="grid gap-1">{createReview ? copy.duration : copy.total}<Input type="number" min={1} value={minutes} onChange={(event) => setMinutes(event.target.value)} /></label>
                 {createReview && <label className="grid min-w-0 gap-1">{copy.start}<Input type="datetime-local" value={start || localDateTime(lease.earliest_start)} onChange={(event) => setStart(event.target.value)} /></label>}
                 <label className="grid gap-1">{copy.reviewReason}<Input value={reason} onChange={(event) => setReason(event.target.value)} /></label>
               </div>
@@ -162,7 +162,7 @@ function LeaseCard({ lease, copy, review, onChanged }: {
           )}
           {action === "extension" && !lease.stale && lease.actions.includes("extensions") && (
             <form onSubmit={extend} className="grid gap-2 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
-              <label className="grid gap-1">{copy.total}<Input type="number" min={lease.duration_minutes + 1} max={10080} value={minutes} required onChange={(event) => setMinutes(event.target.value)} /></label>
+              <label className="grid gap-1">{copy.total}<Input type="number" min={lease.duration_minutes + 1} value={minutes} required onChange={(event) => setMinutes(event.target.value)} /></label>
               <label className="grid gap-1">{copy.approvalReason}<Input value={reason} onChange={(event) => setReason(event.target.value)} required={Number(minutes) > 120 || lease.gpu_count > 1} /></label>
               <Button type="submit" size="sm" disabled={busy}>{copy.extendRequest}</Button>
             </form>

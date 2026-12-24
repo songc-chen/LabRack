@@ -362,8 +362,10 @@ class AdminService:
             if kind == "priority"
             else policy.long_qos_max_walltime_minutes
         )
-        if not 1 <= minutes <= maximum:
-            raise AdminValidationError(f"Requested walltime must be between 1 and {maximum}m.")
+        if minutes < 1 or (maximum is not None and minutes > maximum):
+            if maximum is not None:
+                raise AdminValidationError(f"Requested walltime must be between 1 and {maximum}m.")
+            raise AdminValidationError("Requested walltime must be at least 1m.")
 
     def _approve_priority_or_walltime(
         self,

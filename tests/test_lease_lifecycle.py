@@ -195,16 +195,21 @@ def test_simultaneous_creates_and_independent_nodes(case, gpu_count):
 
 
 def test_limit_and_missing_evidence_cannot_open_the_slot(case):
-    for terms in ({"duration_minutes": 10081}, {"cpu_only": True, "gpu_count": 0, "duration_minutes": 1441}):
+    for terms in ({"duration_minutes": 0}, {"cpu_only": True, "gpu_count": 0, "duration_minutes": 1441}):
         assert case.call("create", status=422, reason="Long", **terms)["error_code"] == "LIMIT_EXCEEDED"
-    review = case.call("create", duration_minutes=10080, reason="Full week", status=202)
+    review = case.call("create", duration_minutes=20160, reason="14-day project lease", status=202)
     queued = case.decide(review, status=202)
+    assert queued["duration_minutes"] == 20160
+    active = case.grant(queued)
+    ext_req = case.call("extensions", active, total_minutes=43200, reason="Extend to 30 days", status=202)
+    extended = case.decide(ext_req, reason="Approved 30d")
+    assert extended["duration_minutes"] == 43200
     case.slurm.set_node_unreachable("node-1")
-    assert case.call("get", queued)["stale"]
-    case.call("release", queued, status=503)
+    assert case.call("get", extended)["stale"]
+    case.call("release", extended, status=503)
     case.slurm.set_node_unreachable("node-1", False)
     assert case.call("create", status=409)["error_code"] == "LEASE_EXISTS"
-    assert case.call("get", queued)["job_id"] == queued["job_id"]
+    assert case.call("get", extended)["job_id"] == queued["job_id"]
 
 
 def test_lost_receipt_recovery_and_recycled_job_id(case, monkeypatch):
