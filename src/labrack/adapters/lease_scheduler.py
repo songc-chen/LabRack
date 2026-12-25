@@ -28,9 +28,7 @@ class LeaseCommand(BaseModel):
 
     def checked(self, config: HelperConfig, node_id: str) -> dict:
         node = config.get_node(node_id)
-        if node is None or node_id != self.node_id or not any(
-            user.aliases.get(node_id) == self.local_username for user in config.users
-        ):
+        if node is None or node_id != self.node_id:
             raise AdapterError("Unknown lease node or owner")
         if self.tag != f"labrack:lease:{self.lease_id}":
             raise AdapterError("Invalid lease identity")

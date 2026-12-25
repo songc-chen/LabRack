@@ -75,6 +75,15 @@ class AuthTokenRecord:
 
 
 @dataclass(frozen=True)
+class ManagedUserRecord:
+    user_id: str
+    display_name: str
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
 class JobTemplateRecord:
     template_id: str
     owner_user_id: str
@@ -466,6 +475,23 @@ CREATE TABLE IF NOT EXISTS fairshare_accumulators (
     user_id TEXT PRIMARY KEY,
     decayed_gpu_minutes REAL NOT NULL,
     last_updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS managed_users (
+    user_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS managed_user_aliases (
+    user_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    local_username TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, node_id),
+    UNIQUE (node_id, local_username)
 );
 
 CREATE TABLE IF NOT EXISTS fairshare_recorded_slices (
@@ -954,6 +980,24 @@ class OperationalStore:
                     (when, token_id),
                 )
             return cur.rowcount > 0
+
+    def revoke_all_user_auth_tokens(
+        self,
+        user_id: str,
+        *,
+        revoked_at: Optional[datetime] = None,
+    ) -> int:
+        when = _to_iso(revoked_at or self._clock())
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE auth_tokens
+                SET revoked_at = ?
+                WHERE user_id = ? AND revoked_at IS NULL
+                """,
+                (when, user_id),
+            )
+            return int(cur.rowcount or 0)
 
     # ------------------------------------------------------------------
     # 4. Job templates (owner-private Re-run history)
@@ -2685,3 +2729,112 @@ class OperationalStore:
                 (_to_iso(cutoff),),
             )
             return int(cur.rowcount or 0)
+
+    # ------------------------------------------------------------------
+    # 13. Dynamically managed user allowlist overlay
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_managed_user(row: sqlite3.Row) -> ManagedUserRecord:
+        return ManagedUserRecord(
+            user_id=row["user_id"],
+            display_name=row["display_name"],
+            enabled=bool(row["enabled"]),
+            created_at=_from_iso_req(row["created_at"]),
+            updated_at=_from_iso_req(row["updated_at"]),
+        )
+
+    def list_managed_users(self) -> List[tuple[ManagedUserRecord, Dict[str, str]]]:
+        with self._lock:
+            user_rows = self._conn.execute(
+                "SELECT * FROM managed_users ORDER BY user_id ASC"
+            ).fetchall()
+            alias_rows = self._conn.execute(
+                "SELECT user_id, node_id, local_username FROM managed_user_aliases ORDER BY node_id ASC"
+            ).fetchall()
+        aliases_by_user: Dict[str, Dict[str, str]] = {}
+        for row in alias_rows:
+            aliases_by_user.setdefault(row["user_id"], {})[row["node_id"]] = row[
+                "local_username"
+            ]
+        return [
+            (self._row_to_managed_user(row), dict(aliases_by_user.get(row["user_id"], {})))
+            for row in user_rows
+        ]
+
+    def get_managed_user(
+        self, user_id: str
+    ) -> Optional[tuple[ManagedUserRecord, Dict[str, str]]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM managed_users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            alias_rows = self._conn.execute(
+                "SELECT node_id, local_username FROM managed_user_aliases WHERE user_id = ? ORDER BY node_id ASC",
+                (user_id,),
+            ).fetchall()
+        aliases = {r["node_id"]: r["local_username"] for r in alias_rows}
+        return self._row_to_managed_user(row), aliases
+
+    def upsert_managed_user_alias(
+        self,
+        *,
+        user_id: str,
+        display_name: str,
+        node_id: str,
+        local_username: str,
+        now: Optional[datetime] = None,
+    ) -> tuple[ManagedUserRecord, Dict[str, str]]:
+        ts = _to_iso(now or self._clock())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO managed_users (user_id, display_name, enabled, created_at, updated_at)
+                VALUES (?, ?, 1, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    enabled = 1,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, display_name, ts, ts),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO managed_user_aliases (user_id, node_id, local_username, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, node_id) DO UPDATE SET
+                    local_username = excluded.local_username
+                """,
+                (user_id, node_id, local_username, ts),
+            )
+        result = self.get_managed_user(user_id)
+        assert result is not None
+        return result
+
+    def set_managed_user_enabled(
+        self,
+        user_id: str,
+        *,
+        enabled: bool,
+        now: Optional[datetime] = None,
+    ) -> Optional[ManagedUserRecord]:
+        ts = _to_iso(now or self._clock())
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE managed_users
+                SET enabled = ?, updated_at = ?
+                WHERE user_id = ?
+                """,
+                (1 if enabled else 0, ts, user_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM managed_users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        return self._row_to_managed_user(row) if row is not None else None

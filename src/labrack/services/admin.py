@@ -8,16 +8,21 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional
 
-from labrack.adapters.ports import AdapterError, NodeUnreachableError, SlurmAdapter
+from labrack.adapters.ports import (
+    AdapterError,
+    NodeUnreachableError,
+    SlurmAdapter,
+    SlurmCommandError,
+)
 from labrack.config import HelperConfig, NodeConfig
-from labrack.identity import IdentityResolver
+from labrack.identity import DirectoryUserEntry, IdentityResolver
 from labrack.models import (
     PublicJobView,
     RawMaintenanceWindow,
     RawSlurmJob,
     RawSlurmNode,
 )
-from labrack.node_agent import MAINT_RESERVATION_NAME_RE
+from labrack.node_agent import MAINT_RESERVATION_NAME_RE, validate_username
 from labrack.schemas.admin import (
     AdminDecisionRequest,
     AdminDrainPreview,
@@ -27,6 +32,11 @@ from labrack.schemas.admin import (
     AdminMaintenanceResponse,
     AdminMaintenanceWindowView,
     AdminRequestView,
+    AdminUserDisableResponse,
+    AdminUserListResponse,
+    AdminUserProvisionRequest,
+    AdminUserProvisionResponse,
+    AdminUserView,
     AuditLogEntryView,
     AuditLogResponse,
     EmergencyTerminateResponse,
@@ -42,6 +52,7 @@ logger = logging.getLogger(__name__)
 
 _ALLOCATED_STATES = {"running", "starting", "suspended", "completing"}
 _TERMINAL_STATES = {"completed", "cancelled", "timeout", "failed"}
+_CANONICAL_USER_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 
 
 def _utc_now() -> datetime:
@@ -898,6 +909,175 @@ class AdminService:
             for r in rows
         ]
         return AuditLogResponse(entries=entries, total=len(entries))
+
+    # ------------------------------------------------------------------
+    # Online User Onboarding & Directory Management
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _to_user_view(entry: DirectoryUserEntry) -> AdminUserView:
+        return AdminUserView(
+            user_id=entry.user_id,
+            display_name=entry.display_name,
+            aliases=dict(entry.aliases),
+            is_admin=entry.is_admin,
+            source=entry.source,
+            enabled=entry.enabled,
+        )
+
+    def list_users(self, admin_user_id: str) -> AdminUserListResponse:
+        self._require_admin(admin_user_id)
+        entries = self._identity.list_directory()
+        views = [self._to_user_view(entry) for entry in entries]
+        return AdminUserListResponse(users=views, total=len(views))
+
+    def provision_user(
+        self, admin_user_id: str, payload: AdminUserProvisionRequest
+    ) -> AdminUserProvisionResponse:
+        self._require_admin(admin_user_id)
+        node = self._require_node(payload.node_id.strip())
+
+        raw_user_id = payload.user_id
+        if "\x00" in raw_user_id or any(
+            ord(ch) < 32 or ord(ch) == 127 for ch in raw_user_id
+        ):
+            raise AdminUnprocessableError("user_id must not contain control characters.")
+        user_id = raw_user_id.strip()
+        if not user_id or user_id.startswith("local:") or user_id == "root":
+            raise AdminUnprocessableError(
+                f"Invalid or disallowed canonical user_id: {payload.user_id!r}"
+            )
+        if not _CANONICAL_USER_ID_RE.match(user_id):
+            raise AdminUnprocessableError(
+                f"Invalid canonical user_id format: {payload.user_id!r}"
+            )
+
+        raw_local = (
+            payload.local_username.strip()
+            if payload.local_username and payload.local_username.strip()
+            else user_id
+        )
+        try:
+            local_username = validate_username(raw_local)
+        except ValueError as exc:
+            raise AdminUnprocessableError(str(exc)) from exc
+
+        existing_entry = self._identity.get_directory_entry(user_id)
+        if payload.display_name is not None and payload.display_name.strip():
+            raw_dn = payload.display_name
+            if "\x00" in raw_dn or "\n" in raw_dn or "\r" in raw_dn or any(
+                ord(ch) < 32 or ord(ch) == 127 for ch in raw_dn
+            ):
+                raise AdminUnprocessableError(
+                    "display_name must be a single line without control characters."
+                )
+            display_name = raw_dn.strip()
+        elif existing_entry is not None:
+            display_name = existing_entry.display_name
+        else:
+            display_name = user_id
+
+        existing_owner = self._identity.find_alias_owner(node.node_id, local_username)
+        if existing_owner is not None and existing_owner != user_id:
+            raise AdminConflictError(
+                f"Local account '{local_username}' on '{node.node_id}' is already mapped to user '{existing_owner}'."
+            )
+
+        cfg_user = self._identity.get_config_user(user_id)
+        if (
+            cfg_user is not None
+            and node.node_id in cfg_user.aliases
+            and cfg_user.aliases[node.node_id] != local_username
+        ):
+            raise AdminConflictError(
+                f"User '{user_id}' already has a static fleet.yaml alias on '{node.node_id}' "
+                f"('{cfg_user.aliases[node.node_id]}')."
+            )
+
+        try:
+            self._slurm.provision_user(node.node_id, local_username)
+        except NodeUnreachableError as exc:
+            raise AdminUnavailableError(str(exc)) from exc
+        except SlurmCommandError as exc:
+            raise AdminValidationError(str(exc)) from exc
+        except AdapterError as exc:
+            raise AdminValidationError(str(exc)) from exc
+
+        now = self._clock()
+        self._store.upsert_managed_user_alias(
+            user_id=user_id,
+            display_name=display_name,
+            node_id=node.node_id,
+            local_username=local_username,
+            now=now,
+        )
+        self._identity.reload_managed_users()
+
+        updated_entry = self._identity.get_directory_entry(user_id)
+        assert updated_entry is not None
+
+        audit_id = f"aud_{secrets.token_hex(8)}"
+        self._store.append_audit_log(
+            audit_id=audit_id,
+            actor_user_id=admin_user_id,
+            action="admin_user_provision",
+            node_id=node.node_id,
+            target_id=user_id,
+            reason=f"Provisioned local user '{local_username}' on {node.node_id}",
+            details={
+                "local_username": local_username,
+                "display_name": updated_entry.display_name,
+                "source": updated_entry.source,
+            },
+            created_at=now,
+        )
+        return AdminUserProvisionResponse(
+            user=self._to_user_view(updated_entry),
+            node_id=node.node_id,
+            local_username=local_username,
+            audit_id=audit_id,
+            onboarding_commands=[
+                "lab auth web",
+                f"lab auth token --label {node.node_id} --save",
+            ],
+        )
+
+    def disable_user(
+        self, admin_user_id: str, target_user_id: str
+    ) -> AdminUserDisableResponse:
+        self._require_admin(admin_user_id)
+        cleaned_id = target_user_id.strip()
+        if self._identity.get_config_user(cleaned_id) is not None:
+            raise AdminConflictError(
+                f"User '{cleaned_id}' is defined in fleet.yaml and cannot be disabled via API."
+            )
+        if self._store.get_managed_user(cleaned_id) is None:
+            raise AdminNotFoundError(f"Managed user '{cleaned_id}' not found.")
+
+        now = self._clock()
+        self._store.set_managed_user_enabled(cleaned_id, enabled=False, now=now)
+        revoked = self._store.revoke_all_user_auth_tokens(cleaned_id, revoked_at=now)
+        self._identity.reload_managed_users()
+
+        updated_entry = self._identity.get_directory_entry(cleaned_id)
+        assert updated_entry is not None
+
+        audit_id = f"aud_{secrets.token_hex(8)}"
+        self._store.append_audit_log(
+            audit_id=audit_id,
+            actor_user_id=admin_user_id,
+            action="admin_user_disable",
+            node_id=None,
+            target_id=cleaned_id,
+            reason="Administrator disabled managed user and revoked active tokens",
+            details={"revoked_tokens": revoked},
+            created_at=now,
+        )
+        return AdminUserDisableResponse(
+            user=self._to_user_view(updated_entry),
+            revoked_tokens=revoked,
+            audit_id=audit_id,
+        )
 
     # ------------------------------------------------------------------
     # Internal Helpers

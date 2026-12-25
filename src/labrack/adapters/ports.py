@@ -165,6 +165,9 @@ class SlurmAdapter(Protocol):
     def validate_path(self, node_id: str, local_username: str, path: str) -> bool:
         """Verify that a target directory or script path exists on the workstation."""
 
+    def provision_user(self, node_id: str, local_username: str) -> None:
+        """Provision a local non-root Linux user into Slurm Account=lab (QOS=dev,normal)."""
+
 
 class TelemetryAdapter(Protocol):
     """Narrow interface wrapping per-node read-only pynvml/cgroup telemetry."""

@@ -1222,6 +1222,62 @@ def build_parser(
         "--markdown", action="store_true", help="Emit Markdown table output"
     )
 
+    admin_user = admin_sub.add_parser(
+        "user",
+        parents=[common],
+        help="Manage allowlisted lab users and per-node Slurm onboarding",
+    )
+    admin_user_sub = admin_user.add_subparsers(dest="admin_user_cmd")
+
+    admin_user_list = admin_user_sub.add_parser(
+        "list",
+        parents=[common],
+        help="List all configured and dynamically onboarded users",
+    )
+    admin_user_list.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    admin_user_add = admin_user_sub.add_parser(
+        "add",
+        parents=[common],
+        help="Provision a local Linux user into Slurm and map them on the Hub",
+    )
+    admin_user_add.add_argument(
+        "user_id",
+        help="Canonical LabRack user_id (e.g. dave)",
+    )
+    admin_user_add.add_argument(
+        "--node",
+        dest="node_id",
+        required=True,
+        help="Target workstation node_id (e.g. node-1)",
+    )
+    admin_user_add.add_argument(
+        "--local-user",
+        dest="local_username",
+        default=None,
+        help="Local Linux username on the target workstation (default: same as user_id)",
+    )
+    admin_user_add.add_argument(
+        "--display-name",
+        dest="display_name",
+        default=None,
+        help="Human display name (default: existing display name or user_id)",
+    )
+    admin_user_add.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    admin_user_disable = admin_user_sub.add_parser(
+        "disable",
+        parents=[common],
+        help="Disable a dynamically managed user and revoke active sessions/tokens",
+    )
+    admin_user_disable.add_argument(
+        "user_id",
+        help="Canonical LabRack user_id to disable",
+    )
+    admin_user_disable.add_argument(
+        "--json", action="store_true", help="Emit JSON output"
+    )
+
     register_coord_commands(subparsers)
 
     # Optional extension registrars
@@ -1253,7 +1309,10 @@ def _handle_admin(
     out: TextIO,
     err: TextIO,
 ) -> int:
-    if getattr(args, "admin_cmd", None) != "audit":
+    admin_cmd = getattr(args, "admin_cmd", None)
+    if admin_cmd == "user":
+        return _handle_admin_user(args, client, out, err)
+    if admin_cmd != "audit":
         err.write("Error: unknown admin subcommand.\n")
         return 2
 
@@ -1287,6 +1346,85 @@ def _handle_admin(
         return 0
     _render_admin_usage_summary(data, as_markdown=as_markdown, out=out)
     return 0
+
+
+def _handle_admin_user(
+    args: argparse.Namespace,
+    client: LabApiClient,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    sub = getattr(args, "admin_user_cmd", None)
+    as_json = bool(getattr(args, "json", False))
+
+    if sub == "list":
+        data = client.list_admin_users()
+        if as_json:
+            out.write(json.dumps(data, indent=2) + "\n")
+            return 0
+        users = data.get("users") or []
+        if not users:
+            out.write("No users configured.\n")
+            return 0
+        header = f"{'USER_ID':<16} {'DISPLAY_NAME':<18} {'SOURCE':<9} {'ROLE':<8} {'STATUS':<9} ALIASES"
+        out.write(header + "\n")
+        out.write("-" * len(header) + "\n")
+        for u in users:
+            aliases = u.get("aliases") or {}
+            alias_str = (
+                ", ".join(f"{k}={v}" for k, v in sorted(aliases.items()))
+                if aliases
+                else "—"
+            )
+            role = "admin" if u.get("is_admin") else "member"
+            status = "active" if u.get("enabled", True) else "disabled"
+            out.write(
+                f"{str(u.get('user_id', '')):<16} {str(u.get('display_name', '')):<18} "
+                f"{str(u.get('source', 'config')):<9} {role:<8} {status:<9} {alias_str}\n"
+            )
+        return 0
+
+    if sub == "add":
+        data = client.provision_admin_user(
+            user_id=str(args.user_id),
+            node_id=str(args.node_id),
+            local_username=getattr(args, "local_username", None),
+            display_name=getattr(args, "display_name", None),
+        )
+        if as_json:
+            out.write(json.dumps(data, indent=2) + "\n")
+            return 0
+        user = data.get("user") or {}
+        aliases = user.get("aliases") or {}
+        alias_str = ", ".join(f"{k}={v}" for k, v in sorted(aliases.items()))
+        out.write(
+            f"Provisioned {user.get('user_id')} ({user.get('display_name')}) "
+            f"on {data.get('node_id')} as local user '{data.get('local_username')}'.\n"
+        )
+        out.write(f"  Aliases: {alias_str}\n")
+        out.write(f"  Audit:   {data.get('audit_id')}\n")
+        cmds = data.get("onboarding_commands") or []
+        if cmds:
+            out.write("  Newcomer activation commands (run on workstation):\n")
+            for cmd in cmds:
+                out.write(f"    {cmd}\n")
+        return 0
+
+    if sub == "disable":
+        data = client.disable_admin_user(str(args.user_id))
+        if as_json:
+            out.write(json.dumps(data, indent=2) + "\n")
+            return 0
+        user = data.get("user") or {}
+        out.write(
+            f"Disabled managed user {user.get('user_id')} "
+            f"(revoked {int(data.get('revoked_tokens', 0))} active token(s), "
+            f"audit={data.get('audit_id')}).\n"
+        )
+        return 0
+
+    err.write("Error: specify 'lab admin user list', 'add', or 'disable'.\n")
+    return 2
 
 
 def _render_admin_usage_summary(
@@ -1538,6 +1676,14 @@ def main(
 
     if args.command_name == "admin" and not getattr(args, "admin_cmd", None):
         parser.parse_args(["admin", "--help"])
+        return 0
+
+    if (
+        args.command_name == "admin"
+        and getattr(args, "admin_cmd", None) == "user"
+        and not getattr(args, "admin_user_cmd", None)
+    ):
+        parser.parse_args(["admin", "user", "--help"])
         return 0
 
     url_override = getattr(args, "url", None)

@@ -94,6 +94,9 @@ class FakeSlurmAdapter:
             else {}
         )
         self.submitted_requests: List[RawJobSubmission] = []
+        self.provisioned_users: Set[Tuple[str, str]] = set()
+        self.missing_os_users: Set[Tuple[str, str]] = set()
+        self.provision_failures: Dict[Tuple[str, str], Tuple[int, str]] = {}
 
     # ---- Test & simulation helpers ----
 
@@ -749,4 +752,30 @@ class FakeSlurmAdapter:
                 return False
             return True
         return False
+
+    def provision_user(self, node_id: str, local_username: str) -> None:
+        from labrack.adapters.ports import SlurmCommandError
+        from labrack.node_agent import validate_username
+
+        self._ensure_reachable(node_id)
+        try:
+            cleaned_user = validate_username(local_username)
+        except ValueError as exc:
+            raise AdapterError(str(exc)) from exc
+        if (node_id, cleaned_user) in self.missing_os_users:
+            raise AdapterError(
+                f"Local user '{cleaned_user}' does not exist on {node_id}"
+            )
+        if (node_id, cleaned_user) in self.provision_failures:
+            rc, stderr = self.provision_failures[(node_id, cleaned_user)]
+            raise SlurmCommandError(
+                "sacctmgr provision user",
+                rc,
+                stderr,
+                detail=(
+                    f"sacctmgr provision user failed on {node_id} (exit {rc}): "
+                    f"{stderr.strip() or f'exit {rc}'}"
+                ),
+            )
+        self.provisioned_users.add((node_id, cleaned_user))
 

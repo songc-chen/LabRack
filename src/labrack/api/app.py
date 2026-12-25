@@ -110,8 +110,8 @@ def create_app(
             allow_headers=["*"],
         )
 
-    identity = IdentityResolver(config.users)
     resolved_store = store or OperationalStore(config.storage.sqlite_path, clock=clock)
+    identity = IdentityResolver(config.users, store=resolved_store)
     resolved_verifier = identity_verifier or FakeIdentityVerifierAdapter(
         store=resolved_store, clock=clock
     )
@@ -196,7 +196,9 @@ def create_app(
         fairshare_service=resolved_fairshare,
         store=resolved_store,
     )
-    resolved_leases = LeaseService(config, resolved_store, slurm, clock)
+    resolved_leases = LeaseService(
+        config, resolved_store, slurm, clock, identity=identity
+    )
     resolved_wechat_transport = wechat_transport or HttpILinkClawBotTransport()
     resolved_wechat = wechat_clawbot_service or WeChatClawBotService(
         config=config,

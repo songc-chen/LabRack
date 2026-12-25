@@ -162,6 +162,41 @@ export interface AuditLogResponse {
   total: number;
 }
 
+export interface AdminUserView {
+  user_id: string;
+  display_name: string;
+  aliases: Record<string, string>;
+  is_admin: boolean;
+  source: "config" | "managed";
+  enabled: boolean;
+}
+
+export interface AdminUserListResponse {
+  users: AdminUserView[];
+  total: number;
+}
+
+export interface AdminUserProvisionPayload {
+  user_id: string;
+  node_id: string;
+  local_username?: string | null;
+  display_name?: string | null;
+}
+
+export interface AdminUserProvisionResponse {
+  user: AdminUserView;
+  node_id: string;
+  local_username: string;
+  audit_id: string;
+  onboarding_commands: string[];
+}
+
+export interface AdminUserDisableResponse {
+  user: AdminUserView;
+  revoked_tokens: number;
+  audit_id: string;
+}
+
 async function requestAdminJson<T>(
   path: string,
   init: RequestInit = {},
@@ -329,5 +364,31 @@ export function fetchAdminUsageUserDetail(
   return requestAdminJson<AdminUsageUserDetailResponse>(
     `${API_BASE}/admin/usage/${encodeURIComponent(userId)}?${params.toString()}`,
     { signal },
+  );
+}
+
+export function fetchAdminUsers(
+  signal?: AbortSignal,
+): Promise<AdminUserListResponse> {
+  return requestAdminJson<AdminUserListResponse>(`${API_BASE}/admin/users`, {
+    signal,
+  });
+}
+
+export function provisionAdminUser(
+  payload: AdminUserProvisionPayload,
+): Promise<AdminUserProvisionResponse> {
+  return requestAdminJson<AdminUserProvisionResponse>(`${API_BASE}/admin/users`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function disableAdminUser(
+  userId: string,
+): Promise<AdminUserDisableResponse> {
+  return requestAdminJson<AdminUserDisableResponse>(
+    `${API_BASE}/admin/users/${encodeURIComponent(userId)}/disable`,
+    { method: "POST" },
   );
 }

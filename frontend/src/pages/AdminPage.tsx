@@ -25,6 +25,7 @@ import {
   drainNode,
   emergencyTerminateJob,
   fetchAdminInbox,
+  fetchAdminUsers,
   fetchAuditLog,
   resumeNode,
   type AdminDrainPreview,
@@ -32,9 +33,11 @@ import {
   type AdminMaintenanceCreateRequest,
   type AdminMaintenanceWindowView,
   type AdminRequestView,
+  type AdminUserView,
   type AuditLogEntryView,
   type LeaseReviewHistory,
 } from "@/api/adminClient";
+import { AdminUsersCard } from "@/components/AdminUsersCard";
 import {
   CancelMaintenanceDialog,
   formatMaintenanceRange,
@@ -292,6 +295,7 @@ export function AdminPage({
   const generation = useRef(0);
   const [drainPreviews, setDrainPreviews] = useState<AdminDrainPreview[]>([]);
   const [auditEntries, setAuditEntries] = useState<AuditLogEntryView[]>([]);
+  const [adminUsers, setAdminUsers] = useState<AdminUserView[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -336,15 +340,17 @@ export function AdminPage({
       setLoading(true);
       setError(null);
       try {
-        const [inboxRes, auditRes] = await Promise.all([
+        const [inboxRes, auditRes, usersRes] = await Promise.all([
           fetchAdminInbox(signal),
           fetchAuditLog(100, signal),
+          fetchAdminUsers(signal),
         ]);
         if (signal?.aborted || version !== generation.current) return;
         setRequests(inboxRes.requests);
         setInbox(inboxRes);
         setDrainPreviews(inboxRes.drain_previews);
         setAuditEntries(auditRes.entries);
+        setAdminUsers(usersRes.users);
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
         setError(
@@ -362,6 +368,7 @@ export function AdminPage({
       setRequests([]);
       setDrainPreviews([]);
       setAuditEntries([]);
+      setAdminUsers([]);
       setInbox(null);
       return;
     }
@@ -1343,6 +1350,17 @@ export function AdminPage({
             )}
           </div>
         </div>
+
+        {/* Users & Online Onboarding */}
+        <AdminUsersCard
+          users={adminUsers}
+          nodes={drainPreviews}
+          language={lang}
+          onUsersChanged={() => {
+            void loadWorkspace();
+            onChanged?.();
+          }}
+        />
       </section>
 
       {/* Schedule Maintenance (MAINT) Modal */}

@@ -225,6 +225,38 @@ def build_scontrol_delete_maintenance_argv(
     ]
 
 
+def build_sacctmgr_provision_user_argvs(
+    sacctmgr_bin: str,
+    *,
+    local_username: str,
+) -> Tuple[List[str], List[str]]:
+    """Build strictly hardcoded ``sacctmgr`` add+modify argvs for standard lab users.
+
+    Never grants ``priority``, ``long``, or ``AdminLevel=Operator``.
+    """
+    user = validate_username(local_username)
+    add_argv = [
+        sacctmgr_bin,
+        "-i",
+        "add",
+        "user",
+        user,
+        "Account=lab",
+        "DefaultAccount=lab",
+    ]
+    modify_argv = [
+        sacctmgr_bin,
+        "-i",
+        "modify",
+        "user",
+        user,
+        "set",
+        "QOS=dev,normal",
+        "DefaultQOS=normal",
+    ]
+    return add_argv, modify_argv
+
+
 def build_sacct_usage_argv(
     sacct_bin: str,
     *,
@@ -721,6 +753,10 @@ class MaintenanceCreateAgentRequest(BaseModel):
 
 class MaintenanceDeleteAgentRequest(BaseModel):
     reservation_name: str
+
+
+class ProvisionUserAgentRequest(BaseModel):
+    local_username: str
 
 
 def create_node_agent_app(
@@ -1277,6 +1313,33 @@ def create_node_agent_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return run_argv(argv)
+
+    @app.post(
+        "/slurm/provision-user",
+        response_model=CommandResultResponse,
+        dependencies=[Depends(require_agent_bearer)],
+    )
+    def slurm_provision_user(
+        req: ProvisionUserAgentRequest,
+    ) -> CommandResultResponse:
+        user = ensure_nonroot_sudo_user(req.local_username)
+        add_argv, modify_argv = build_sacctmgr_provision_user_argvs(
+            bin_path("sacctmgr"),
+            local_username=user,
+        )
+        add_res = run_argv(add_argv)
+        if add_res.returncode != 0:
+            return add_res
+        modify_res = run_argv(modify_argv)
+        if modify_res.returncode != 0:
+            return modify_res
+        stdout_parts = [p for p in (add_res.stdout.strip(), modify_res.stdout.strip()) if p]
+        stderr_parts = [p for p in (add_res.stderr.strip(), modify_res.stderr.strip()) if p]
+        return CommandResultResponse(
+            returncode=0,
+            stdout="\n".join(stdout_parts),
+            stderr="\n".join(stderr_parts),
+        )
 
     return app
 

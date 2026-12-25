@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from labrack.adapters.lease import SchedulerFailure, submission_rejected
 from labrack.adapters.ports import AdapterError
+from labrack.identity import IdentityResolver
 from labrack.services.partition_defaults import (
     fetch_node_partition_defaults,
     is_gpu_shared_ram_mode,
@@ -74,8 +75,9 @@ class Rejected(Exception):
 
 
 class LeaseService:
-    def __init__(self, config, store, slurm, clock):
+    def __init__(self, config, store, slurm, clock, *, identity=None):
         self.config, self.store, self.slurm, self.clock = config, store, slurm, clock
+        self._identity = identity or IdentityResolver(config.users, store=store)
         self.db = store._conn
         self._wechat_push_hook = None
         with store._lock, self.db:
@@ -284,7 +286,7 @@ class LeaseService:
                     jupyter_url=None)
 
     def _mapping(self, owner, node):
-        return next((u.aliases.get(node) for u in self.config.users if u.user_id == owner), None)
+        return self._identity.local_username_for(owner, node)
 
     def _limits(self, r, duration):
         n = self.config.get_node(r["node_id"])
@@ -408,13 +410,12 @@ class LeaseService:
 
     def _events(self, old, r, body):
         if r["review_id"] and r["review_id"] != old.get("review_id"):
-            for user in self.config.users:
-                if user.is_admin:
-                    self._event(r, "review_requested", dict(
-                        review_id=r["review_id"], review_kind=r["review_kind"], owner_id=r["owner_id"],
-                        requested=_terms(r), reason=r.get("review_reason", r["reason"]),
-                        actions=["decisions"],
-                    ), user.user_id)
+            for user in self._identity.list_admins():
+                self._event(r, "review_requested", dict(
+                    review_id=r["review_id"], review_kind=r["review_kind"], owner_id=r["owner_id"],
+                    requested=_terms(r), reason=r.get("review_reason", r["reason"]),
+                    actions=["decisions"],
+                ), user.user_id)
         if body.get("decision"):
             self._event(r, "decided", dict(review_id=old["review_id"], decision=body["decision"],
                         reason=body.get("reason"), effective=_terms(r)))
@@ -560,7 +561,7 @@ class LeaseService:
             self._flush()
 
     def _execute(self, actor, admin, op, lid, body, key, channel):
-        user = next((u for u in self.config.users if u.user_id == actor), None)
+        user = self._identity.get_user(actor)
         if not user:
             return _error(403, "NOT_OWNER")
         if op == "create" and channel in {"web", "agent"} and not self.config.policy.allow_web_submit:

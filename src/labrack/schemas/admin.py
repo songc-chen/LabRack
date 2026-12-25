@@ -200,3 +200,48 @@ class AuditLogResponse(BaseModel):
 
     entries: List[AuditLogEntryView] = Field(default_factory=list)
     total: int = 0
+
+
+class AdminUserView(BaseModel):
+    """Merged allowlist user entry returned to administrators."""
+
+    user_id: str
+    display_name: str
+    aliases: Dict[str, str] = Field(default_factory=dict)
+    is_admin: bool = False
+    source: Literal["config", "managed"]
+    enabled: bool = True
+
+
+class AdminUserListResponse(BaseModel):
+    """Allowlist directory listing for administrators."""
+
+    users: List[AdminUserView] = Field(default_factory=list)
+    total: int = 0
+
+
+class AdminUserProvisionRequest(BaseModel):
+    """Request to provision a local Linux user into Slurm and map them on the Hub."""
+
+    user_id: str = Field(min_length=1, max_length=64)
+    node_id: str = Field(min_length=1, max_length=64)
+    local_username: Optional[str] = Field(default=None, max_length=64)
+    display_name: Optional[str] = Field(default=None, max_length=120)
+
+
+class AdminUserProvisionResponse(BaseModel):
+    """Audited result of online user onboarding or cross-node alias mapping."""
+
+    user: AdminUserView
+    node_id: str
+    local_username: str
+    audit_id: str
+    onboarding_commands: List[str] = Field(default_factory=list)
+
+
+class AdminUserDisableResponse(BaseModel):
+    """Audited result of disabling a dynamically managed user."""
+
+    user: AdminUserView
+    revoked_tokens: int
+    audit_id: str

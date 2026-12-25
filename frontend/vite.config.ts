@@ -12,6 +12,9 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    watch: {
+      usePolling: true,
+    },
     proxy: {
       "/api": {
         target: process.env.VITE_API_TARGET || "http://127.0.0.1:8000",

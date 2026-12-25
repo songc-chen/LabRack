@@ -14,6 +14,10 @@ from labrack.schemas.admin import (
     AdminMaintenanceDeleteResponse,
     AdminMaintenanceResponse,
     AdminRequestView,
+    AdminUserDisableResponse,
+    AdminUserListResponse,
+    AdminUserProvisionRequest,
+    AdminUserProvisionResponse,
     AuditLogResponse,
     EmergencyTerminateRequest,
     EmergencyTerminateResponse,
@@ -391,3 +395,65 @@ def get_admin_usage_user_detail(
         )
     except AdminUsageNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/admin/users", response_model=AdminUserListResponse)
+def list_admin_users(
+    auth: AuthContext = Depends(require_admin),
+    admin_service: AdminService = Depends(get_admin_service),
+) -> AdminUserListResponse:
+    """List merged allowlist users (static fleet.yaml + Hub SQLite managed overlay)."""
+    try:
+        return admin_service.list_users(auth.user.user_id)
+    except (
+        AdminValidationError,
+        AdminForbiddenError,
+        AdminNotFoundError,
+        AdminConflictError,
+        AdminUnavailableError,
+    ) as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+
+@router.post("/admin/users", response_model=AdminUserProvisionResponse)
+def provision_admin_user(
+    payload: AdminUserProvisionRequest,
+    auth: AuthContext = Depends(require_admin),
+    admin_service: AdminService = Depends(get_admin_service),
+) -> AdminUserProvisionResponse:
+    """Provision a local Linux user into Slurm on a workstation and map them on the Hub."""
+    try:
+        return admin_service.provision_user(auth.user.user_id, payload)
+    except (
+        AdminValidationError,
+        AdminForbiddenError,
+        AdminNotFoundError,
+        AdminConflictError,
+        AdminUnavailableError,
+    ) as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+
+@router.post(
+    "/admin/users/{user_id}/disable",
+    response_model=AdminUserDisableResponse,
+)
+def disable_admin_user(
+    user_id: str,
+    auth: AuthContext = Depends(require_admin),
+    admin_service: AdminService = Depends(get_admin_service),
+) -> AdminUserDisableResponse:
+    """Disable a dynamically managed user and revoke all active sessions/tokens."""
+    try:
+        return admin_service.disable_user(auth.user.user_id, user_id)
+    except (
+        AdminValidationError,
+        AdminForbiddenError,
+        AdminNotFoundError,
+        AdminConflictError,
+        AdminUnavailableError,
+    ) as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover

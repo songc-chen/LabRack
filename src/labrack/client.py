@@ -558,6 +558,30 @@ class LabApiClient:
             params={"days": int(days), "workload": workload},
         )
 
+    def list_admin_users(self) -> Dict[str, Any]:
+        return self.request("GET", "/api/v1/admin/users")
+
+    def provision_admin_user(
+        self,
+        *,
+        user_id: str,
+        node_id: str,
+        local_username: Optional[str] = None,
+        display_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "user_id": user_id,
+            "node_id": node_id,
+        }
+        if local_username:
+            payload["local_username"] = local_username
+        if display_name:
+            payload["display_name"] = display_name
+        return self.request("POST", "/api/v1/admin/users", json=payload)
+
+    def disable_admin_user(self, user_id: str) -> Dict[str, Any]:
+        return self.request("POST", f"/api/v1/admin/users/{user_id}/disable")
+
     # ---- Queue coordination & Unified Swap Handover endpoints ----
 
     def preview_swap_handover(self, swap_id: str) -> Dict[str, Any]:

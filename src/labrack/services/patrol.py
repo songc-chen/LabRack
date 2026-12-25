@@ -261,7 +261,7 @@ class PatrolService:
         for gpu_idx in range(node_cfg.gpu_count):
             gpu = gpu_samples.get(gpu_idx)
             if gpu is None or not gpu.unmanaged_pids:
-                for user in self._config.users:
+                for user in self._identity.list_users():
                     self._store.delete_patrol_state(
                         f"externally_occupied:{node_id}:gpu-{gpu_idx}:{user.user_id}"
                     )

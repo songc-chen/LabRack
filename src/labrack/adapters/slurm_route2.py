@@ -41,6 +41,7 @@ from labrack.models import (
 from labrack.node_agent import (
     ALLOWED_QOS,
     build_sacct_usage_argv,
+    build_sacctmgr_provision_user_argvs,
     build_scontrol_create_maintenance_argv,
     build_scontrol_delete_maintenance_argv,
     build_scontrol_list_reservations_argv,
@@ -2248,6 +2249,52 @@ class Route2SlurmAdapter:
             raise AdapterError(
                 f"scontrol resume failed on {node_id}: {stderr.strip() or f'exit {rc}'}"
             )
+
+    def provision_user(self, node_id: str, local_username: str) -> None:
+        node_cfg = self._require_node(node_id)
+        try:
+            cleaned_user = validate_username(local_username)
+        except ValueError as exc:
+            raise AdapterError(str(exc)) from exc
+
+        if node_cfg.agent_url:
+            data = self._post_agent(
+                node_cfg,
+                "/slurm/provision-user",
+                {"local_username": cleaned_user},
+            )
+            rc = int(data.get("returncode", 0))
+            stderr = str(data.get("stderr", ""))
+            if rc != 0:
+                raise SlurmCommandError(
+                    "sacctmgr provision user",
+                    rc,
+                    stderr,
+                    detail=(
+                        f"sacctmgr provision user failed on {node_id} (exit {rc}): "
+                        f"{stderr.strip() or f'exit {rc}'}"
+                    ),
+                )
+            return
+
+        add_argv, modify_argv = build_sacctmgr_provision_user_argvs(
+            self._bin_cmd(node_cfg, "sacctmgr"),
+            local_username=cleaned_user,
+        )
+        for argv in (add_argv, modify_argv):
+            proc = self._run_local(node_cfg, argv)
+            rc = int(proc.returncode)
+            stderr = proc.stderr or ""
+            if rc != 0:
+                raise SlurmCommandError(
+                    "sacctmgr provision user",
+                    rc,
+                    stderr,
+                    detail=(
+                        f"sacctmgr provision user failed on {node_id} (exit {rc}): "
+                        f"{stderr.strip() or f'exit {rc}'}"
+                    ),
+                )
 
     def list_maintenance_windows(self, node_id: str) -> List[RawMaintenanceWindow]:
         node_cfg = self._require_node(node_id)
