@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import shlex
 import sys
 from datetime import datetime, timedelta, timezone
@@ -20,12 +21,79 @@ from labrack.lease_readiness import ready_port
 
 _NAME = "labrack-interactive"
 _TAG = "labrack:interactive"
+_TERMINAL_SLURM_STATES = {
+    "COMPLETED", "CANCELLED", "FAILED", "TIMEOUT", "OUT_OF_MEMORY",
+    "NODE_FAIL", "DEADLINE", "BOOT_FAIL", "PREEMPTED",
+}
+_EXACT_SLURM_REFUSALS = {
+    "Requested node configuration is not available",
+    "Invalid qos specification",
+    "Invalid account or account/partition combination specified",
+    "Invalid partition name specified",
+    "Job violates accounting/QOS policy (QOSMaxSubmitJobPerUserLimit)",
+    "Job violates accounting/QOS policy (QOSMaxWallDurationPerJobLimit)",
+}
+_LABRACK_REFUSAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"^\[LabRack\] You already have an active or pending interactive allocation "
+            r"\(Job (?P<job_id>[0-9]+), QOS (?P<qos>dev|priority)\)\. "
+            r"Release it or rejoin with `lab dev`\.$"
+        ),
+        "conflict",
+    ),
+    (
+        re.compile(
+            r"^\[LabRack\] You already have an active or pending (?P<lease_class>dev|priority) "
+            r"interactive allocation \(Job (?P<job_id>[0-9]+), QOS (?P<qos>dev|priority)\)\. "
+            r"Release it or rejoin with `lab dev`\.$"
+        ),
+        "conflict",
+    ),
+    (
+        re.compile(
+            r"^\[LabRack\] Your priority interactive allocation "
+            r"\(Job (?P<job_id>[0-9]+), QOS (?P<qos>priority)\) is already running\. "
+            r"Reconnect with `lab dev` or release it before starting a new dev allocation\.$"
+        ),
+        "priority_running",
+    ),
+    (
+        re.compile(
+            r"^\[LabRack\] Another interactive allocation request is already in flight for your account\. "
+            r"Check `squeue --me` or `lab dev` before retrying\.$"
+        ),
+        "in_flight",
+    ),
+    (
+        re.compile(
+            r"^\[LabRack\] Self-service interactive allocations are limited to <= 1 GPU and <= 2h\. "
+            r'Use `lab dev --gpus [0-9]+ --time [^`]+ --reason "<why>"` to request admin approval\.$'
+        ),
+        "bounds",
+    ),
+    (
+        re.compile(
+            r"^\[LabRack\] Interactive allocations must use QOS 'dev' \(not '[^']+'\)\. "
+            r'Use `lab dev --gpus <N> --time <T> --reason "<why>"` for longer or multi-GPU leases\.$'
+        ),
+        "qos",
+    ),
+    (
+        re.compile(
+            r"^\[LabRack\] GPU jobs on '[^']+' use shared host RAM; "
+            r"remove --mem, --mem-per-cpu, and --mem-per-gpu \(including --mem=0\)\.$"
+        ),
+        "shared_ram",
+    ),
+)
 
 
 @dataclass(frozen=True)
 class Allocation:
     job_id: str
     state: str
+    qos: str = "dev"
 
 
 def _run(argv: list[str]) -> str:
@@ -79,30 +147,38 @@ class LeaseAllocator:
         self._run = run
         self._lock = lock
 
-    def discover(self) -> Allocation | None:
+    def discover_all(self) -> list[Allocation]:
         output = self._run([
             "squeue", "--local", "--me", "--noheader", "--states=all",
-            f"--name={_NAME}", "--format=%i|%T|%k",
+            f"--name={_NAME}", "--format=%i|%T|%k|%q",
         ])
-        found = None
+        found: list[Allocation] = []
         for line in output.splitlines():
-            fields = line.split("|", 2)
-            if len(fields) != 3:
+            if not line.strip():
+                continue
+            fields = line.split("|", 3)
+            if len(fields) == 3:
+                job_id, state, comment = fields
+                qos = "dev"
+            elif len(fields) == 4:
+                job_id, state, comment, qos = fields
+            else:
                 raise AdapterError("Incomplete Slurm allocation response")
-            job_id, state, comment = fields
-            if comment != _TAG:
+            if comment != _TAG and not comment.startswith("labrack:lease:"):
                 continue
-            if state in {
-                "COMPLETED", "CANCELLED", "FAILED", "TIMEOUT", "OUT_OF_MEMORY",
-                "NODE_FAIL", "DEADLINE", "BOOT_FAIL", "PREEMPTED",
-            }:
+            state_tok = state.split()[0] if state else ""
+            if state_tok in _TERMINAL_SLURM_STATES:
                 continue
-            if not job_id.isascii() or not job_id.isdecimal() or not state:
+            if not job_id.isascii() or not job_id.isdecimal() or not state_tok:
                 raise AdapterError("Invalid Slurm allocation response")
-            if found is not None:
-                raise AdapterError("Multiple interactive allocations require reconciliation")
-            found = Allocation(job_id, state)
+            found.append(Allocation(job_id, state_tok, qos or "dev"))
         return found
+
+    def discover(self) -> Allocation | None:
+        found = self.discover_all()
+        if len(found) > 1:
+            raise AdapterError("Multiple interactive allocations require reconciliation")
+        return found[0] if found else None
 
     def create(self, *, gpus: int, minutes: int) -> str:
         """Submit only self-service work. Return the receipt, even before grant."""
@@ -112,8 +188,15 @@ class LeaseAllocator:
         ):
             raise AdapterError("Expected a self-service lease of 0–1 GPU and 1–120 minutes")
         with self._lock():
-            if self.discover() is not None:
-                raise AdapterError("An interactive allocation already exists")
+            existing = self.discover_all()
+            for alloc in existing:
+                if alloc.qos != "priority":
+                    raise AdapterError("A dev interactive allocation already exists")
+                if alloc.state == "RUNNING":
+                    raise AdapterError(
+                        f"Priority interactive allocation {alloc.job_id} is already running; "
+                        "reconnect or release it before starting a new dev allocation"
+                    )
             receipt = self._run([
                 "sbatch", "--parsable", f"--job-name={_NAME}", f"--comment={_TAG}",
                 "--qos=dev", "--gpus=1" if gpus else "--partition=cpu",
@@ -126,10 +209,10 @@ class LeaseAllocator:
 
     def release(self, job_id: str) -> None:
         with self._lock():
-            current = self.discover()
-            if current is None or current.job_id != job_id:
+            matches = [alloc for alloc in self.discover_all() if alloc.job_id == job_id]
+            if len(matches) != 1:
                 raise AdapterError("No matching interactive allocation")
-            self._run(["scancel", current.job_id])
+            self._run(["scancel", matches[0].job_id])
 
 
 class SchedulerFailure(AdapterError):
@@ -144,20 +227,99 @@ class SchedulerFailure(AdapterError):
         self.status = status
 
 
+def _strip_command_error_prefix(command: str, line: str) -> tuple[str, str] | None:
+    if command == "labrack-allocate":
+        prefix = "labrack-allocate: error: "
+        return ("labrack-allocate", line[len(prefix):]) if line.startswith(prefix) else None
+    if command == "sbatch":
+        for prefix in ("sbatch: error: Batch job submission failed: ", "sbatch: error: "):
+            if line.startswith(prefix):
+                return ("sbatch", line[len(prefix):])
+    return None
+
+
+def _is_trailing_unspecified(family: str, line: str) -> bool:
+    if family == "labrack-allocate":
+        return line == "labrack-allocate: error: Unspecified error"
+    if family == "sbatch":
+        return line == "sbatch: error: Batch job submission failed: Unspecified error"
+    return False
+
+
+def _match_labrack_refusal(message: str) -> dict | None:
+    for pattern, kind in _LABRACK_REFUSAL_PATTERNS:
+        match = pattern.match(message)
+        if not match:
+            continue
+        groups = match.groupdict()
+        conflict_job_id = groups.get("job_id")
+        conflict_qos = groups.get("qos")
+        conflict_class = groups.get("lease_class") or conflict_qos
+        if kind == "priority_running":
+            next_step = (
+                f"Reconnect to running priority allocation Job {conflict_job_id} with `lab dev` "
+                "or release it before submitting a new dev lease."
+            )
+        elif kind == "conflict":
+            next_step = (
+                f"Reconnect to existing {conflict_qos} allocation Job {conflict_job_id} with `lab dev` "
+                "or release it, then submit a fresh eligible request."
+            )
+        elif kind == "in_flight":
+            next_step = "Check `squeue --me` or `lab dev`, then submit a fresh request once settled."
+        else:
+            next_step = "Adjust the request terms and submit a fresh eligible request."
+        return {
+            "kind": kind,
+            "reason": message,
+            "conflict_job_id": conflict_job_id,
+            "conflict_qos": conflict_qos,
+            "conflict_class": conflict_class,
+            "next_step": next_step,
+        }
+    return None
+
+
+def parse_submission_refusal(failure: SchedulerFailure) -> dict | None:
+    """Parse complete, proven controller/Slurm submission refusals with command provenance.
+
+    Returns structured refusal metadata only when the exit code, command, and complete
+    diagnostic format prove Slurm rejected the submission without creating a job.
+    Bare generic errors (e.g. standalone 'Unspecified error'), timeouts, partial lines,
+    and unrecognized messages always return None so the submission remains protected.
+    """
+    if failure.command not in {"sbatch", "labrack-allocate"} or failure.exit_code != 1:
+        return None
+    lines = [line.strip() for line in (failure.raw_stderr or "").splitlines() if line.strip()]
+    if not lines or len(lines) > 2:
+        return None
+
+    stripped = _strip_command_error_prefix(failure.command, lines[0])
+    if stripped is None:
+        return None
+    family, first = stripped
+
+    if len(lines) == 1:
+        if first in _EXACT_SLURM_REFUSALS:
+            return {
+                "kind": "slurm_policy",
+                "reason": first,
+                "conflict_job_id": None,
+                "conflict_qos": None,
+                "conflict_class": None,
+                "next_step": "Review the policy error and submit a fresh eligible request.",
+            }
+        return _match_labrack_refusal(first)
+
+    # Two-line format: complete recognized [LabRack] controller refusal + trailing generic error.
+    if not _is_trailing_unspecified(family, lines[1]):
+        return None
+    return _match_labrack_refusal(first)
+
+
 def submission_rejected(failure: SchedulerFailure) -> bool:
     """Only explicit scheduler refusals establish that no job was accepted."""
-    raw = (failure.raw_stderr or "").strip()
-    reason = raw.removeprefix("sbatch: error: Batch job submission failed: ").removeprefix(
-        "labrack-allocate: error: "
-    )
-    return failure.command in {"sbatch", "labrack-allocate"} and failure.exit_code == 1 and reason in {
-        "Requested node configuration is not available",
-        "Invalid qos specification",
-        "Invalid account or account/partition combination specified",
-        "Invalid partition name specified",
-        "Job violates accounting/QOS policy (QOSMaxSubmitJobPerUserLimit)",
-        "Job violates accounting/QOS policy (QOSMaxWallDurationPerJobLimit)",
-    }
+    return parse_submission_refusal(failure) is not None
 
 
 def cancel_not_sent() -> SchedulerFailure:
@@ -198,12 +360,18 @@ def _snapshot(record, line):
         record["job_id"] != jid or _utc(submitted) != _utc(record["submitted_at"])
     ):
         raise AdapterError("Allocation identity changed")
+    state_token = state.split()[0]
+    duration_minutes = (
+        record.get("duration_minutes", 0)
+        if limit in {"UNLIMITED", "Partition_Limit", "NOT_SET", ""}
+        else _minutes(limit)
+    )
     return {
         "node_id": record["node_id"], "lease_id": record["lease_id"], "tag": tag,
         "job_id": jid, "local_username": user, "submitted_at": _utc(submitted),
-        "state": state.split()[0], "wait_reason": reason,
-        "started_at": _utc(started) if state == "RUNNING" else None,
-        "duration_minutes": _minutes(limit),
+        "state": state_token, "wait_reason": reason,
+        "started_at": _utc(started) if state_token == "RUNNING" else None,
+        "duration_minutes": duration_minutes,
     }
 
 
@@ -221,14 +389,56 @@ def _observe(record):
         ])
         for line in rows.splitlines():
             obs = _snapshot(record, line)
-            if obs and obs["state"] in {
-                "COMPLETED", "CANCELLED", "FAILED", "TIMEOUT", "OUT_OF_MEMORY",
-                "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED",
-            }:
+            if obs and obs["state"] in _TERMINAL_SLURM_STATES:
                 matches.append(obs)
     if len(matches) > 1:
         raise AdapterError("Ambiguous allocation binding")
     return matches[0] if matches else None
+
+
+def _reconcile(record) -> list[dict]:
+    """Query both live queue and Slurm accounting by owner, job name, and exact lease tag."""
+    by_job_id: dict[str, dict] = {}
+    queue_rows = _run([
+        "squeue", "--local", "--noheader", "--states=all", f"--name={_NAME}",
+        f"--user={record['local_username']}", "--format=%i|%u|%j|%V|%T|%S|%l|%r|%k",
+    ])
+    for line in queue_rows.splitlines():
+        if not line.strip():
+            continue
+        obs = _snapshot(record, line)
+        if obs:
+            by_job_id[obs["job_id"]] = obs
+
+    if record.get("job_id"):
+        sacct_cmd = [
+            "sacct", "-X", "-n", "-P", "-j", record["job_id"], "-o",
+            "JobIDRaw,User,JobName,Submit,State,Start,Timelimit,Reason,Comment",
+        ]
+    else:
+        now_utc = datetime.now(timezone.utc)
+        anchor_raw = record.get("created_at") or record.get("earliest_start")
+        try:
+            anchor = (
+                min(now_utc, datetime.fromisoformat(anchor_raw).astimezone(timezone.utc))
+                if anchor_raw else now_utc
+            )
+        except ValueError:
+            anchor = now_utc
+        start_day = (anchor - timedelta(days=1)).strftime("%Y-%m-%d")
+        sacct_cmd = [
+            "sacct", "-X", "-n", "-P", "-u", record["local_username"],
+            "-S", start_day, "-o",
+            "JobIDRaw,User,JobName,Submit,State,Start,Timelimit,Reason,Comment",
+        ]
+    acct_rows = _run(sacct_cmd)
+    for line in acct_rows.splitlines():
+        if not line.strip():
+            continue
+        obs = _snapshot(record, line)
+        if obs and obs["job_id"] not in by_job_id:
+            by_job_id[obs["job_id"]] = obs
+    return list(by_job_id.values())
 
 
 def _allocate_binary() -> str:
@@ -301,22 +511,26 @@ def _submit(record):
                 raise
             obs = _observe(bound)
         if obs and obs["state"] == "RUNNING" and record.get("jupyter"):
-            _ensure_jupyter_step(account, obs["lease_id"], obs["job_id"])
+            lease_class = "priority" if priority else "dev"
+            _ensure_jupyter_step(account, obs["lease_id"], obs["job_id"], lease_class)
         return obs
     except SchedulerFailure as exc:
         # Submission already succeeded. Do not mark the slot free on promotion failure.
         raise AdapterError("Accepted job requires reconciliation") from exc
 
 
-def _launch_jupyter_step(account, lease_id: str, job_id: str) -> None:
+def _launch_jupyter_step(account, lease_id: str, job_id: str, lease_class: str = "dev") -> None:
     """Launch a detached overlapping Slurm step to run the lease's Jupyter server."""
+    argv = [
+        "sudo", "-n", "-H", "-u", account.pw_name,
+        "srun", f"--jobid={job_id}", "--overlap", "--nodes=1", "--ntasks=1",
+        "--immediate=5", sys.executable, "-m", "labrack.session_runtime",
+        "--lease-id", lease_id,
+    ]
+    if lease_class == "priority":
+        argv.extend(["--lease-class", "priority"])
     subprocess.Popen(
-        [
-            "sudo", "-n", "-H", "-u", account.pw_name,
-            "srun", f"--jobid={job_id}", "--overlap", "--nodes=1", "--ntasks=1",
-            "--immediate=5", sys.executable, "-m", "labrack.session_runtime",
-            "--lease-id", lease_id,
-        ],
+        argv,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -324,12 +538,12 @@ def _launch_jupyter_step(account, lease_id: str, job_id: str) -> None:
     )
 
 
-def _ensure_jupyter_step(account, lease_id: str, job_id: str) -> None:
+def _ensure_jupyter_step(account, lease_id: str, job_id: str, lease_class: str = "dev") -> None:
     """Idempotently start Jupyter inside a running allocation if not already ready."""
     try:
         if ready_port(account.pw_uid, lease_id, job_id) is not None:
             return
-        _launch_jupyter_step(account, lease_id, job_id)
+        _launch_jupyter_step(account, lease_id, job_id, lease_class)
     except (AdapterError, OSError, KeyError, ImportError):
         pass  # Optional Jupyter launch cannot invalidate scheduler evidence.
 
@@ -354,6 +568,9 @@ def local_action(action: str, record: dict, minutes: int | None = None):
         if action == "contested":
             # Both partitions share host CPU and memory. Unknown demand requires review.
             return bool(_run(["squeue", "--local", "-h", "-t", "PENDING", "-o", "%i"]).strip())
+        if action == "reconcile":
+            matches = _reconcile(record)
+            return [_with_readiness(record, obs) for obs in matches]
         try:
             obs = _observe(record)
         except SchedulerFailure:

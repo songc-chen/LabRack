@@ -324,6 +324,7 @@ export interface Dictionary {
   extensionUnavailable: string;
   extensionChanged: string;
   extensionPending: (value: string, total: string) => string;
+  extensionApplied: (value: string, target: string) => string;
   drawerWalltimeError: string;
   actionCancel: string;
   actionReleaseEarly: string;
@@ -992,6 +993,7 @@ const en: Dictionary = {
   extensionUnavailable: "This job is already at its time limit cap.",
   extensionChanged: "The time limit changed. Review the updated preview and submit again.",
   extensionPending: (value, total) => `+${value} requested (total ${total}). The current limit applies until approval.`,
+  extensionApplied: (value, target) => `+${value} applied (new limit: ${target}).`,
   drawerWalltimeError: "Enter a whole number of at least 1 minute.",
   actionCancel: "Cancel Job",
   actionReleaseEarly: "Release Early",
@@ -1712,6 +1714,7 @@ const zh: Dictionary = {
   extensionUnavailable: "已达到时长上限，无法继续延期。",
   extensionChanged: "任务时限已变化，请核对最新预览后重新提交。",
   extensionPending: (value, total) => `已申请延长 ${value}，获批后总时长为 ${total}。审批通过前仍按原时限运行。`,
+  extensionApplied: (value, target) => `已延长 ${value}（新时限：${target}）。`,
   drawerWalltimeError: "请输入大于等于 1 的整数分钟数。",
   actionCancel: "取消任务",
   actionReleaseEarly: "提前释放",

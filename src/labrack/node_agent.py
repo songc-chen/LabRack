@@ -759,6 +759,27 @@ class ProvisionUserAgentRequest(BaseModel):
     local_username: str
 
 
+def detect_interactive_coexistence(
+    node_cfg: NodeConfig,
+    *,
+    lua_path: Path = Path("/etc/slurm/job_submit.lua"),
+) -> bool:
+    """Report whether this node's controller enforces the interactive coexistence policy.
+
+    Fails closed (False) unless explicitly enabled in node config or the installed
+    job_submit.lua carries the ``coexist-v1`` policy marker.
+    """
+    if node_cfg.interactive_coexistence is not None:
+        return bool(node_cfg.interactive_coexistence)
+    try:
+        if lua_path.is_file():
+            content = lua_path.read_text(encoding="utf-8", errors="ignore")
+            return "coexist-v1" in content
+    except OSError:
+        return False
+    return False
+
+
 def create_node_agent_app(
     *,
     config: HelperConfig,
@@ -861,7 +882,7 @@ def create_node_agent_app(
     def slurm_lease(action: str, request: LeaseActionRequest) -> dict:
         from labrack.adapters.lease import SchedulerFailure, local_action
 
-        if action not in {"submit", "observe", "activity", "cancel", "update", "contested"}:
+        if action not in {"submit", "observe", "reconcile", "activity", "cancel", "update", "contested"}:
             raise HTTPException(status_code=404, detail="Unknown lease action")
         if (action == "update") != (request.minutes is not None):
             raise HTTPException(status_code=422, detail="Invalid lease update")
@@ -877,6 +898,14 @@ def create_node_agent_app(
         except AdapterError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    @app.get("/slurm/lease/capabilities", dependencies=[Depends(require_agent_bearer)])
+    def slurm_lease_capabilities() -> Dict[str, Any]:
+        return {
+            "node_id": node_id,
+            "interactive_coexistence": detect_interactive_coexistence(node_cfg),
+            "reconcile": True,
+        }
+
     @app.post("/ops/{action}", dependencies=[Depends(require_agent_bearer)])
     def node_operations(action: str, payload: dict) -> dict:
         from labrack.services.ops import handle_node_operation
@@ -887,8 +916,12 @@ def create_node_agent_app(
             raise HTTPException(503, "Node operation rejected or unavailable") from None
 
     @app.get("/health")
-    def health() -> Dict[str, str]:
-        return {"status": "ok", "node_id": node_id}
+    def health() -> Dict[str, Any]:
+        return {
+            "status": "ok",
+            "node_id": node_id,
+            "interactive_coexistence": detect_interactive_coexistence(node_cfg),
+        }
 
     @app.get(
         "/telemetry",

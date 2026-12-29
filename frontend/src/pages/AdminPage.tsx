@@ -440,7 +440,16 @@ export function AdminPage({
     [inbox],
   );
 
-  const totalPendingCount = pendingLeaseCount + pendingRequests.length;
+  const stalledLeaseCount = useMemo(
+    () =>
+      (inbox?.stalled_leases ?? []).filter(
+        (lease) => lease.state === "submitting" && lease.stale,
+      ).length,
+    [inbox],
+  );
+
+  const totalPendingCount =
+    pendingLeaseCount + stalledLeaseCount + pendingRequests.length;
 
   const unifiedHistory = useMemo<UnifiedHistoryItem[]>(() => {
     const items: UnifiedHistoryItem[] = [];
@@ -770,6 +779,18 @@ export function AdminPage({
               </p>
             ) : (
               <div className="flex max-h-[420px] flex-col gap-3 overflow-y-auto pr-0.5">
+                {stalledLeaseCount > 0 && (
+                  <LeasePanel
+                    dict={resolvedDict}
+                    stalled
+                    reviews={inbox?.stalled_leases}
+                    onChanged={() => {
+                      void loadWorkspace();
+                      onChanged?.();
+                    }}
+                  />
+                )}
+
                 {pendingLeaseCount > 0 && (
                   <LeasePanel
                     dict={resolvedDict}

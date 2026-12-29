@@ -1,42 +1,63 @@
-import { useId, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import { ChevronDown } from "lucide-react";
 import { AdminApiError, submitPriorityRequest } from "@/api/adminClient";
+import { formatJobError, JobsApiError } from "@/api/jobsClient";
+import { extendLease, generateIdempotencyKey, type LeaseView } from "@/api/leaseClient";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { Dictionary } from "@/i18n/dictionary";
 import type { NodeStatusView, PublicJobView } from "@/types/api";
 import {
-  durationInUnit, exactDuration, extensionPreview, extraTimeAvailable, MAX_SLURM_MINUTES,
+  durationInUnit, exactDuration, extensionPreview, extraTimeAvailable,
+  leaseExtensionPreview, leaseExtraTimeAvailable, MAX_SLURM_MINUTES,
   parseExtraTime, type DurationUnit,
 } from "@/utils/extension";
+import { formatShortDateTime } from "@/utils/format";
 
-interface Props {
-  job: PublicJobView;
-  node: NodeStatusView;
+interface SharedProps {
+  baseMinutes: number;
+  availableMinutes: number;
+  baselineKey: string | number;
+  noLimit?: boolean;
+  previewFor: (extra: number) => { timed: boolean; before: string; after: string };
   dict: Dictionary;
+  onSubmit: (extraMinutes: number, note: string) => Promise<string>;
   onCancel: () => void;
   onSubmitted: (message: string) => void;
   onRefresh?: () => void;
+  isConflictError: (err: unknown) => boolean;
+  formatError: (err: unknown) => string;
 }
 
-export function ExtensionForm({ job, node, dict, onCancel, onSubmitted, onRefresh }: Props) {
+function IncrementalExtensionForm({
+  baseMinutes,
+  availableMinutes,
+  baselineKey,
+  noLimit = false,
+  previewFor,
+  dict,
+  onSubmit,
+  onCancel,
+  onSubmitted,
+  onRefresh,
+  isConflictError,
+  formatError,
+}: SharedProps) {
   const id = useId();
-  const available = extraTimeAvailable(job, node);
-  const [unit, setUnit] = useState<DurationUnit>(available < 60 ? "m" : "h");
-  const [value, setValue] = useState(available < 60 ? String(available) : "1");
+  const [unit, setUnit] = useState<DurationUnit>(availableMinutes > 0 && availableMinutes < 60 ? "m" : "h");
+  const [value, setValue] = useState(availableMinutes > 0 && availableMinutes < 60 ? String(availableMinutes) : "1");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const base = job.walltime_limit_minutes;
-  const [initialBase] = useState(base);
+  const [initialBaseline] = useState(baselineKey);
   const explicit = /[a-z天小时分钟半]/i.test(value.normalize("NFKC"));
   const extra = parseExtraTime(value, unit);
   const format = (m: number) => exactDuration(m, dict.locale);
-  const invalid = job.walltime_limit_is_finite === false ? dict.extensionNoLimit
-    : available === 0 ? dict.extensionUnavailable
-    : !extra || extra + base > MAX_SLURM_MINUTES ? dict.extensionInvalid
-    : extra > available ? dict.extensionMax(format(available)) : "";
-  const preview = extra && !invalid ? extensionPreview(job, extra, dict.locale) : null;
+  const invalid = noLimit ? dict.extensionNoLimit
+    : availableMinutes === 0 ? dict.extensionUnavailable
+    : !extra || extra + baseMinutes > MAX_SLURM_MINUTES ? dict.extensionInvalid
+    : extra > availableMinutes ? dict.extensionMax(format(availableMinutes)) : "";
+  const preview = extra && !invalid ? previewFor(extra) : null;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -45,24 +66,24 @@ export function ExtensionForm({ job, node, dict, onCancel, onSubmitted, onRefres
     setBusy(true);
     setError("");
     try {
-      const result = await submitPriorityRequest({
-        node_id: node.node_id, job_id: job.job_id, requested_qos: null,
-        expected_walltime_minutes: base, additional_minutes: extra, reason: note.trim(),
-      });
+      const message = await onSubmit(extra, note.trim());
       if (form.isConnected) {
-        onSubmitted(dict.extensionPending(format(extra), format(result.requested_walltime_minutes ?? base + extra)));
+        onSubmitted(message);
       } else {
         onRefresh?.();
       }
     } catch (err) {
-      if (err instanceof AdminApiError && err.status === 409) {
+      if (!form.isConnected) return;
+      if (isConflictError(err)) {
         setError(dict.extensionChanged);
         onRefresh?.();
       } else {
-        setError(err instanceof Error ? err.message : dict.extensionInvalid);
+        setError(formatError(err));
       }
     } finally {
-      setBusy(false);
+      if (form.isConnected) {
+        setBusy(false);
+      }
     }
   }
 
@@ -73,12 +94,12 @@ export function ExtensionForm({ job, node, dict, onCancel, onSubmitted, onRefres
           {dict.extensionTitle}
         </label>
         <div className="relative">
-          <Input id={id} className="pr-24 tabular-nums" autoComplete="off" disabled={busy || !available}
+          <Input id={id} className="pr-24 tabular-nums" autoComplete="off" disabled={busy || !availableMinutes}
             value={value} onFocus={(e) => e.target.select()} aria-invalid={!!invalid}
             aria-describedby={id + "-preview"} onChange={(e) => { setValue(e.target.value); setError(""); }} />
           <div className="absolute inset-y-0 right-0 flex items-center">
             <select className="h-full cursor-pointer appearance-none rounded-r-[8px] bg-transparent pr-8 pl-3 text-[13px] font-medium text-text-secondary focus-visible:ring-2 focus-visible:ring-ring"
-              aria-label={dict.extensionUnit} value={explicit ? "custom" : unit} disabled={busy || !available}
+              aria-label={dict.extensionUnit} value={explicit ? "custom" : unit} disabled={busy || !availableMinutes}
               onChange={(e) => {
                 const next = e.target.value as DurationUnit;
                 if (explicit) setValue(extra ? durationInUnit(extra, next) : "");
@@ -104,7 +125,7 @@ export function ExtensionForm({ job, node, dict, onCancel, onSubmitted, onRefres
         <Input value={note} disabled={busy} maxLength={500} placeholder={dict.extensionOptional}
           onChange={(e) => setNote(e.target.value)} />
       </label>
-      {(error || base !== initialBase) && (
+      {(error || baselineKey !== initialBaseline) && (
         <div role="alert" className="text-[12px] text-tone-red">{error || dict.extensionChanged}</div>
       )}
       <div className="flex flex-wrap gap-2">
@@ -116,5 +137,108 @@ export function ExtensionForm({ job, node, dict, onCancel, onSubmitted, onRefres
         </Button>
       </div>
     </form>
+  );
+}
+
+interface Props {
+  job: PublicJobView;
+  node: NodeStatusView;
+  dict: Dictionary;
+  onCancel: () => void;
+  onSubmitted: (message: string) => void;
+  onRefresh?: () => void;
+}
+
+export function ExtensionForm({ job, node, dict, onCancel, onSubmitted, onRefresh }: Props) {
+  const available = extraTimeAvailable(job, node);
+  const format = (m: number) => exactDuration(m, dict.locale);
+
+  return (
+    <IncrementalExtensionForm
+      baseMinutes={job.walltime_limit_minutes}
+      availableMinutes={available}
+      baselineKey={job.walltime_limit_minutes}
+      noLimit={job.walltime_limit_is_finite === false}
+      previewFor={(extra) => extensionPreview(job, extra, dict.locale)}
+      dict={dict}
+      onCancel={onCancel}
+      onSubmitted={onSubmitted}
+      onRefresh={onRefresh}
+      isConflictError={(err) => err instanceof AdminApiError && err.status === 409}
+      formatError={(err) => (err instanceof Error ? err.message : dict.extensionInvalid)}
+      onSubmit={async (extra, note) => {
+        const result = await submitPriorityRequest({
+          node_id: node.node_id,
+          job_id: job.job_id,
+          requested_qos: null,
+          expected_walltime_minutes: job.walltime_limit_minutes,
+          additional_minutes: extra,
+          reason: note,
+        });
+        return dict.extensionPending(
+          format(extra),
+          format(result.requested_walltime_minutes ?? job.walltime_limit_minutes + extra),
+        );
+      }}
+    />
+  );
+}
+
+interface LeaseExtensionProps {
+  lease: LeaseView;
+  node?: NodeStatusView | null;
+  dict: Dictionary;
+  onCancel: () => void;
+  onSubmitted: (message: string) => void;
+  onRefresh?: () => void;
+}
+
+export function LeaseExtensionForm({
+  lease,
+  node,
+  dict,
+  onCancel,
+  onSubmitted,
+  onRefresh,
+}: LeaseExtensionProps) {
+  const available = leaseExtraTimeAvailable(lease, node);
+  const format = (m: number) => exactDuration(m, dict.locale);
+  const attemptRef = useRef<{ signature: string; key: string } | null>(null);
+
+  return (
+    <IncrementalExtensionForm
+      baseMinutes={lease.duration_minutes}
+      availableMinutes={available}
+      baselineKey={`${lease.duration_minutes}:${lease.version}`}
+      previewFor={(extra) => leaseExtensionPreview(lease, extra, dict.locale)}
+      dict={dict}
+      onCancel={onCancel}
+      onSubmitted={onSubmitted}
+      onRefresh={onRefresh}
+      isConflictError={(err) => err instanceof JobsApiError && err.status === 409}
+      formatError={(err) => formatJobError(err, dict.extensionInvalid)}
+      onSubmit={async (extra, note) => {
+        const signature = `${lease.lease_id}:${lease.version}:${extra}:${note}`;
+        if (!attemptRef.current || attemptRef.current.signature !== signature) {
+          attemptRef.current = { signature, key: generateIdempotencyKey() };
+        }
+        const updated = await extendLease(lease, {
+          additional_minutes: extra,
+          reason: note,
+          idempotencyKey: attemptRef.current.key,
+        });
+        attemptRef.current = null;
+        if (updated.review_kind === "extension") {
+          return dict.extensionPending(
+            format(extra),
+            format(updated.total_minutes ?? lease.duration_minutes + extra),
+          );
+        }
+        const target = updated.ends_at
+          ? formatShortDateTime(updated.ends_at, dict.locale)
+          : format(updated.duration_minutes);
+        return dict.extensionApplied(format(extra), target);
+      }}
+    />
   );
 }

@@ -731,6 +731,23 @@ class WeChatClawBotService:
                     f"⏱ 交互租约时长已更新 · {id_tag}（{node_id}）→ {_format_minutes(total_mins)}",
                     "回「我」查看最新状态",
                 )
+            if event_type == "lease.failed":
+                conflict_job = str(data.get("conflict_job_id") or "").strip()
+                conflict_qos = str(data.get("conflict_qos") or "").strip()
+                next_step = str(data.get("next_step") or "").strip()
+                lines = [f"❌ 交互租约提交被拒绝（{node_id}）"]
+                if conflict_job:
+                    qos_part = f"（{conflict_qos}）" if conflict_qos else ""
+                    lines.append(f"冲突作业：#{conflict_job}{qos_part}")
+                if next_step:
+                    lines.append(f"建议：{next_step}")
+                return _with_signpost("\n".join(lines), "回「我」查看状态或重新提交")
+            if event_type == "lease.recovered":
+                reason = str(data.get("reason") or "").strip()
+                lines = [f"🔄 交互租约审批已重新打开（{node_id}）"]
+                if reason:
+                    lines.append(f"说明：{reason}")
+                return _with_signpost("\n".join(lines), "回「我」查看最新审批状态")
 
         if category == "walltime_warning":
             if node_id and job_id:

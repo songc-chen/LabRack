@@ -7,7 +7,10 @@ const { outputFiles } = buildSync({
   entryPoints: [fileURLToPath(new URL("../src/utils/extension.ts", import.meta.url))],
   bundle: true, format: "esm", platform: "node", write: false,
 });
-const { parseExtraTime, exactDuration, extensionPreview, extraTimeAvailable, durationInUnit } =
+const {
+  parseExtraTime, exactDuration, extensionPreview, extraTimeAvailable, durationInUnit,
+  leaseExtraTimeAvailable, leaseExtensionPreview,
+} =
   await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`);
 
 test("the unit selector and explicit durations produce whole extra minutes", () => {
@@ -46,4 +49,59 @@ test("only effective policy and partition caps limit the increase", () => {
   assert.equal(extraTimeAvailable({ ...job, walltime_limit_is_finite: false }, {}), 0);
   assert.equal(extraTimeAvailable(job, { long_qos_max_walltime_minutes: 10015 }), 15);
   assert.equal(extraTimeAvailable({ ...job, gpu_count: 0 }, { cpu_partition_max_walltime_minutes: 1440 }), 0);
+});
+
+test("interactive lease caps respect null policy limits and CPU partition ceilings", () => {
+  const gpuLease = { gpu_count: 1, duration_minutes: 10080 };
+  assert.equal(leaseExtraTimeAvailable(gpuLease, { priority_qos_max_walltime_minutes: null }), Infinity);
+  assert.equal(leaseExtraTimeAvailable(gpuLease, null), Infinity);
+  assert.equal(leaseExtraTimeAvailable(gpuLease, { priority_qos_max_walltime_minutes: 10140 }), 60);
+  assert.equal(leaseExtraTimeAvailable(gpuLease, { priority_qos_max_walltime_minutes: 10080 }), 0);
+
+  const cpuLease = { gpu_count: 0, duration_minutes: 1200 };
+  assert.equal(
+    leaseExtraTimeAvailable(cpuLease, {
+      priority_qos_max_walltime_minutes: null,
+      cpu_partition_max_walltime_minutes: 1440,
+    }),
+    240,
+  );
+  assert.equal(
+    leaseExtraTimeAvailable(
+      { gpu_count: 0, duration_minutes: 1440 },
+      { priority_qos_max_walltime_minutes: null, cpu_partition_max_walltime_minutes: 1440 },
+    ),
+    0,
+  );
+});
+
+test("interactive lease previews use ends_at/started_at when running and fall back to total duration", () => {
+  const start = new Date(2026, 11, 29, 10, 0);
+  const end = new Date(2026, 11, 29, 12, 0);
+  const running = {
+    state: "running",
+    duration_minutes: 120,
+    started_at: start.toISOString(),
+    ends_at: end.toISOString(),
+  };
+  const fromEnds = leaseExtensionPreview(running, 90, "zh");
+  assert.equal(fromEnds.timed, true);
+  assert.match(fromEnds.before, /12:00/);
+  assert.match(fromEnds.after, /13:30/);
+
+  const fromStartOnly = leaseExtensionPreview({ ...running, ends_at: null }, 60, "zh");
+  assert.equal(fromStartOnly.timed, true);
+  assert.match(fromStartOnly.before, /12:00/);
+  assert.match(fromStartOnly.after, /13:00/);
+
+  for (const fallback of [
+    { ...running, ends_at: null, started_at: null },
+    { ...running, state: "queued" },
+  ]) {
+    assert.deepEqual(leaseExtensionPreview(fallback, 90, "en"), {
+      timed: false,
+      before: "2h",
+      after: "3h 30m",
+    });
+  }
 });

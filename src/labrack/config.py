@@ -75,6 +75,7 @@ class NodeConfig(BaseModel):
     agent_token_env: Optional[str] = None
     peercred_socket_path: str = "/run/labrack/peercred.sock"
     slurm_bin_dir: Optional[str] = None
+    interactive_coexistence: Optional[bool] = None
 
     @model_validator(mode="after")
     def _validate_allocatable_bounds(self) -> "NodeConfig":

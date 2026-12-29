@@ -1,3 +1,4 @@
+import type { LeaseView } from "@/api/leaseClient";
 import type { NodeStatusView, PublicJobView } from "@/types/api";
 import { getDictionary } from "../i18n/dictionary";
 import { formatShortDateTime } from "./format";
@@ -38,6 +39,18 @@ export function extraTimeAvailable(job: PublicJobView, node: NodeStatusView): nu
   return Math.max(0, ceiling - job.walltime_limit_minutes);
 }
 
+export function leaseExtraTimeAvailable(
+  lease: Pick<LeaseView, "duration_minutes" | "gpu_count">,
+  node?: Partial<Pick<NodeStatusView, "priority_qos_max_walltime_minutes" | "cpu_partition_max_walltime_minutes">> | null,
+): number {
+  const policy = node?.priority_qos_max_walltime_minutes ?? Infinity;
+  const cpuCeiling = lease.gpu_count === 0
+    ? (node?.cpu_partition_max_walltime_minutes ?? Infinity)
+    : Infinity;
+  const ceiling = Math.min(policy, cpuCeiling);
+  return Math.max(0, ceiling - lease.duration_minutes);
+}
+
 export function exactDuration(minutes: number, locale: "en" | "zh") {
   const units = getDictionary(locale).durationSuffixes;
   if (minutes === 0) return "0" + units[2];
@@ -53,4 +66,58 @@ export function extensionPreview(job: PublicJobView, extra: number, locale: "en"
   const render = (m: number) => timed
     ? formatShortDateTime(deadline(m).toISOString(), locale) : exactDuration(m, locale);
   return { timed, before: render(current), after: render(current + extra) };
+}
+
+export function leaseExtensionPreview(
+  lease: Pick<LeaseView, "state" | "duration_minutes" | "ends_at" | "started_at">,
+  extra: number,
+  locale: "en" | "zh",
+) {
+  const current = lease.duration_minutes;
+  let currentEnd = NaN;
+  if (lease.state === "running") {
+    if (lease.ends_at) {
+      currentEnd = Date.parse(lease.ends_at);
+    }
+    if (!Number.isFinite(currentEnd) && lease.started_at) {
+      const start = Date.parse(lease.started_at);
+      if (Number.isFinite(start)) {
+        currentEnd = start + current * 60000;
+      }
+    }
+  }
+  const beforeDate = new Date(currentEnd);
+  const afterDate = new Date(currentEnd + extra * 60000);
+  const timed = Number.isFinite(beforeDate.valueOf()) && Number.isFinite(afterDate.valueOf());
+  if (timed) {
+    return {
+      timed: true,
+      before: formatShortDateTime(beforeDate.toISOString(), locale),
+      after: formatShortDateTime(afterDate.toISOString(), locale),
+    };
+  }
+  return {
+    timed: false,
+    before: exactDuration(current, locale),
+    after: exactDuration(current + extra, locale),
+  };
+}
+
+export function formatLeaseExtensionDelta(
+  durationMinutes: number | null | undefined,
+  totalMinutes: number | null | undefined,
+  requestedAdditionalMinutes: number | null | undefined,
+  locale: "en" | "zh",
+): string | null {
+  if (typeof totalMinutes !== "number" || totalMinutes <= 0) return null;
+  const cur = typeof durationMinutes === "number" && durationMinutes > 0 ? durationMinutes : null;
+  const delta = typeof requestedAdditionalMinutes === "number" && requestedAdditionalMinutes > 0
+    ? requestedAdditionalMinutes
+    : cur !== null && totalMinutes > cur
+      ? totalMinutes - cur
+      : null;
+  if (delta !== null) {
+    return `+${exactDuration(delta, locale)} → ${exactDuration(totalMinutes, locale)}`;
+  }
+  return exactDuration(totalMinutes, locale);
 }

@@ -41,10 +41,13 @@ def response_error(response: httpx.Response) -> LabApiError:
     if isinstance(body, dict):
         if isinstance(code := body.get("error_code"), str):
             detail = f"HTTP {status} {code}"
-            if status not in (401, 403) and isinstance(command := body.get("command"), str):
-                detail += f" ({command} exited {body.get('exit_code')})"
-                if isinstance(stderr := body.get("raw_stderr"), str) and stderr:
-                    detail += "\n" + stderr
+            if status not in (401, 403):
+                if isinstance(command := body.get("command"), str):
+                    detail += f" ({command} exited {body.get('exit_code')})"
+                    if isinstance(stderr := body.get("raw_stderr"), str) and stderr:
+                        detail += "\n" + stderr
+                elif isinstance(msg := body.get("message"), str) and msg:
+                    detail += f": {msg}"
         elif body.get("detail"):
             detail = str(body["detail"])
     elif response.text.strip():

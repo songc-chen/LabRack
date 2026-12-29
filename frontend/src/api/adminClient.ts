@@ -82,6 +82,7 @@ export interface LeaseReviewHistory {
 
 export interface AdminInboxResponse {
   lease_reviews: import("./leaseClient").LeaseView[];
+  stalled_leases?: import("./leaseClient").LeaseView[];
   lease_review_history: LeaseReviewHistory[];
   generated_at: string;
   requests: AdminRequestView[];

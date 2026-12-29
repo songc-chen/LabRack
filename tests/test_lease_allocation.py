@@ -41,9 +41,9 @@ class FakeSlurm:
             if self.offline:
                 raise AdapterError("Controller unavailable")
             assert {"--me", "--local", "--noheader", "--states=all"} <= set(flags)
-            assert opts["--format"] == "%i|%T|%k"
+            assert opts["--format"] == "%i|%T|%k|%q"
             return "".join(
-                f"{jid}|{j['state']}|{j['--comment']}\n"
+                f"{jid}|{j['state']}|{j['--comment']}|{j.get('--qos', 'dev')}\n"
                 for jid, j in self.jobs.items()
                 if j["owner"] == owner and j["--job-name"] == opts["--name"]
             )
@@ -129,7 +129,14 @@ def test_node_owner_batch_and_approved_lease_isolation():
     assert a.discover() is None
     jid = a.create(gpus=1, minutes=5)
     first.jobs[jid]["--qos"] = "priority"
-    with pytest.raises(AdapterError):
+    # While priority is PENDING, self-service dev is admitted alongside it.
+    dev_jid = a.create(gpus=0, minutes=10)
+    assert len(a.discover_all()) == 2
+    a.release(dev_jid)
+    assert a.discover().job_id == jid
+    # Once priority is RUNNING, a new self-service dev is refused.
+    first.grant(jid)
+    with pytest.raises(AdapterError, match="already running"):
         a.create(gpus=0, minutes=10)
     b = first.connect("b")
     other = b.create(gpus=1, minutes=10)
@@ -139,7 +146,7 @@ def test_node_owner_batch_and_approved_lease_isolation():
     a.release(jid)
     assert b.discover().job_id == other
     assert second.connect("a").discover().state == "PENDING"
-    assert first.jobs["100"]["state"] == first.jobs["101"]["state"] == "PENDING"
+    assert first.jobs[other]["state"] == "PENDING"
 
 
 def test_unknown_and_ambiguous_states_block_mutation():
@@ -153,7 +160,9 @@ def test_unknown_and_ambiguous_states_block_mutation():
     jid = client.create(gpus=1, minutes=1)
     slurm.jobs["101"] = slurm.jobs[jid].copy()
     with pytest.raises(AdapterError, match="Multiple"):
-        client.release(jid)
+        client.discover()
+    with pytest.raises(AdapterError, match="already exists"):
+        client.create(gpus=0, minutes=5)
     assert slurm.jobs[jid]["state"] == "PENDING"
 
 

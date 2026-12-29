@@ -101,6 +101,7 @@ class AdminInboxResponse(BaseModel):
     requests: List[AdminRequestView] = Field(default_factory=list)
     lease_review_history: list[dict] = Field(default_factory=list)
     lease_reviews: list[dict] = Field(default_factory=list)
+    stalled_leases: list[dict] = Field(default_factory=list)
     pending_count: int = 0
     drain_previews: List[AdminDrainPreview] = Field(default_factory=list)
 

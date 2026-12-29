@@ -153,8 +153,8 @@ def commands(restart, monkeypatch):
     case.slurm.close()
 
 
-TIMEOUT = "sbatch: error: Batch job submission failed: Socket timed out on send/recv operation\n"
-REJECTED = "sbatch: error: Batch job submission failed: Requested node configuration is not available\n"
+TIMEOUT = "labrack-allocate: error: Socket timed out on send/recv operation\n"
+REJECTED = "labrack-allocate: error: Requested node configuration is not available\n"
 
 
 def create(case, key):

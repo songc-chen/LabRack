@@ -97,6 +97,13 @@ class FakeSlurmAdapter:
         self.provisioned_users: Set[Tuple[str, str]] = set()
         self.missing_os_users: Set[Tuple[str, str]] = set()
         self.provision_failures: Dict[Tuple[str, str], Tuple[int, str]] = {}
+        self._interactive_coexistence: Dict[str, bool] = {}
+
+    def set_interactive_coexistence(self, node_id: str, enabled: bool) -> None:
+        self._interactive_coexistence[node_id] = bool(enabled)
+
+    def supports_interactive_coexistence(self, node_id: str) -> bool:
+        return self._interactive_coexistence.get(node_id, True)
 
     # ---- Test & simulation helpers ----
 
@@ -435,15 +442,48 @@ class FakeSlurmAdapter:
         return job.model_copy(deep=True)
 
     def lease_submit(self, record: dict) -> dict:
+        from labrack.adapters.lease import SchedulerFailure
+
         node = record["node_id"]
         owner = record["local_username"]
         if record["tag"] != f"labrack:lease:{record['lease_id']}":
             raise AdapterError("Invalid allocation tag")
-        if any(
-            j.lease_id and j.local_username == owner and j.raw_state not in _TERMINAL_STATES
-            for j in self.list_jobs(node)
-        ):
-            raise AdapterError("Another allocation already exists")
+        coexist = self.supports_interactive_coexistence(node)
+        incoming_class = "priority" if record["qos"] == "priority" else "dev"
+        active_leases = [
+            j for j in self.list_jobs(node)
+            if j.lease_id and j.local_username == owner and j.raw_state not in _TERMINAL_STATES
+        ]
+        if not coexist and active_leases:
+            existing = active_leases[0]
+            raise SchedulerFailure(
+                "labrack-allocate",
+                1,
+                f"labrack-allocate: error: [LabRack] You already have an active or pending "
+                f"interactive allocation (Job {existing.job_id}, QOS {existing.qos}). "
+                f"Release it or rejoin with `lab dev`.\n"
+                f"labrack-allocate: error: Unspecified error\n",
+            )
+        for existing in active_leases:
+            existing_class = "priority" if existing.qos == "priority" else "dev"
+            if existing_class == incoming_class:
+                raise SchedulerFailure(
+                    "labrack-allocate",
+                    1,
+                    f"labrack-allocate: error: [LabRack] You already have an active or pending "
+                    f"{incoming_class} interactive allocation (Job {existing.job_id}, QOS {existing.qos}). "
+                    f"Release it or rejoin with `lab dev`.\n"
+                    f"labrack-allocate: error: Unspecified error\n",
+                )
+            if incoming_class == "dev" and existing_class == "priority" and existing.raw_state == "RUNNING":
+                raise SchedulerFailure(
+                    "labrack-allocate",
+                    1,
+                    f"labrack-allocate: error: [LabRack] Your priority interactive allocation "
+                    f"(Job {existing.job_id}, QOS priority) is already running. "
+                    f"Reconnect with `lab dev` or release it before starting a new dev allocation.\n"
+                    f"labrack-allocate: error: Unspecified error\n",
+                )
         eligibility = datetime.fromisoformat(record["earliest_start"])
         job = self.submit_job(RawJobSubmission(
             node_id=node, local_username=owner, qos=record["qos"],
@@ -455,6 +495,26 @@ class FakeSlurmAdapter:
         stored.lease_id = record["lease_id"]
         stored.estimated_start_at = eligibility
         return self._lease_snapshot(stored)
+
+    def lease_reconcile(self, record: dict) -> list[dict]:
+        node = record["node_id"]
+        self._ensure_reachable(node)
+        seen: dict[str, dict] = {}
+        for pool in (self._jobs.get(node, []), self._completed_jobs.get(node, [])):
+            for job in pool:
+                if (
+                    job.lease_id == record["lease_id"]
+                    and job.local_username == record["local_username"]
+                    and job.node_id == node
+                ):
+                    if record.get("job_id") and record["job_id"] != job.job_id:
+                        continue
+                    if job.raw_state == "RUNNING" and job.started_at:
+                        if job.started_at + timedelta(minutes=job.walltime_limit_minutes) <= self._clock():
+                            job.raw_state = "TIMEOUT"
+                    if job.job_id not in seen:
+                        seen[job.job_id] = self._lease_snapshot(job)
+        return list(seen.values())
 
     @staticmethod
     def _lease_snapshot(job: RawSlurmJob) -> dict:

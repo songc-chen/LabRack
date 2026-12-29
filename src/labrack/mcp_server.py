@@ -1254,7 +1254,13 @@ def serve(
         reason: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """List, inspect, request, extend, or release your own Interactive Leases."""
+        """List, inspect, request, extend, or release your own Interactive Leases.
+
+        Up to one self-service `dev` lease and one reviewed `priority` lease may
+        coexist per workstation (`dev` is admitted while `priority` awaits approval
+        or waits in Slurm, and refused once `priority` is running). Always pass
+        explicit `lease_id` and `expected_version` for get/extend/release.
+        """
         return _manage_lease(
             action,
             lease_id=lease_id,

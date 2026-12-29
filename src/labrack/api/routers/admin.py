@@ -144,8 +144,12 @@ def get_admin_inbox(
             auth.user.user_id, True, "list", None, {}, None, channel=auth.scope,
         )
         inbox.lease_reviews = [lease for lease in data["leases"] if lease["review_id"]]
+        inbox.stalled_leases = [
+            lease for lease in data["leases"]
+            if lease["state"] == "submitting" and lease.get("stale")
+        ]
         inbox.lease_review_history = request.app.state.lease_service.review_history(auth.user.user_id)
-        inbox.pending_count += len(inbox.lease_reviews)
+        inbox.pending_count += len(inbox.lease_reviews) + len(inbox.stalled_leases)
         return inbox
     except (
         AdminValidationError,

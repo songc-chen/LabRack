@@ -10,7 +10,11 @@ import threading
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from labrack.adapters.lease import SchedulerFailure, submission_rejected
+from labrack.adapters.lease import (
+    SchedulerFailure,
+    parse_submission_refusal,
+    submission_rejected,
+)
 from labrack.adapters.ports import AdapterError
 from labrack.identity import IdentityResolver
 from labrack.services.partition_defaults import (
@@ -29,9 +33,13 @@ _LOCKS = [threading.RLock() for _ in range(64)]
 _KEY_LOCKS = [threading.Lock() for _ in range(64)]
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS lease_requests (
-    id TEXT PRIMARY KEY, owner TEXT, node TEXT, active INTEGER, payload TEXT NOT NULL
+    id TEXT PRIMARY KEY,
+    owner TEXT,
+    node TEXT,
+    active INTEGER,
+    payload TEXT NOT NULL,
+    lease_class TEXT NOT NULL DEFAULT 'dev'
 );
-CREATE UNIQUE INDEX IF NOT EXISTS lease_slot ON lease_requests(owner,node) WHERE active=1;
 CREATE TABLE IF NOT EXISTS lease_receipts (
     key_hash TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, response TEXT NOT NULL
 );
@@ -39,6 +47,58 @@ CREATE TABLE IF NOT EXISTS lease_events (
     id TEXT PRIMARY KEY, payload TEXT NOT NULL, delivered INTEGER DEFAULT 0
 );
 """
+
+
+def _lease_class(r) -> str:
+    return "priority" if r.get("qos") == "priority" else "dev"
+
+
+def migrate_lease_schema(db: sqlite3.Connection) -> None:
+    """Idempotently migrate lease_requests to per-class uniqueness without losing history."""
+    db.executescript(_SCHEMA)
+    columns = {
+        row[1] for row in db.execute("PRAGMA table_info(lease_requests)").fetchall()
+    }
+    if "lease_class" not in columns:
+        db.execute(
+            "ALTER TABLE lease_requests ADD COLUMN lease_class TEXT NOT NULL DEFAULT 'dev'"
+        )
+    db.execute(
+        """
+        UPDATE lease_requests
+        SET lease_class = CASE
+            WHEN json_extract(payload, '$.qos') = 'priority' THEN 'priority'
+            ELSE 'dev'
+        END
+        WHERE lease_class IS NULL
+           OR lease_class NOT IN ('dev', 'priority')
+           OR (json_extract(payload, '$.qos') = 'priority' AND lease_class != 'priority')
+        """
+    )
+    db.execute("DROP INDEX IF EXISTS lease_slot")
+    db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS lease_class_slot "
+        "ON lease_requests(owner, node, lease_class) WHERE active=1"
+    )
+
+
+def downgrade_lease_slot_constraint(db: sqlite3.Connection) -> None:
+    """Safely restore legacy single-slot uniqueness only if no overlapping active leases exist."""
+    overlaps = db.execute(
+        "SELECT owner, node, COUNT(*) FROM lease_requests "
+        "WHERE active=1 GROUP BY owner, node HAVING COUNT(*) > 1"
+    ).fetchall()
+    if overlaps:
+        pairs = ", ".join(f"{owner}@{node} ({count})" for owner, node, count in overlaps)
+        raise RuntimeError(
+            "Cannot restore single-slot lease constraint while overlapping active leases exist: "
+            + pairs
+        )
+    db.execute("DROP INDEX IF EXISTS lease_class_slot")
+    db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS lease_slot "
+        "ON lease_requests(owner, node) WHERE active=1"
+    )
 
 
 def _iso(dt):
@@ -57,21 +117,31 @@ def _persistent(r):
 def _terms(r):
     return {k: r.get(k) for k in (
         "gpu_count", "duration_minutes", "earliest_start", "cpus", "mem_gb", "qos",
-        "review_id", "review_kind", "total_minutes", "version", "state",
+        "lease_class", "review_id", "review_kind", "total_minutes",
+        "requested_additional_minutes", "version", "state",
     )}
 
 
-def _error(status, code, failure=None):
-    return status, dict(
+def _requested_terms(r):
+    return {k: r.get(k) for k in (
+        "gpu_count", "duration_minutes", "earliest_start", "cpus", "mem_gb",
+        "qos", "lease_class", "reason",
+    )}
+
+
+def _error(status, code, failure=None, **extra):
+    body = dict(
         status=status, error_code=code, command=getattr(failure, "command", None),
         exit_code=getattr(failure, "exit_code", None),
         raw_stderr=getattr(failure, "raw_stderr", None),
     )
+    body.update({k: v for k, v in extra.items() if v is not None})
+    return status, body
 
 
 class Rejected(Exception):
-    def __init__(self, status, code):
-        self.result = _error(status, code)
+    def __init__(self, status, code, **extra):
+        self.result = _error(status, code, **extra)
 
 
 class LeaseService:
@@ -81,12 +151,24 @@ class LeaseService:
         self.db = store._conn
         self._wechat_push_hook = None
         with store._lock, self.db:
-            self.db.executescript(_SCHEMA)
+            migrate_lease_schema(self.db)
             self._resolve_reviews()
 
     def set_wechat_push_hook(self, hook):
         """Attach an optional active-window 1-to-1 WeChat ClawBot push hook."""
         self._wechat_push_hook = hook
+
+    def _coexistence_enabled(self, node_id: str) -> bool:
+        node = self.config.get_node(node_id)
+        if node is not None and node.interactive_coexistence is not None:
+            return bool(node.interactive_coexistence)
+        checker = getattr(self.slurm, "supports_interactive_coexistence", None)
+        if callable(checker):
+            try:
+                return bool(checker(node_id))
+            except (AdapterError, OSError, ValueError, TypeError):
+                return False
+        return False
 
     def _resolve_reviews(self, lease_id=None):
         # Also repair earlier cards on startup, without disturbing an open extension.
@@ -145,18 +227,26 @@ class LeaseService:
 
     def _load(self, lid):
         row = self._one("SELECT payload FROM lease_requests WHERE id=?", (lid,))
-        return json.loads(row[0]) if row else None
+        if not row:
+            return None
+        data = json.loads(row[0])
+        data.setdefault("lease_class", _lease_class(data))
+        return data
 
     def _lock(self, owner, node):
         return _LOCKS[hash((owner, node)) % len(_LOCKS)]
 
     def _save(self, r):
         previous = self._load(r["lease_id"])
+        r["lease_class"] = _lease_class(r)
+        r.setdefault("created_at", _iso(self.clock()))
+        r["updated_at"] = _iso(self.clock())
         self.db.execute(
-            "INSERT INTO lease_requests VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE "
-            "SET active=excluded.active,payload=excluded.payload",
+            "INSERT INTO lease_requests(id,owner,node,active,payload,lease_class) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE "
+            "SET active=excluded.active,payload=excluded.payload,lease_class=excluded.lease_class",
             (r["lease_id"], r["owner_id"], r["node_id"], r["state"] not in _TERMINAL,
-             json.dumps(_persistent(r))),
+             json.dumps(_persistent(r)), r["lease_class"]),
         )
         if previous and previous.get("review_id") and previous["review_id"] != r["review_id"]:
             self._resolve_reviews(r["lease_id"])
@@ -182,6 +272,43 @@ class LeaseService:
         self.db.execute("INSERT OR IGNORE INTO lease_events(id,payload) VALUES(?,?)",
                         (eid, json.dumps(event)))
 
+    @staticmethod
+    def _event_body(event: dict) -> str:
+        node_id = event["node_id"]
+        kind = event["type"]
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        if kind == "lease.failed":
+            parts = [node_id]
+            cid = data.get("conflict_job_id")
+            cqos = data.get("conflict_qos")
+            if cid:
+                parts.append(f"Conflicting Job #{cid} ({cqos})" if cqos else f"Conflicting Job #{cid}")
+            if data.get("refusal_reason"):
+                parts.append(str(data["refusal_reason"]))
+            if data.get("next_step"):
+                parts.append(f"Next: {data['next_step']}")
+            return " · ".join(parts) if len(parts) > 1 else f"{node_id} · {kind}"
+        if kind == "lease.recovered":
+            reason = data.get("reason")
+            return f"{node_id} · Review reopened ({reason})" if reason else f"{node_id} · Review reopened"
+        if kind == "lease.review_requested" and data.get("review_kind") == "extension":
+            req = data.get("requested") if isinstance(data.get("requested"), dict) else {}
+            cur = req.get("duration_minutes")
+            tot = req.get("total_minutes")
+            inc = req.get("requested_additional_minutes")
+            if inc is None and isinstance(cur, int) and isinstance(tot, int) and tot > cur:
+                inc = tot - cur
+            parts = [node_id]
+            if isinstance(inc, int) and isinstance(tot, int) and isinstance(cur, int):
+                parts.append(f"+{inc}m ({cur}m -> {tot}m)")
+            elif isinstance(tot, int):
+                parts.append(f"total {tot}m")
+            reason = data.get("reason")
+            if isinstance(reason, str) and reason.strip():
+                parts.append(reason.strip())
+            return " · ".join(parts)
+        return f"{node_id} · {kind}"
+
     def deliver(self):
         """Retry undelivered private cards without repeating scheduler operations."""
         to_push = []
@@ -191,6 +318,7 @@ class LeaseService:
             ).fetchall():
                 event = json.loads(payload)
                 kind = event["type"]
+                body_text = self._event_body(event)
                 category = {
                     "lease.review_requested": "admin_request",
                     "lease.expiring": "walltime_warning", "lease.idle": "idle_nudge",
@@ -200,7 +328,7 @@ class LeaseService:
                     "(message_id,recipient_user_id,channel,category,title,body,"
                     "action_payload_json,status,created_at) VALUES(?,?,'inbox',?,?,?,?,'unread',?)",
                     (eid, event["recipient_id"], category, kind,
-                     f"{event['node_id']} · {kind}", payload, event["occurred_at"]),
+                     body_text, payload, event["occurred_at"]),
                 )
                 resolved_immediately = False
                 if kind == "lease.review_requested":
@@ -219,15 +347,17 @@ class LeaseService:
                     "lease.review_requested",
                     "lease.decided",
                     "lease.adjusted",
+                    "lease.failed",
+                    "lease.recovered",
                 }:
-                    to_push.append((eid, event["recipient_id"], category, kind, event))
+                    to_push.append((eid, event["recipient_id"], category, kind, body_text, event))
         if self._wechat_push_hook is not None:
-            for eid, recipient_id, category, kind, event in to_push:
+            for eid, recipient_id, category, kind, body_text, event in to_push:
                 try:
                     self._wechat_push_hook(
                         recipient_id,
                         title=kind,
-                        body=f"{event['node_id']} · {kind}",
+                        body=body_text,
                         deep_link=None,
                         category=category,
                         action_payload=event,
@@ -244,21 +374,79 @@ class LeaseService:
 
     def _audit(self, r, actor, channel, op, key, before, reason, result):
         status, body = result
+        details = dict(
+            channel=channel, correlation=key, before=before, after=_terms(r),
+            job_id=r["job_id"], submitted_at=r["submitted_at"], tag=r["tag"],
+            owner_id=r["owner_id"], local_username=r["local_username"],
+            outcome=body.get("state", "error"), status=status, error_code=body.get("error_code"),
+        )
+        if op == "recover" and r.get("last_recovery"):
+            details["recovery"] = r["last_recovery"]
         self.db.execute(
             "INSERT INTO audit_log(audit_id,actor_user_id,action,node_id,target_id,"
             "reason,details_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
             (uuid4().hex, actor, "lease_" + op, r["node_id"], r["lease_id"], reason,
-             json.dumps(dict(
-                 channel=channel, correlation=key, before=before, after=_terms(r),
-                 job_id=r["job_id"], submitted_at=r["submitted_at"], tag=r["tag"],
-                 owner_id=r["owner_id"], local_username=r["local_username"],
-                 outcome=body.get("state", "error"), status=status, error_code=body.get("error_code"),
-             )), _iso(self.clock())),
+             json.dumps(details), _iso(self.clock())),
         )
+
+    def _find_proven_refusal(self, r) -> dict | None:
+        """Inspect ONLY the current submission attempt's failure metadata/receipt for proven refusal.
+
+        Prevents a prior attempt's refusal from poisoning a later reopened attempt that stalled
+        on an uncertain timeout. Legacy pre-upgrade stalled rows (no _submit_key and no prior
+        recovery) fall back to matching receipts by lease_id once.
+        """
+        candidates = []
+        submit_key = r.get("_submit_key")
+        last_failure = r.get("_last_failure")
+        if isinstance(last_failure, dict):
+            failure_key = last_failure.get("attempt_key")
+            if submit_key is None or failure_key == submit_key:
+                candidates.append(last_failure)
+
+        if submit_key is not None:
+            row = self._one("SELECT response FROM lease_receipts WHERE key_hash=?", (submit_key,))
+            rows = [row] if row else []
+        elif r.get("last_recovery") is None:
+            # Legacy pre-upgrade stalled row created before _submit_key tracking.
+            with self.store._lock:
+                rows = self.db.execute(
+                    "SELECT response FROM lease_receipts "
+                    "WHERE json_extract(response, '$[1].lease_id') = ?",
+                    (r["lease_id"],),
+                ).fetchall()
+        else:
+            rows = []
+
+        for (raw_resp,) in rows:
+            try:
+                parsed = json.loads(raw_resp)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(parsed, list) or len(parsed) != 2 or not isinstance(parsed[1], dict):
+                continue
+            body = parsed[1]
+            if body.get("lease_id") == r["lease_id"] and body.get("raw_stderr"):
+                candidates.append(body)
+        for item in candidates:
+            cmd = item.get("command")
+            code = item.get("exit_code")
+            stderr = item.get("raw_stderr")
+            if cmd and stderr:
+                refusal = parse_submission_refusal(SchedulerFailure(cmd, code, stderr))
+                if refusal is not None:
+                    return refusal
+        return None
 
     def _view(self, r, actor, admin):
         own = actor == r["owner_id"]
         data = {k: v for k, v in r.items() if not k.startswith("_") and k != "local_username"}
+        data["lease_class"] = _lease_class(r)
+        if not admin:
+            data.pop("last_decision", None)
+            data.pop("prior_decisions", None)
+            data.pop("requested_terms", None)
+            data.pop("last_error_code", None)
         actions = []
         if r["state"] not in _TERMINAL and not r["stale"]:
             if own and r["state"] != "releasing":
@@ -270,8 +458,25 @@ class LeaseService:
                     actions.append("extensions")
                 if admin:
                     actions.append("adjustments")
+        if admin and r["state"] == "submitting" and r["stale"]:
+            actions.append("recover")
         if own and r["state"] == "running":
             data.update(self._connection(r))
+        if r["state"] == "submitting" and r["stale"]:
+            data["verification_pending"] = True
+            if admin:
+                stalled_since = r.get("stalled_since") or r.get("updated_at") or r.get("created_at")
+                if stalled_since:
+                    try:
+                        elapsed = max(
+                            0,
+                            int((self.clock() - datetime.fromisoformat(stalled_since)).total_seconds()),
+                        )
+                        data["elapsed_stalled_seconds"] = elapsed
+                    except ValueError:
+                        pass
+                refusal = self._find_proven_refusal(r)
+                data["refusal_evidence"] = refusal
         return dict(data, actions=actions, cpu_only=r["gpu_count"] == 0,
                     cpu_cores=r["cpus"], ram_gb=r["mem_gb"])
 
@@ -321,17 +526,21 @@ class LeaseService:
         count, minutes = body.get("gpu_count", 0), body["duration_minutes"]
         review = count > 1 or minutes > 120
         lid = uuid4().hex
+        now_iso = _iso(self.clock())
+        lease_class = "priority" if review else "dev"
         r = dict(
             lease_id=lid, tag="labrack:lease:" + lid, owner_id=actor, node_id=node,
             local_username=user, version=1, state="awaiting_approval" if review else "submitting",
-            gpu_count=count, duration_minutes=minutes, qos="priority" if review else "dev",
+            gpu_count=count, duration_minutes=minutes, qos=lease_class, lease_class=lease_class,
             cpus=body.get("cpus"), mem_gb=body.get("mem_gb"), jupyter=body.get("jupyter", False),
             reason=body.get("reason"), _channel=channel, stale=False, job_id=None,
             submitted_at=None, started_at=None, ends_at=None, wait_reason=None,
+            created_at=now_iso, updated_at=now_iso,
             earliest_start=_iso(datetime.fromisoformat(body["earliest_start"]))
-            if "earliest_start" in body else _iso(self.clock()),
+            if "earliest_start" in body else now_iso,
             review_id=uuid4().hex if review else None, review_kind="create" if review else None,
         )
+        r["requested_terms"] = _requested_terms(r)
         self._limits(r, minutes)
         if review and not r["reason"]:
             raise Rejected(422, "REASON_REQUIRED")
@@ -340,6 +549,7 @@ class LeaseService:
     def _close(self, r):
         r.update(review_id=None, review_kind=None)
         r.pop("total_minutes", None)
+        r.pop("requested_additional_minutes", None)
         r.pop("review_reason", None)
 
     def _observe(self, r, obs):
@@ -383,8 +593,13 @@ class LeaseService:
         if state == "RUNNING" and r["jupyter"] and obs.get("jupyter_port") is not None:
             r["_ready_port"] = obs["jupyter_port"]
         held = state == "PENDING" and obs.get("wait_reason") in {"JobHeldUser", "JobHeldAdmin"}
-        r.update(job_id=obs["job_id"], submitted_at=submitted,
-                 stale="_update" in r or held or r["state"] == "releasing")
+        stale = "_update" in r or held or r["state"] == "releasing"
+        r.update(
+            job_id=obs["job_id"], submitted_at=submitted, stale=stale,
+            last_observation_at=_iso(self.clock()),
+        )
+        if not stale:
+            r.pop("stalled_since", None)
 
     def _refresh(self, r):
         if r["state"] in _TERMINAL or r["state"] == "awaiting_approval":
@@ -396,7 +611,9 @@ class LeaseService:
             self._observe(r, self.slurm.lease_observe(r))
         except (AdapterError, OSError, ValueError, TypeError, KeyError):
             r.clear()
-            r.update(old, stale=True)
+            r.update(old, stale=True, last_observation_at=_iso(self.clock()))
+            if r["state"] == "submitting":
+                r.setdefault("stalled_since", old.get("updated_at") or _iso(self.clock()))
         changed = any(old.get(k) != r.get(k) for k in ("state", "duration_minutes", "job_id"))
         if changed:
             r["version"] += 1
@@ -410,17 +627,32 @@ class LeaseService:
 
     def _events(self, old, r, body):
         if r["review_id"] and r["review_id"] != old.get("review_id"):
+            review_reason = (
+                r.get("review_reason") if r["review_kind"] == "extension" else r["reason"]
+            )
             for user in self._identity.list_admins():
                 self._event(r, "review_requested", dict(
                     review_id=r["review_id"], review_kind=r["review_kind"], owner_id=r["owner_id"],
-                    requested=_terms(r), reason=r.get("review_reason", r["reason"]),
+                    requested=_terms(r), reason=review_reason,
                     actions=["decisions"],
                 ), user.user_id)
         if body.get("decision"):
             self._event(r, "decided", dict(review_id=old["review_id"], decision=body["decision"],
                         reason=body.get("reason"), effective=_terms(r)))
+        if r.get("last_recovery") and r["last_recovery"] != old.get("last_recovery"):
+            rec = r["last_recovery"]
+            if rec.get("resolution") == "reopened":
+                self._event(r, "recovered", dict(
+                    resolution="reopened", reason=rec.get("reason"),
+                    review_id=r["review_id"], actions=[],
+                ))
         if r["state"] in _TERMINAL - {"denied"}:
-            self._event(r, r["state"], dict(outcome=r["state"], actions=[]))
+            payload = dict(outcome=r["state"], actions=[])
+            if r["state"] == "failed":
+                for field in ("refusal_reason", "conflict_job_id", "conflict_qos", "next_step"):
+                    if r.get(field) is not None:
+                        payload[field] = r[field]
+            self._event(r, r["state"], payload)
         elif r["state"] == "running":
             if old.get("_cancel_from", old.get("state")) != "running":
                 self._event(r, "started", dict(**self._connection(r), ends_at=r["ends_at"],
@@ -432,9 +664,18 @@ class LeaseService:
     def _submit(self, r):
         if r["_channel"] in {"web", "agent"} and not self.config.policy.allow_web_submit:
             raise Rejected(403, "SUBMISSION_DISABLED")
-        r.update(state="submitting", earliest_start=_iso(max(
-            self.clock(), datetime.fromisoformat(r["earliest_start"])
-        )))
+        for stale_key in (
+            "_last_failure", "refusal_reason", "conflict_job_id", "conflict_qos", "next_step",
+        ):
+            r.pop(stale_key, None)
+        r["_submit_key"] = r["_intent_key"][0]
+        r.update(
+            state="submitting",
+            stalled_since=_iso(self.clock()),
+            earliest_start=_iso(max(
+                self.clock(), datetime.fromisoformat(r["earliest_start"])
+            )),
+        )
         self._intent(r)
         self._observe(r, self.slurm.lease_submit(r))
         if r["stale"]:
@@ -452,10 +693,150 @@ class LeaseService:
         if r["stale"]:
             raise AdapterError("Awaiting time change confirmation")
 
-    def _apply(self, r, op, b):
+    def _adapter_reconcile(self, r) -> list[dict]:
+        reconcile = getattr(self.slurm, "lease_reconcile", None)
+        if callable(reconcile):
+            matches = reconcile(r)
+            if not isinstance(matches, list):
+                raise AdapterError("Invalid reconciliation result")
+            return matches
+        obs = self.slurm.lease_observe(r)
+        return [obs] if obs else []
+
+    def _recover(self, r, actor, b):
+        if r["state"] != "submitting" or not r["stale"]:
+            raise Rejected(409, "INVALID_STATE")
+        if r["version"] != b["expected_version"]:
+            raise Rejected(409, "STALE_VERSION")
+        reason = (b.get("reason") or "").strip()
+        if not reason:
+            raise Rejected(422, "REASON_REQUIRED")
+        resolution = b.get("resolution", "auto")
+        if resolution not in {"auto", "rebind", "reopen"}:
+            raise Rejected(422, "INVALID_REQUEST")
+
+        try:
+            matches = self._adapter_reconcile(r)
+        except (AdapterError, OSError, ValueError, TypeError, KeyError) as exc:
+            raise Rejected(
+                503, "EVIDENCE_UNAVAILABLE",
+                message="Scheduler evidence is currently unavailable; lease remains protected.",
+            ) from exc
+
+        valid_matches = []
+        seen_jobs = set()
+        for obs in matches:
+            if not isinstance(obs, dict) or any(obs.get(k) != r[k] for k in (
+                "lease_id", "node_id", "local_username", "tag"
+            )):
+                raise Rejected(
+                    409, "CONFLICTING_EVIDENCE",
+                    message="Observed scheduler record does not match owner, node, or lease tag.",
+                )
+            jid = str(obs.get("job_id") or "")
+            if not jid.isdecimal():
+                raise Rejected(409, "CONFLICTING_EVIDENCE")
+            if jid not in seen_jobs:
+                seen_jobs.add(jid)
+                valid_matches.append(obs)
+
+        if len(valid_matches) > 1:
+            raise Rejected(
+                409, "AMBIGUOUS_EVIDENCE",
+                message="Multiple matching allocations exist in Slurm; manual reconciliation required.",
+            )
+
+        if len(valid_matches) == 1:
+            if resolution == "reopen":
+                raise Rejected(
+                    409, "ALLOCATION_FOUND",
+                    message=f"Matching Slurm allocation Job {valid_matches[0]['job_id']} exists; rebind instead of reopening.",
+                )
+            r["version"] += 1
+            try:
+                self._observe(r, valid_matches[0])
+            except (AdapterError, ValueError, TypeError, KeyError) as exc:
+                raise Rejected(
+                    409, "CONFLICTING_EVIDENCE",
+                    message="Observed allocation evidence failed binding validation.",
+                ) from exc
+            outcome_kind = "rebound_terminal" if r["state"] in _TERMINAL else "rebound"
+            r["last_recovery"] = dict(
+                resolution=outcome_kind,
+                actor_id=actor,
+                recovered_at=_iso(self.clock()),
+                reason=reason,
+                job_id=r["job_id"],
+            )
+            return
+
+        # Fresh negative check confirmed zero matching jobs in queue and accounting.
+        if resolution == "rebind":
+            raise Rejected(
+                409, "NO_ALLOCATION_FOUND",
+                message="No matching Slurm allocation was found in queue or accounting.",
+            )
+        refusal = self._find_proven_refusal(r)
+        if refusal is None:
+            raise Rejected(
+                409, "REFUSAL_NOT_PROVEN",
+                message="No proven controller refusal was recorded; lease remains protected against duplicates.",
+            )
+
+        r["version"] += 1
+        r.update(
+            refusal_reason=refusal["reason"],
+            conflict_job_id=refusal["conflict_job_id"],
+            conflict_qos=refusal["conflict_qos"],
+            next_step=refusal["next_step"],
+            last_observation_at=_iso(self.clock()),
+        )
+        r.pop("stalled_since", None)
+        r.pop("_last_failure", None)
+        r.pop("_submit_key", None)
+        if _lease_class(r) == "priority":
+            new_review_id = uuid4().hex
+            r.update(
+                state="awaiting_approval",
+                stale=False,
+                job_id=None,
+                submitted_at=None,
+                started_at=None,
+                ends_at=None,
+                wait_reason=None,
+                review_id=new_review_id,
+                review_kind="create",
+                last_recovery=dict(
+                    resolution="reopened",
+                    actor_id=actor,
+                    recovered_at=_iso(self.clock()),
+                    reason=reason,
+                    review_id=new_review_id,
+                ),
+            )
+        else:
+            r.update(
+                state="failed",
+                stale=False,
+                job_id=None,
+                submitted_at=None,
+                wait_reason=None,
+                failed_at=_iso(self.clock()),
+                last_recovery=dict(
+                    resolution="closed_failed",
+                    actor_id=actor,
+                    recovered_at=_iso(self.clock()),
+                    reason=reason,
+                ),
+            )
+
+    def _apply(self, r, op, b, actor=None):
         if op == "create":
             if r["state"] == "submitting":
                 self._submit(r)
+            return
+        if op == "recover":
+            self._recover(r, actor, b)
             return
         if op not in {"decisions", "adjustments", "release", "extensions"}:
             raise Rejected(422, "INVALID_REQUEST")
@@ -500,9 +881,19 @@ class LeaseService:
             create = r["review_kind"] == "create"
             if b["decision"] not in {"approve", "deny"}:
                 raise Rejected(422, "INVALID_REQUEST")
+            review_id = r["review_id"]
+            review_kind = r["review_kind"]
+            requested_snapshot = _requested_terms(r)
             if b["decision"] == "deny":
                 if not b.get("reason"):
                     raise Rejected(422, "REASON_REQUIRED")
+                decision_entry = dict(
+                    review_id=review_id, review_kind=review_kind, decision="deny",
+                    actor_id=actor, decided_at=_iso(self.clock()),
+                    reason=b.get("reason"), requested=requested_snapshot,
+                )
+                r.setdefault("prior_decisions", []).append(decision_entry)
+                r["last_decision"] = decision_entry
                 self._close(r)
                 if create:
                     r["state"] = "denied"
@@ -513,6 +904,18 @@ class LeaseService:
                     raise Rejected(422, "INVALID_GRANT")
                 r.update(grant)
                 self._limits(r, r["duration_minutes"])
+                decision_entry = dict(
+                    review_id=review_id, review_kind=review_kind, decision="approve",
+                    actor_id=actor, decided_at=_iso(self.clock()),
+                    reason=b.get("reason"), requested=requested_snapshot,
+                    granted={
+                        "gpu_count": r["gpu_count"],
+                        "duration_minutes": r["duration_minutes"],
+                        "earliest_start": r["earliest_start"],
+                    },
+                )
+                r.setdefault("prior_decisions", []).append(decision_entry)
+                r["last_decision"] = decision_entry
                 self._close(r)
                 self._submit(r)
             else:
@@ -521,19 +924,42 @@ class LeaseService:
                 total = grant.get("total_minutes", r["total_minutes"])
                 if total <= r["duration_minutes"]:
                     raise Rejected(422, "LIMIT_EXCEEDED")
+                decision_entry = dict(
+                    review_id=review_id, review_kind=review_kind, decision="approve",
+                    actor_id=actor, decided_at=_iso(self.clock()),
+                    reason=b.get("reason"), requested=requested_snapshot,
+                    granted={"total_minutes": total},
+                )
+                r.setdefault("prior_decisions", []).append(decision_entry)
+                r["last_decision"] = decision_entry
                 self._update(r, total)
             return
         if r["state"] != "running":
             raise Rejected(409, "INVALID_STATE")
-        total = b["total_minutes"]
-        if op == "adjustments" and not b.get("reason"):
-            raise Rejected(422, "REASON_REQUIRED")
-        if op == "extensions":
+        if op == "adjustments":
+            total = b["total_minutes"]
+            if not b.get("reason"):
+                raise Rejected(422, "REASON_REQUIRED")
+        elif op == "extensions":
             if r["review_id"]:
                 raise Rejected(409, "REVIEW_OPEN")
+            has_total = "total_minutes" in b and b["total_minutes"] is not None
+            has_add = "additional_minutes" in b and b["additional_minutes"] is not None
+            if has_total == has_add:
+                raise Rejected(422, "INVALID_REQUEST")
+            if has_add:
+                add = b["additional_minutes"]
+                if type(add) is not int or add <= 0:
+                    raise Rejected(422, "INVALID_REQUEST")
+                total = r["duration_minutes"] + add
+            else:
+                total = b["total_minutes"]
+                if type(total) is not int or total <= 0:
+                    raise Rejected(422, "INVALID_REQUEST")
             node = self.config.get_node(r["node_id"])
             ext_max = self.config.policy.priority_qos_max_walltime_minutes
             if (total <= r["duration_minutes"]
+                    or total > 0xFFFFFFFE
                     or (ext_max is not None and total > ext_max)
                     or (not r["gpu_count"] and total > node.cpu_partition_max_walltime_minutes)):
                 raise Rejected(422, "LIMIT_EXCEEDED")
@@ -542,12 +968,119 @@ class LeaseService:
             except (AdapterError, OSError):
                 review = True
             if review:
-                if not b.get("reason"):
-                    raise Rejected(422, "REASON_REQUIRED")
-                r.update(review_id=uuid4().hex, review_kind="extension", total_minutes=total,
-                         review_reason=b["reason"])
+                clean_reason = (b.get("reason") or "").strip() or None
+                r.update(
+                    review_id=uuid4().hex,
+                    review_kind="extension",
+                    total_minutes=total,
+                    requested_additional_minutes=total - r["duration_minutes"],
+                    review_reason=clean_reason,
+                )
                 return
         self._update(r, total)
+
+    def _admission_conflict(self, owner, node, req_class):
+        """Evaluate active leases on (owner, node) under per-class coexistence & mixed-version gate."""
+        with self.store._lock:
+            active_rows = self.db.execute(
+                "SELECT id FROM lease_requests WHERE owner=? AND node=? AND active=1",
+                (owner, node),
+            ).fetchall()
+        active_leases = []
+        for (lid,) in active_rows:
+            prev = self._load(lid)
+            if not prev:
+                continue
+            self._refresh(prev)
+            if prev["state"] not in _TERMINAL:
+                active_leases.append(prev)
+        if not active_leases:
+            return None
+
+        same_class = [item for item in active_leases if _lease_class(item) == req_class]
+        if same_class:
+            prev = same_class[0]
+            next_step = (
+                "reconcile" if prev.get("stale")
+                else ("reconnect" if prev["state"] == "running" else "wait_or_release")
+            )
+            if prev.get("stale") and prev["state"] == "submitting":
+                msg = (
+                    f"Existing {req_class} interactive lease ({prev['lease_id']}) is pending verification. "
+                    "Do not submit duplicate work; ask an administrator to reconcile it."
+                )
+            elif prev.get("job_id"):
+                msg = (
+                    f"You already have an active {req_class} interactive lease (Job {prev['job_id']}) on {node}. "
+                    f"Reconnect with `lab dev --lease {prev['lease_id']}` or release it first."
+                )
+            else:
+                msg = (
+                    f"You already have an active {req_class} interactive lease ({prev['lease_id']}, "
+                    f"state {prev['state']}) on {node}."
+                )
+            return _error(
+                409, "LEASE_EXISTS",
+                conflict_lease_id=prev["lease_id"],
+                conflict_job_id=prev.get("job_id"),
+                conflict_class=_lease_class(prev),
+                conflict_qos=prev.get("qos"),
+                conflict_state=prev["state"],
+                conflict_reason="same_class_active",
+                next_step=next_step,
+                message=msg,
+            )
+
+        other = active_leases[0]
+        if not self._coexistence_enabled(node):
+            return _error(
+                409, "LEASE_EXISTS",
+                conflict_lease_id=other["lease_id"],
+                conflict_job_id=other.get("job_id"),
+                conflict_class=_lease_class(other),
+                conflict_qos=other.get("qos"),
+                conflict_state=other["state"],
+                conflict_reason="coexistence_disabled",
+                next_step="reconnect" if other["state"] == "running" else "wait_or_release",
+                message=(
+                    f"Coexistence is not enabled on {node}'s controller yet; "
+                    f"finish or release lease {other['lease_id']} first."
+                ),
+            )
+
+        if req_class == "dev":
+            if other.get("stale") or other["state"] in {"submitting", "releasing"}:
+                return _error(
+                    503, "EVIDENCE_UNAVAILABLE",
+                    conflict_lease_id=other["lease_id"],
+                    conflict_job_id=other.get("job_id"),
+                    conflict_class="priority",
+                    conflict_qos=other.get("qos"),
+                    conflict_state=other["state"],
+                    conflict_reason="priority_evidence_missing",
+                    next_step="reconcile",
+                    message=(
+                        f"Existing priority interactive lease ({other['lease_id']}) state could not be verified. "
+                        "Reconcile before submitting a new dev lease."
+                    ),
+                )
+            if other["state"] == "running":
+                jid_part = f" (Job {other['job_id']})" if other.get("job_id") else ""
+                return _error(
+                    409, "LEASE_EXISTS",
+                    conflict_lease_id=other["lease_id"],
+                    conflict_job_id=other.get("job_id"),
+                    conflict_class="priority",
+                    conflict_qos="priority",
+                    conflict_state="running",
+                    conflict_reason="priority_running",
+                    next_step="reconnect",
+                    message=(
+                        f"Your priority interactive lease{jid_part} is already running on {node}. "
+                        f"Reconnect with `lab dev --lease {other['lease_id']}` or release it before starting a new dev lease."
+                    ),
+                )
+        return None
 
     def execute(self, actor, admin, operation, lease_id, body, key, channel="cli"):
         try:
@@ -567,7 +1100,7 @@ class LeaseService:
         if op == "create" and channel in {"web", "agent"} and not self.config.policy.allow_web_submit:
             return _error(403, "SUBMISSION_DISABLED")
         admin = admin and user.is_admin and channel != "agent"
-        if op in {"decisions", "adjustments"} and not admin:
+        if op in {"decisions", "adjustments", "recover"} and not admin:
             return _error(403, "ADMIN_REQUIRED")
         if op == "list":
             with self.store._lock:
@@ -590,7 +1123,9 @@ class LeaseService:
             if historical and (admin or historical[0] == actor):
                 return _error(409, "HISTORICAL_READ_ONLY")
             return _error(404, "LEASE_NOT_FOUND")
-        if target and target["owner_id"] != actor and not (admin and op in {"get", "decisions", "adjustments"}):
+        if target and target["owner_id"] != actor and not (
+            admin and op in {"get", "decisions", "adjustments", "recover"}
+        ):
             with self.store._lock, self.db:
                 denial = _error(403, "NOT_OWNER")
                 cid = _hash([actor, op, lid, key])
@@ -624,24 +1159,22 @@ class LeaseService:
                     response.update(self._connection(current))
                 return status, response
             if not lid:
-                active = self._one("SELECT id FROM lease_requests WHERE owner=? AND node=? AND active=1",
-                                   (owner, node))
-                if active:
-                    previous = self._load(active[0])
-                    self._refresh(previous)
-                    if previous["state"] not in _TERMINAL:
-                        conflict = _error(409, "LEASE_EXISTS")
-                        with self.store._lock, self.db:
-                            self.db.execute("INSERT INTO lease_receipts VALUES(?,?,?)",
-                                            (correlation, fingerprint, json.dumps(conflict)))
-                        return conflict
+                count = body.get("gpu_count", 0)
+                minutes = body["duration_minutes"]
+                req_class = "priority" if (count > 1 or minutes > 120) else "dev"
+                conflict = self._admission_conflict(owner, node, req_class)
+                if conflict is not None:
+                    with self.store._lock, self.db:
+                        self.db.execute("INSERT INTO lease_receipts VALUES(?,?,?)",
+                                        (correlation, fingerprint, json.dumps(conflict)))
+                    return conflict
                 r = self._new(actor, body, channel)
-            else:
+            elif op != "recover":
                 self._refresh(r)
             old = r.copy() if lid else {}
             r["_intent_key"] = (correlation, fingerprint)
             try:
-                self._apply(r, op, body)
+                self._apply(r, op, body, actor=actor)
                 pending = r["review_id"] or r["state"] in {"submitting", "queued", "releasing"}
                 result = (202 if pending else 200, self._view(r, actor, admin))
             except Rejected as exc:
@@ -650,14 +1183,43 @@ class LeaseService:
             except SchedulerFailure as exc:
                 result = _error(exc.status, exc.error_code, exc)
                 if r["state"] == "submitting" and exc.command in {"sbatch", "labrack-allocate"}:
-                    if submission_rejected(exc):
-                        r.update(state="failed")
+                    r["_last_failure"] = {
+                        "attempt_key": r.get("_submit_key"),
+                        "command": exc.command,
+                        "exit_code": exc.exit_code,
+                        "raw_stderr": exc.raw_stderr,
+                        "error_code": exc.error_code,
+                    }
+                    refusal = parse_submission_refusal(exc)
+                    if refusal is not None:
+                        r.update(
+                            state="failed",
+                            stale=False,
+                            failed_at=_iso(self.clock()),
+                            refusal_reason=refusal["reason"],
+                            conflict_job_id=refusal["conflict_job_id"],
+                            conflict_qos=refusal["conflict_qos"],
+                            next_step=refusal["next_step"],
+                        )
+                        r.pop("stalled_since", None)
+                        result[1].update(
+                            lease_id=r["lease_id"],
+                            refusal_reason=refusal["reason"],
+                            conflict_job_id=refusal["conflict_job_id"],
+                            conflict_qos=refusal["conflict_qos"],
+                            next_step=refusal["next_step"],
+                            message=refusal["reason"],
+                        )
                     else:
                         r["stale"] = True
+                        r.setdefault("stalled_since", _iso(self.clock()))
+                        r["last_observation_at"] = _iso(self.clock())
+                        r["last_error_code"] = "UNCERTAIN_OUTCOME"
                         result = _error(503, "UNCERTAIN_OUTCOME", exc)
                         result[1].update(lease_id=r["lease_id"], stale=True)
                 elif r["state"] == "releasing" or exc.command in {"squeue", "sacct"}:
                     r["stale"] = True
+                    r["last_observation_at"] = _iso(self.clock())
                     result[1].update(lease_id=r["lease_id"], stale=True)
                 else:
                     r = old or r
@@ -665,6 +1227,10 @@ class LeaseService:
                 return _error(409, "LEASE_EXISTS")
             except (AdapterError, OSError, KeyError, ValueError, TypeError):
                 r["stale"] = True
+                if r["state"] == "submitting":
+                    r.setdefault("stalled_since", _iso(self.clock()))
+                r["last_observation_at"] = _iso(self.clock())
+                r["last_error_code"] = "UNCERTAIN_OUTCOME"
                 result = _error(503, "UNCERTAIN_OUTCOME")
                 result[1].update(lease_id=r["lease_id"], stale=True)
             with self.store._lock, self.db:
@@ -673,7 +1239,13 @@ class LeaseService:
                 if result[0] < 400:
                     self._events(old, r, body)
                 elif r["state"] == "failed" and not old.get("state") == "failed":
-                    self._event(r, "failed", dict(outcome="failed", actions=[]))
+                    payload = dict(outcome="failed", actions=[])
+                    for field in ("refusal_reason", "conflict_job_id", "conflict_qos", "next_step"):
+                        if r.get(field) is not None:
+                            payload[field] = r[field]
+                    if old.get("review_id"):
+                        payload["review_id"] = old["review_id"]
+                    self._event(r, "failed", payload)
                 self._audit(r, actor, channel, op, correlation, _terms(old), body.get("reason"), result)
                 self.db.execute("INSERT OR REPLACE INTO lease_receipts VALUES(?,?,?)",
                                 (correlation, fingerprint, json.dumps(result)))

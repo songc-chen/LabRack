@@ -858,7 +858,7 @@ export function DetailDrawer({
                 </div>
               ) : job ? (
                 isJobOwner && interactiveLease ? (
-                  <LeasePanel dict={dict} ownerId={currentUser?.user_id} job={job} onChanged={onRefresh} />
+                  <LeasePanel dict={dict} ownerId={currentUser?.user_id} job={job} nodes={[node]} onNotice={setActionNotice} onChanged={onRefresh} />
                 ) : isJobOwner ? (
                   <>
                     <div className="grid grid-cols-2 gap-2">

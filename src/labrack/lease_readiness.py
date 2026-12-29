@@ -29,8 +29,18 @@ def ready_port(uid, lease_id, job_id):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(0.15)
         conn.connect(_address(uid, lease_id, job_id))
-        if _peer_uid(conn) == uid and conn.recv(1) == b"1":
+        if _peer_uid(conn) != uid:
+            return None
+        reply = conn.recv(16)
+        if reply == b"1":
             return _port(uid)
+        if reply.startswith(b"1:"):
+            try:
+                parsed = int(reply[2:].decode("ascii"))
+            except ValueError:
+                return None
+            if 20000 <= parsed < 30000:
+                return parsed
     return None
 
 
@@ -47,11 +57,15 @@ def _serve(agent_uid, lease_id, job_id):
                         if _peer_uid(conn) != agent_uid:
                             continue
                         status = session_runtime.read_status(lease_id, job_id)
-                        ready = (
-                            status["jupyter_status"] == "ready"
-                            and status["jupyter_url"] == f"http://localhost:{_port(os.getuid())}"
-                        )
-                        conn.sendall(b"1" if ready else b"0")
+                        url = status.get("jupyter_url") or ""
+                        ready_value = None
+                        if status["jupyter_status"] == "ready" and url.startswith("http://localhost:"):
+                            raw_port = url.removeprefix("http://localhost:").rstrip("/")
+                            if raw_port.isdecimal():
+                                parsed = int(raw_port)
+                                if 20000 <= parsed < 30000:
+                                    ready_value = parsed
+                        conn.sendall(f"1:{ready_value}".encode("ascii") if ready_value else b"0")
                     except (OSError, KeyError, TypeError, ValueError):
                         continue
     except OSError:

@@ -235,3 +235,229 @@ def test_admin_inbox_and_owner_binding(client):
     assert client.post(path + "/release", headers=owner, json={
         "expected_version": running["version"],
     }).json()["state"] == "released"
+
+
+def test_incremental_lease_extension_api_contract_and_optional_reason(client):
+    owner = identity(client)
+    admin = identity(client, "alice_w1")
+    # Create a 60-minute dev GPU lease and start it on node-1
+    created = client.post(
+        API,
+        headers={**owner, "Idempotency-Key": "create-dev-ext"},
+        json={"node_id": "node-1", "gpu_count": 1, "duration_minutes": 60},
+    )
+    assert created.status_code == 202, created.text
+    lease = created.json()
+    client.app.state.slurm.start_job("node-1", lease["job_id"], allocated_gpu_indices=[0])
+    running = client.get(f"{API}/{lease['lease_id']}", headers=owner).json()
+    assert running["state"] == "running" and running["duration_minutes"] == 60
+    ext_url = f"{API}/{lease['lease_id']}/extensions"
+    alias_ext_url = f"{ALIAS}/{lease['lease_id']}/extensions"
+
+    # Ambiguous or missing amount payloads -> 422 INVALID_REQUEST
+    for bad_payload in (
+        {"expected_version": running["version"]},
+        {"expected_version": running["version"], "additional_minutes": 30, "total_minutes": 90},
+        {"expected_version": running["version"], "additional_minutes": None, "total_minutes": 90},
+        {"expected_version": running["version"], "additional_minutes": 0},
+        {"expected_version": running["version"], "additional_minutes": -15},
+    ):
+        resp = client.post(
+            ext_url,
+            headers={**owner, "Idempotency-Key": f"bad-{uuid4().hex}"},
+            json=bad_payload,
+        )
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["error_code"] == "INVALID_REQUEST"
+
+    # Self-service incremental extension (60 + 30 = 90 <= 120) applies immediately without reason
+    applied = client.post(
+        ext_url,
+        headers={**owner, "Idempotency-Key": "ext-self-service"},
+        json={"expected_version": running["version"], "additional_minutes": 30, "reason": "   "},
+    )
+    assert applied.status_code == 200, applied.text
+    applied_body = applied.json()
+    assert applied_body["duration_minutes"] == 90
+    assert applied_body["review_id"] is None
+
+    # Idempotent replay returns exact prior result without double-adding
+    replay = client.post(
+        alias_ext_url,
+        headers={**owner, "Idempotency-Key": "ext-self-service"},
+        json={"expected_version": running["version"], "additional_minutes": 30, "reason": "   "},
+    )
+    assert replay.status_code == 200 and replay.json() == applied_body
+
+    # Stale expected_version returns 409 STALE_VERSION without double-adding
+    stale = client.post(
+        ext_url,
+        headers={**owner, "Idempotency-Key": "ext-stale"},
+        json={"expected_version": running["version"], "additional_minutes": 30},
+    )
+    assert stale.status_code == 409 and stale.json()["error_code"] == "STALE_VERSION"
+
+    # Legacy total_minutes caller still works identically (90 -> 120)
+    legacy = client.post(
+        alias_ext_url,
+        headers={**owner, "Idempotency-Key": "ext-legacy-total"},
+        json={"expected_version": applied_body["version"], "total_minutes": 120},
+    )
+    assert legacy.status_code == 200, legacy.text
+    legacy_body = legacy.json()
+    assert legacy_body["duration_minutes"] == 120
+
+    # Adjustment still requires non-empty reason and total_minutes
+    bad_adj = client.post(
+        f"{API}/{lease['lease_id']}/adjustments",
+        headers={**admin, "Idempotency-Key": "adj-no-reason"},
+        json={"expected_version": legacy_body["version"], "total_minutes": 100},
+    )
+    assert bad_adj.status_code == 422
+
+    # Uncapped GPU priority lease extends beyond 7 days (10080m) with omitted reason
+    client.app.state.config.policy.priority_qos_max_walltime_minutes = None
+    pri_create = client.post(
+        API,
+        headers={**owner, "Idempotency-Key": "create-pri-ext"},
+        json={
+            "node_id": "node-1",
+            "gpu_count": 2,
+            "duration_minutes": 10080,
+            "reason": "Long training run",
+        },
+    )
+    # Release dev lease first so priority lease can coexist or run cleanly
+    assert client.post(
+        f"{API}/{lease['lease_id']}/release",
+        headers={**owner, "Idempotency-Key": "rel-dev-ext"},
+        json={"expected_version": legacy_body["version"]},
+    ).status_code == 200
+    if pri_create.status_code == 409:
+        pri_create = client.post(
+            API,
+            headers={**owner, "Idempotency-Key": "create-pri-ext-2"},
+            json={
+                "node_id": "node-1",
+                "gpu_count": 2,
+                "duration_minutes": 10080,
+                "reason": "Long training run",
+            },
+        )
+    assert pri_create.status_code == 202, pri_create.text
+    pri = pri_create.json()
+    approved = client.post(
+        f"{API}/{pri['lease_id']}/decisions",
+        headers={**admin, "Idempotency-Key": "approve-pri"},
+        json={"expected_version": pri["version"], "review_id": pri["review_id"], "decision": "approve"},
+    )
+    assert approved.status_code == 202, approved.text
+    pri_q = approved.json()
+    client.app.state.slurm.start_job("node-1", pri_q["job_id"], allocated_gpu_indices=[0, 1])
+    pri_run = client.get(f"{API}/{pri['lease_id']}", headers=owner).json()
+    assert pri_run["duration_minutes"] == 10080
+
+    # Request +2880m (2 days) beyond 7 days WITHOUT a reason -> 202 pending review
+    pending_ext = client.post(
+        f"{API}/{pri['lease_id']}/extensions",
+        headers={**owner, "Idempotency-Key": "ext-beyond-7d"},
+        json={"expected_version": pri_run["version"], "additional_minutes": 2880},
+    )
+    assert pending_ext.status_code == 202, pending_ext.text
+    pending_body = pending_ext.json()
+    assert pending_body["review_kind"] == "extension"
+    assert pending_body["total_minutes"] == 12960
+    assert pending_body["requested_additional_minutes"] == 2880
+    assert pending_body.get("review_reason") is None
+
+    # Admin notification includes +2880m and 12960m, and omits blank reason
+    admin_inbox = client.get("/api/v1/inbox", headers=admin).json()["messages"]
+    ext_card = next(
+        m for m in admin_inbox
+        if m["action_payload"].get("type") == "lease.review_requested"
+        and m["action_payload"].get("lease_id") == pri["lease_id"]
+        and m["action_payload"]["data"].get("review_kind") == "extension"
+    )
+    assert "+2880m" in ext_card["body"] and "12960m" in ext_card["body"]
+    assert ext_card["action_payload"]["data"]["reason"] is None
+
+    # Approving updates Slurm TimeLimit to 12960 and subsequent extension adds from 12960
+    decided = client.post(
+        f"{API}/{pri['lease_id']}/decisions",
+        headers={**admin, "Idempotency-Key": "approve-ext-1"},
+        json={
+            "expected_version": pending_body["version"],
+            "review_id": pending_body["review_id"],
+            "decision": "approve",
+        },
+    )
+    assert decided.status_code == 200, decided.text
+    after_approve = decided.json()
+    assert after_approve["duration_minutes"] == 12960
+    assert after_approve["review_id"] is None
+
+    # Second extension with an explicit note adds on top of 12960 -> 13080
+    second_ext = client.post(
+        f"{API}/{pri['lease_id']}/extensions",
+        headers={**owner, "Idempotency-Key": "ext-second"},
+        json={
+            "expected_version": after_approve["version"],
+            "additional_minutes": 120,
+            "reason": "Final evaluation epoch",
+        },
+    )
+    assert second_ext.status_code == 202, second_ext.text
+    second_body = second_ext.json()
+    assert second_body["total_minutes"] == 13080
+    assert second_body["requested_additional_minutes"] == 120
+    assert second_body["review_reason"] == "Final evaluation epoch"
+
+    # Deny still requires reason
+    assert client.post(
+        f"{API}/{pri['lease_id']}/decisions",
+        headers={**admin, "Idempotency-Key": "deny-no-reason"},
+        json={
+            "expected_version": second_body["version"],
+            "review_id": second_body["review_id"],
+            "decision": "deny",
+        },
+    ).status_code == 422
+
+    # Finite policy cap rejects extension exceeding cap with 422 LIMIT_EXCEEDED
+    denied = client.post(
+        f"{API}/{pri['lease_id']}/decisions",
+        headers={**admin, "Idempotency-Key": "deny-with-reason"},
+        json={
+            "expected_version": second_body["version"],
+            "review_id": second_body["review_id"],
+            "decision": "deny",
+            "reason": "Queue busy",
+        },
+    ).json()
+    client.app.state.config.policy.priority_qos_max_walltime_minutes = 13000
+    capped = client.post(
+        f"{API}/{pri['lease_id']}/extensions",
+        headers={**owner, "Idempotency-Key": "ext-over-cap"},
+        json={"expected_version": denied["version"], "additional_minutes": 60},
+    )
+    assert capped.status_code == 422 and capped.json()["error_code"] == "LIMIT_EXCEEDED"
+
+
+def test_cpu_only_incremental_extension_enforces_partition_cap(client):
+    owner = identity(client)
+    created = client.post(
+        API,
+        headers={**owner, "Idempotency-Key": "create-cpu-ext"},
+        json={"node_id": "node-1", "gpu_count": 0, "cpu_only": True, "duration_minutes": 60},
+    )
+    assert created.status_code == 202, created.text
+    lease = created.json()
+    client.app.state.slurm.start_job("node-1", lease["job_id"], allocated_gpu_indices=[])
+    running = client.get(f"{API}/{lease['lease_id']}", headers=owner).json()
+    cap = client.app.state.config.get_node("node-1").cpu_partition_max_walltime_minutes
+    over = client.post(
+        f"{API}/{lease['lease_id']}/extensions",
+        headers={**owner, "Idempotency-Key": "cpu-over-cap"},
+        json={"expected_version": running["version"], "additional_minutes": cap},
+    )
+    assert over.status_code == 422 and over.json()["error_code"] == "LIMIT_EXCEEDED"

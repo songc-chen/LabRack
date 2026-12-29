@@ -16,6 +16,7 @@ class LeaseCommand(BaseModel):
     lease_id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
     tag: str
     job_id: str | None = Field(default=None, pattern=r"^[0-9]+$")
+    created_at: str | None = None
     submitted_at: str | None = None
     earliest_start: str | None = None
     gpu_count: int = Field(ge=0)

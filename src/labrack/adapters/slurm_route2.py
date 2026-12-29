@@ -942,6 +942,7 @@ class Route2SlurmAdapter:
             else (lambda node_id, argv: _default_local_runner(node_id, argv, timeout))
         )
         self._discovered_slurm_nodes: Dict[str, str] = {}
+        self._coexistence_cache: Dict[str, Tuple[datetime, bool]] = {}
         if http_client is not None:
             self._client = http_client
             self._owns_client = False
@@ -980,6 +981,41 @@ class Route2SlurmAdapter:
 
     def lease_observe(self, record: dict) -> dict | None:
         return self._lease_action("observe", record)
+
+    def lease_reconcile(self, record: dict) -> list[dict]:
+        result = self._lease_action("reconcile", record)
+        if not isinstance(result, list):
+            raise AdapterError("Invalid lease reconcile response")
+        return result
+
+    def supports_interactive_coexistence(self, node_id: str) -> bool:
+        """Fail-closed mixed-version gate for interactive coexistence on a target node."""
+        from labrack.node_agent import detect_interactive_coexistence
+
+        node = self._require_node(node_id)
+        if node.interactive_coexistence is not None:
+            return bool(node.interactive_coexistence)
+        if not node.agent_url:
+            return detect_interactive_coexistence(node)
+        now = self._clock()
+        cached = self._coexistence_cache.get(node_id)
+        if cached is not None and 0.0 <= (now - cached[0]).total_seconds() < 30.0:
+            return cached[1]
+        url = node.agent_url.rstrip("/") + "/slurm/lease/capabilities"
+        headers: Dict[str, str] = {"Accept": "application/json"}
+        token = self._resolve_agent_token(node)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        supported = False
+        try:
+            resp = self._client.get(url, headers=headers)
+            if resp.status_code == 200:
+                payload = resp.json()
+                supported = isinstance(payload, dict) and payload.get("interactive_coexistence") is True
+        except (httpx.HTTPError, ValueError):
+            supported = False
+        self._coexistence_cache[node_id] = (now, supported)
+        return supported
 
     def lease_activity(self, record: dict) -> dict | None:
         return self._lease_action("activity", record)

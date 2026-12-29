@@ -3,23 +3,72 @@
 --   1. C2 (Shared host RAM on CR_Core 'main'): rejects explicit --mem, --mem=0,
 --      --mem-per-cpu, --mem-per-gpu (job_desc.mem_per_tres), and direct API
 --      memory requests on GPU jobs.
---   2. C1 (Interactive allocations): enforces 1 active/pending interactive
---      allocation per owner across dev and priority QOS tiers using slurm.jobs
---      plus a lightweight 2-second per-UID in-memory debounce to close Slurm
---      23.11.10's 1-second time_t _update_jobs_global cache race.
+--   2. C1 / Interactive coexistence (policy coexist-v1): enforces at most one
+--      active/pending self-service dev interactive allocation AND at most one
+--      active/pending reviewed priority interactive allocation per owner on
+--      this workstation. Self-service dev is admitted while priority waits
+--      (PENDING), refused once priority is RUNNING, and never disturbed once
+--      admitted. Priority batch jobs (batch_flag == 1 without LabRack lease
+--      identity) are unaffected. Temporarily held priority-promotion jobs
+--      (--hold --qos=dev with labrack:lease:* tag) occupy the priority class
+--      so promotion neither consumes the dev class nor conflicts with itself.
 --
 -- IMPORTANT (Slurm 23.11.10): slurm.ESLURM_INVALID_JOB_SUBMIT is nil in Lua
 -- (which coerces to 0 / SLURM_SUCCESS). Always return slurm.ERROR (-1).
 
+local INTERACTIVE_POLICY = "coexist-v1"
 local GPU_PARTITION = "main"
 local DEBOUNCE_SECONDS = 2
 local MAX_SELF_SERVICE_MINUTES = 120
 local MAX_SELF_SERVICE_GPUS = 1
+local LEASE_JOB_NAME = "labrack-interactive"
+local LEASE_TAG_PREFIX = "labrack:lease:"
+local LEGACY_LEASE_TAG = "labrack:interactive"
 
 local recent_interactive_admit = {}
 
 local function present(value)
     return value ~= nil and value ~= ""
+end
+
+local function is_lease_tag(comment)
+    if not present(comment) then
+        return false
+    end
+    local s = tostring(comment)
+    return s:sub(1, #LEASE_TAG_PREFIX) == LEASE_TAG_PREFIX
+end
+
+local function is_labrack_interactive_identity(name, comment)
+    if name ~= LEASE_JOB_NAME or not present(comment) then
+        return false
+    end
+    local s = tostring(comment)
+    return s == LEGACY_LEASE_TAG or is_lease_tag(s)
+end
+
+local function is_existing_interactive(j)
+    if j.batch_flag == 0 then
+        return true
+    end
+    return is_labrack_interactive_identity(j.name, j.comment)
+end
+
+local function interactive_class(qos, priority, name, comment, is_batch)
+    if qos == "priority" then
+        return "priority"
+    end
+    -- Only non-batch allocations (labrack-allocate / slurm_allocate_resources, batch_flag == 0)
+    -- submitted held on dev with a labrack:lease:* tag belong to the priority promotion path.
+    -- Held sbatch scripts stay in dev so renaming a pending batch script cannot bypass admission.
+    if qos == "dev" and not is_batch and priority ~= nil and priority == 0
+        and name == LEASE_JOB_NAME and is_lease_tag(comment) then
+        return "priority"
+    end
+    if qos == "dev" then
+        return "dev"
+    end
+    return nil
 end
 
 local function has_explicit_mem(job_desc)
@@ -65,6 +114,35 @@ local function requested_gpus(job_desc)
     return parse_gpu_count(job_desc.tres_per_task)
 end
 
+local function check_interactive_conflicts(owner_uid, incoming_class, skip_job_id)
+    if slurm.jobs == nil then
+        return nil
+    end
+    local skip_key = skip_job_id ~= nil and tostring(skip_job_id) or nil
+    for jid, j in pairs(slurm.jobs) do
+        if (skip_key == nil or tostring(jid) ~= skip_key) and j.user_id == owner_uid then
+            local st = (j.job_state or 99) % 256
+            if (st == 0 or st == 1) and is_existing_interactive(j) then
+                local existing_class = interactive_class(
+                    j.qos or "", j.priority, j.name, j.comment, j.batch_flag ~= 0
+                )
+                if existing_class == incoming_class then
+                    local shown_qos = present(j.qos) and j.qos or incoming_class
+                    return "[LabRack] You already have an active or pending " .. incoming_class
+                        .. " interactive allocation (Job " .. tostring(jid) .. ", QOS " .. shown_qos
+                        .. "). Release it or rejoin with `lab dev`."
+                end
+                if incoming_class == "dev" and existing_class == "priority" and st == 1 then
+                    return "[LabRack] Your priority interactive allocation (Job " .. tostring(jid)
+                        .. ", QOS priority) is already running. Reconnect with `lab dev` or release "
+                        .. "it before starting a new dev allocation."
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function slurm_job_submit(job_desc, part_list, submit_uid)
     local part = present(job_desc.partition) and job_desc.partition or GPU_PARTITION
 
@@ -78,13 +156,13 @@ function slurm_job_submit(job_desc, part_list, submit_uid)
         return slurm.ERROR
     end
 
-    -- Batch jobs (non-empty script) pass through without interactive slot limits.
+    -- Batch jobs (non-empty script without LabRack interactive identity) pass through.
     local has_script = present(job_desc.script)
-    if has_script then
+    if has_script and not is_labrack_interactive_identity(job_desc.name, job_desc.comment) then
         return slurm.SUCCESS
     end
 
-    -- C1: Interactive allocations (salloc, standalone srun, slurm_allocate_resources)
+    -- C1: Interactive allocations (salloc, standalone srun, slurm_allocate_resources, tagged lease)
     local owner_uid = job_desc.user_id
     if owner_uid == nil or owner_uid == slurm.NO_VAL then
         owner_uid = submit_uid
@@ -100,11 +178,18 @@ function slurm_job_submit(job_desc, part_list, submit_uid)
         )
         return slurm.ERROR
     end
-    local is_held = (job_desc.priority ~= nil and job_desc.priority == 0)
 
-    -- Enforce self-service bounds on dev (0-1 GPU and <= 120 minutes) unless held
-    -- for immediate post-approval admin promotion.
-    if qos == "dev" and not is_held then
+    local incoming_class = interactive_class(
+        qos, job_desc.priority, job_desc.name, job_desc.comment, has_script
+    )
+    if incoming_class == nil then
+        incoming_class = "dev"
+    end
+
+    -- Enforce self-service bounds on dev (0-1 GPU and <= 120 minutes). Held
+    -- labrack:lease:* allocations submitted for immediate admin promotion belong
+    -- to the priority class and are promoted before release.
+    if incoming_class == "dev" then
         local gpus = requested_gpus(job_desc)
         local tlim = job_desc.time_limit
         if gpus > MAX_SELF_SERVICE_GPUS or (tlim ~= nil and tlim ~= slurm.NO_VAL and tlim > MAX_SELF_SERVICE_MINUTES) then
@@ -117,9 +202,10 @@ function slurm_job_submit(job_desc, part_list, submit_uid)
         end
     end
 
-    -- 1) Lightweight 2-second in-memory debounce for same-second submission races
+    -- 1) Lightweight 2-second per-class in-memory debounce for same-class races
     local now = os.time()
-    local last = recent_interactive_admit[owner_uid]
+    local debounce_key = tostring(owner_uid) .. ":" .. incoming_class
+    local last = recent_interactive_admit[debounce_key]
     if last ~= nil and (now - last) <= DEBOUNCE_SECONDS then
         slurm.log_user(
             "[LabRack] Another interactive allocation request is already in flight for your account. "
@@ -128,30 +214,56 @@ function slurm_job_submit(job_desc, part_list, submit_uid)
         return slurm.ERROR
     end
 
-    -- 2) Cross-QOS 1-slot check across dev and priority via slurm.jobs
-    if slurm.jobs ~= nil then
-        for jid, j in pairs(slurm.jobs) do
-            if j.user_id == owner_uid then
-                local st = (j.job_state or 99) % 256
-                local jqos = j.qos or ""
-                if (st == 0 or st == 1) and (jqos == "dev" or jqos == "priority") then
-                    slurm.log_user(
-                        "[LabRack] You already have an active or pending interactive allocation (Job "
-                        .. tostring(jid) .. ", QOS " .. jqos .. "). Release it or rejoin with `lab dev`."
-                    )
-                    return slurm.ERROR
-                end
-            end
-        end
+    -- 2) Per-class coexistence admission check via slurm.jobs
+    local conflict = check_interactive_conflicts(owner_uid, incoming_class, nil)
+    if conflict ~= nil then
+        slurm.log_user(conflict)
+        return slurm.ERROR
     end
 
-    recent_interactive_admit[owner_uid] = now
+    recent_interactive_admit[debounce_key] = now
     return slurm.SUCCESS
 end
 
 function slurm_job_modify(job_desc, job_rec, part_list, modify_uid)
+    if job_rec == nil or not is_existing_interactive(job_rec) then
+        return slurm.SUCCESS
+    end
+    local owner_uid = job_rec.user_id
+    local new_qos = present(job_desc.qos) and job_desc.qos or (job_rec.qos or "")
+
+    -- Promoting a held interactive allocation to priority must not conflict with itself
+    -- or consume the dev class, while still enforcing 1 active priority interactive lease.
+    if new_qos == "priority" and (job_rec.qos or "") ~= "priority" then
+        local conflict = check_interactive_conflicts(owner_uid, "priority", job_rec.job_id)
+        if conflict ~= nil then
+            slurm.log_user(conflict)
+            return slurm.ERROR
+        end
+        return slurm.SUCCESS
+    end
+
+    -- Releasing a held interactive allocation without promoting it to priority must
+    -- satisfy dev admission rules (prevents native `salloc --hold` bypass).
+    local was_held = (job_rec.priority ~= nil and job_rec.priority == 0)
+    local releasing = (
+        job_desc.priority ~= nil
+        and job_desc.priority ~= 0
+        and job_desc.priority ~= slurm.NO_VAL
+    )
+    if was_held and releasing and new_qos == "dev" then
+        local conflict = check_interactive_conflicts(owner_uid, "dev", job_rec.job_id)
+        if conflict ~= nil then
+            slurm.log_user(conflict)
+            return slurm.ERROR
+        end
+    end
+
     return slurm.SUCCESS
 end
 
-slurm.log_info("labrack job_submit/lua loaded (shared-ram=%s, debounce=%ds)", GPU_PARTITION, DEBOUNCE_SECONDS)
+slurm.log_info(
+    "labrack job_submit/lua loaded (shared-ram=%s, debounce=%ds, policy=%s)",
+    GPU_PARTITION, DEBOUNCE_SECONDS, INTERACTIVE_POLICY
+)
 return slurm.SUCCESS

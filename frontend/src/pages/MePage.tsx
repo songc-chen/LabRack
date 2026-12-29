@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Bot,
@@ -68,6 +68,7 @@ import {
   type SwapStatus,
 } from "@/api/swapsClient";
 import { CompletedHistoryCard } from "@/components/CompletedHistoryCard";
+import { LeaseExtensionForm } from "@/components/ExtensionForm";
 import { LaunchJobModal } from "@/components/LaunchJobModal";
 import { LeasePanel } from "@/components/LeasePanel";
 import { PairingCard } from "@/components/PairingCard";
@@ -81,7 +82,7 @@ import { ProgressBar } from "@/components/ui/progress-bar";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { InfoTooltip, SimpleTooltip } from "@/components/ui/tooltip";
 import type { Dictionary, Locale } from "@/i18n/dictionary";
-import { leaseCopy, leaseEventTitle } from "@/i18n/leases";
+import { formatLeaseEventDetail, leaseCopy, leaseEventTitle } from "@/i18n/leases";
 import { cn } from "@/lib/utils";
 import type {
   FleetStatusResponse,
@@ -283,31 +284,37 @@ function JobCommandLine({
 
 function LeaseBannerStrip({
   lease,
+  node,
+  hasSiblingRunningOnNode = false,
   dict,
   locale,
   onChanged,
 }: {
   lease: LeaseView;
+  node?: NodeStatusView | null;
+  hasSiblingRunningOnNode?: boolean;
   dict: Dictionary;
   locale: Locale;
   onChanged: () => void;
 }) {
   const copy = leaseCopy(dict);
   const [action, setAction] = useState<"release" | "extension" | null>(null);
-  const [minutes, setMinutes] = useState("");
-  const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [copiedSsh, setCopiedSsh] = useState(false);
 
   const isRunning = lease.state === "running" && !lease.stale;
+  const isVerificationPending = lease.state === "submitting" && lease.stale;
+  const leaseClass = lease.lease_class ?? (lease.qos === "priority" ? "priority" : "dev");
   const jupyter =
     lease.jupyter_status === "ready" && !lease.stale
       ? safeLoopbackUrl(lease.jupyter_url)
       : null;
 
-  const statusText =
-    lease.state === "running"
+  const statusText = isVerificationPending
+    ? copy.verificationPending
+    : lease.state === "running"
       ? copy.running
       : lease.state === "queued"
         ? copy.queued
@@ -318,6 +325,11 @@ function LeaseBannerStrip({
             : lease.state === "releasing"
               ? copy.releasing
               : lease.state;
+
+  const connectCommand =
+    hasSiblingRunningOnNode
+      ? `lab dev --lease ${lease.lease_id}`
+      : lease.ssh ?? null;
 
   const endsLabel = lease.ends_at
     ? new Date(lease.ends_at).toLocaleTimeString(locale === "zh" ? "zh-CN" : "en-US", {
@@ -335,10 +347,10 @@ function LeaseBannerStrip({
     if (busy) return;
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
       await writeLease(payload, lease, kind);
       setAction(null);
-      setReason("");
       onChanged();
     } catch (err) {
       setError(formatJobError(err, copy.failure));
@@ -346,19 +358,6 @@ function LeaseBannerStrip({
     } finally {
       setBusy(false);
     }
-  }
-
-  function handleExtend(e: FormEvent) {
-    e.preventDefault();
-    const total = Number(minutes);
-    if (!Number.isInteger(total) || total <= lease.duration_minutes) {
-      setError(copy.invalid);
-      return;
-    }
-    void mutate("extensions", {
-      total_minutes: total,
-      ...(reason.trim() && { reason: reason.trim() }),
-    });
   }
 
   return (
@@ -384,12 +383,19 @@ function LeaseBannerStrip({
               #{lease.job_id}
             </strong>
           )}
+          <code className="text-[11px] text-text-tertiary">
+            {lease.lease_id.slice(0, 8)}
+          </code>
+          <Pill tone={leaseClass === "priority" ? "purple" : "teal"} size="sm">
+            {leaseClass === "priority" ? copy.classPriority : copy.classDev}
+          </Pill>
           <Pill tone={isRunning ? "teal" : "amber"} size="sm">
             {statusText}
           </Pill>
           <span className="font-mono text-[12px] text-text-secondary">
             {lease.node_id} ·{" "}
-            {lease.gpu_count > 0 ? `${lease.gpu_count} GPU` : copy.cpu}
+            {lease.gpu_count > 0 ? `${lease.gpu_count} GPU` : copy.cpu} ·{" "}
+            {formatMinutes(lease.duration_minutes)}
           </span>
         </div>
         {endsLabel && remainingMin !== null && (
@@ -401,13 +407,27 @@ function LeaseBannerStrip({
         )}
       </div>
 
+      {isVerificationPending && (
+        <p className="m-0 text-[12px] text-tone-amber">
+          {copy.verificationPendingBody}
+        </p>
+      )}
+
+      {lease.wait_reason && !isRunning && (
+        <span className="text-[12px] text-text-secondary">
+          {lease.wait_reason === "future_start"
+            ? `${copy.start}: ${formatShortDateTime(lease.earliest_start, locale)}`
+            : lease.wait_reason}
+        </span>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2.5">
-          {lease.state === "running" && lease.ssh && !lease.stale && (
+          {lease.state === "running" && connectCommand && !lease.stale && (
             <button
               type="button"
               onClick={() => {
-                void copyToClipboard(lease.ssh!).then((ok) => {
+                void copyToClipboard(connectCommand).then((ok) => {
                   if (!ok) return;
                   setCopiedSsh(true);
                   window.setTimeout(() => setCopiedSsh(false), 1500);
@@ -415,7 +435,7 @@ function LeaseBannerStrip({
               }}
               className="inline-flex items-center gap-1.5 rounded-[7px] border border-hairline bg-surface px-2 py-0.5 font-mono text-[12px] text-foreground transition-colors hover:border-strong"
             >
-              <span>{lease.ssh}</span>
+              <span>{connectCommand}</span>
               {copiedSsh ? (
                 <Check size={11.5} className="text-tone-green" aria-hidden="true" />
               ) : (
@@ -446,8 +466,8 @@ function LeaseBannerStrip({
                 className="h-7 text-[12px]"
                 disabled={busy}
                 onClick={() => {
-                  setMinutes("");
-                  setReason("");
+                  setError(null);
+                  setNotice(null);
                   setAction("extension");
                 }}
               >
@@ -495,47 +515,31 @@ function LeaseBannerStrip({
         )}
       </div>
 
-      {action === "extension" && !lease.stale && (
-        <form
-          onSubmit={handleExtend}
-          className="grid gap-2 border-t border-hairline pt-2.5 sm:grid-cols-[1fr_1fr_auto] sm:items-end"
+      {notice && (
+        <div
+          className="flex items-center gap-2 rounded-[10px] bg-tone-green-soft px-3 py-2 text-[12.5px] font-[550] text-tone-green"
+          role="status"
         >
-          <label className="grid gap-1 text-[11.5px] font-semibold text-text-secondary">
-            {copy.total}
-            <Input
-              type="number"
-              className="h-8 text-[12px]"
-              min={lease.duration_minutes + 1}
-              value={minutes}
-              required
-              onChange={(e) => setMinutes(e.target.value)}
-            />
-          </label>
-          <label className="grid gap-1 text-[11.5px] font-semibold text-text-secondary">
-            {copy.approvalReason}
-            <Input
-              className="h-8 text-[12px]"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              required={Number(minutes) > 120 || lease.gpu_count > 1}
-            />
-          </label>
-          <div className="flex items-center gap-1.5">
-            <Button type="submit" size="sm" className="h-8 text-[12px]" disabled={busy}>
-              {copy.extendRequest}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-8 text-[12px]"
-              disabled={busy}
-              onClick={() => setAction(null)}
-            >
-              {copy.cancel}
-            </Button>
-          </div>
-        </form>
+          <Check size={15} aria-hidden="true" className="shrink-0" />
+          <span>{notice}</span>
+        </div>
+      )}
+
+      {action === "extension" && !lease.stale && (
+        <div className="border-t border-hairline pt-2.5">
+          <LeaseExtensionForm
+            lease={lease}
+            node={node}
+            dict={dict}
+            onCancel={() => setAction(null)}
+            onSubmitted={(message) => {
+              setAction(null);
+              setNotice(message);
+              onChanged();
+            }}
+            onRefresh={onChanged}
+          />
+        </div>
       )}
 
       {error && (
@@ -1543,19 +1547,36 @@ export function MePage({
               </div>
             </div>
 
-            {jobFilter !== "pending" &&
-              activeUserLeases.map((lease) => (
-                <LeaseBannerStrip
-                  key={lease.lease_id}
-                  lease={lease}
-                  dict={dict}
-                  locale={locale}
-                  onChanged={() => {
-                    void loadJobsAndLeases(true);
-                    onJobsChanged();
-                  }}
-                />
-              ))}
+            {activeUserLeases
+              .filter((lease) =>
+                jobFilter === "all"
+                  ? true
+                  : jobFilter === "running"
+                    ? lease.state === "running"
+                    : lease.state !== "running",
+              )
+              .map((lease) => {
+                const runningCountOnNode = activeUserLeases.filter(
+                  (item) =>
+                    item.node_id === lease.node_id &&
+                    item.state === "running" &&
+                    !item.stale,
+                ).length;
+                return (
+                  <LeaseBannerStrip
+                    key={lease.lease_id}
+                    lease={lease}
+                    node={nodeById.get(lease.node_id)}
+                    hasSiblingRunningOnNode={runningCountOnNode > 1}
+                    dict={dict}
+                    locale={locale}
+                    onChanged={() => {
+                      void loadJobsAndLeases(true);
+                      onJobsChanged();
+                    }}
+                  />
+                );
+              })}
 
             {loadingJobs && totalActiveCount === 0 ? (
               <EmptyState>{dict.drawerLoadingDiagnostics}</EmptyState>
@@ -2013,7 +2034,7 @@ export function MePage({
                       </div>
 
                       <p className="m-0 text-[12px] leading-[1.45] text-text-secondary">
-                        {msg.body}
+                        {(leaseId ? formatLeaseEventDetail(dict, payload) : null) ?? msg.body}
                       </p>
 
                       {swapReason && (
@@ -2026,6 +2047,7 @@ export function MePage({
                         <LeasePanel
                           dict={dict}
                           ownerId={user?.user_id}
+                          nodes={effectiveFleet?.nodes}
                           leaseId={leaseId}
                           onChanged={() => {
                             void loadInboxAndSwaps();

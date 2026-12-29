@@ -110,12 +110,25 @@ class Versioned(Input):
 
 
 class Extension(Versioned):
+    additional_minutes: Positive | None = None
+    total_minutes: Positive | None = None
+    reason: str | None = None
+
+    @model_validator(mode="after")
+    def check_extension_amount(self):
+        if (self.additional_minutes is None) == (self.total_minutes is None):
+            raise ValueError("Specify exactly one of additional_minutes or total_minutes")
+        return self
+
+
+class Adjustment(Versioned):
     total_minutes: Positive
-    reason: Text | None = None
-
-
-class Adjustment(Extension):
     reason: Text
+
+
+class Recovery(Versioned):
+    reason: Text
+    resolution: Literal["auto", "rebind", "reopen"] = "auto"
 
 
 class ExtensionGrant(Input):
@@ -145,7 +158,7 @@ def _execute(
 ) -> JSONResponse:
     state = request.app.state
     admin = auth.is_admin and auth.scope != "agent"
-    if operation in {"decisions", "adjustments"} and not admin:
+    if operation in {"decisions", "adjustments", "recover"} and not admin:
         return _error(403, "ADMIN_REQUIRED")
     if (
         operation == "create"
@@ -200,3 +213,8 @@ def adjust(request: Request, auth: AdminCaller, key: Key, lease_id: str, payload
 @router.post("/{lease_id}/release")
 def release(request: Request, auth: Caller, key: Key, lease_id: str, payload: Versioned):
     return _execute(request, auth, "release", lease_id, payload, key)
+
+
+@router.post("/{lease_id}/recover")
+def recover(request: Request, auth: AdminCaller, key: Key, lease_id: str, payload: Recovery):
+    return _execute(request, auth, "recover", lease_id, payload, key)
