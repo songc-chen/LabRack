@@ -19,6 +19,7 @@ import { submitPriorityRequest } from "@/api/adminClient";
 import { fetchJobDetail } from "@/api/client";
 import { cancelJob } from "@/api/jobsClient";
 import { LeasePanel } from "@/components/LeasePanel";
+import { ExtensionForm } from "@/components/ExtensionForm";
 import { leaseCopy } from "@/i18n/leases";
 import { voluntaryYieldJob } from "@/api/swapsClient";
 import { CurrentUserContext, gpuStatePillMeta } from "@/components/WorkstationCard";
@@ -34,6 +35,7 @@ import {
 } from "@/components/ui/sheet";
 import type { Dictionary } from "@/i18n/dictionary";
 import { cn } from "@/lib/utils";
+import { exactDuration } from "@/utils/extension";
 import type {
   AuthMeResponse,
   DrawerSelection,
@@ -48,7 +50,6 @@ import {
   copyToClipboard,
   formatClockTime,
   formatEtaWindow,
-  formatMinutes,
 } from "@/utils/format";
 import {
   formatCoreRanges,
@@ -243,6 +244,7 @@ export function DetailDrawer({
   );
   const interactiveLease = job?.badges.includes("Interactive Lease");
   const isPendingJob = job?.state === "pending";
+  const canRequestTime = isPendingJob || job?.state === "running";
   const walltimeOnly = !isPendingJob || requestKind === "walltime";
   const isRunningJob = job?.state === "running" || job?.state === "starting";
   const isActiveJob = Boolean(
@@ -318,6 +320,7 @@ export function DetailDrawer({
 
   const handleSubmitPriority = async (e: FormEvent) => {
     e.preventDefault();
+    const form = e.currentTarget;
     if (!job || actionBusy) return;
     const cleanReason = priorityReason.trim();
     if (!cleanReason) {
@@ -327,10 +330,7 @@ export function DetailDrawer({
     const parsedWall = requestedWalltime.trim()
       ? Number(requestedWalltime.trim())
       : null;
-    if (
-      (walltimeOnly && parsedWall === null) ||
-      (parsedWall !== null && (!Number.isInteger(parsedWall) || parsedWall < 1))
-    ) {
+    if (parsedWall !== null && (!Number.isInteger(parsedWall) || parsedWall < 1)) {
       setActionError(dict.drawerWalltimeError);
       return;
     }
@@ -342,16 +342,18 @@ export function DetailDrawer({
       const created = await submitPriorityRequest({
         node_id: node.node_id,
         job_id: job.job_id,
-        requested_qos: walltimeOnly ? null : "priority",
+        requested_qos: "priority",
         requested_walltime_minutes: parsedWall,
         reason: cleanReason,
       });
+      if (!form.isConnected) return;
       setPriorityFormOpen(false);
       setPriorityReason("");
       setRequestedWalltime("");
       setActionNotice(`Request ${created.request_id} sent to admin inbox.`);
       onRefresh?.();
     } catch (err) {
+      if (!form.isConnected) return;
       setActionError(
         err instanceof Error ? err.message : "Failed to submit request",
       );
@@ -576,8 +578,8 @@ export function DetailDrawer({
                     {dict.drawerElapsedWalltime}
                   </span>
                   <span className="text-[13.5px] font-semibold text-foreground">
-                    {formatMinutes(job.elapsed_minutes)} /{" "}
-                    {formatMinutes(job.walltime_limit_minutes)}
+                    {exactDuration(job.elapsed_minutes, dict.locale)} /{" "}
+                    {job.walltime_limit_is_finite === false ? "—" : exactDuration(job.walltime_limit_minutes, dict.locale)}
                   </span>
                 </div>
                 {isRunningJob && (
@@ -894,7 +896,7 @@ export function DetailDrawer({
                       )}
 
                       {/* Own active job: Walltime Extension (running) or Priority / Walltime (pending) */}
-                      {isActiveJob && (
+                      {canRequestTime && (
                         <Button
                           type="button"
                           variant="secondary"
@@ -902,6 +904,7 @@ export function DetailDrawer({
                           disabled={actionBusy}
                           onClick={() => {
                             setRequestKind(isPendingJob ? "priority" : "walltime");
+                            setActionNotice(null);
                             setPriorityFormOpen((prev) => !prev);
                             setConfirmAction(null);
                             setActionError(null);
@@ -973,14 +976,11 @@ export function DetailDrawer({
                       </div>
                     )}
 
-                    {priorityFormOpen && (
-                      <form
-                        className="flex flex-col gap-2.5 rounded-[10px] border border-hairline bg-surface p-3"
-                        onSubmit={(e) => void handleSubmitPriority(e)}
-                      >
-                        <strong className="text-[12.5px] text-foreground">
-                          {isPendingJob ? dict.drawerPriorityFormTitle : dict.actionWalltimeExtension}
-                        </strong>
+                    {priorityFormOpen && canRequestTime && (
+                      <div className="flex flex-col gap-2.5 rounded-[10px] border border-hairline bg-surface p-3">
+                        {!walltimeOnly && (
+                          <strong className="text-[12.5px] text-foreground">{dict.drawerPriorityFormTitle}</strong>
+                        )}
                         {isPendingJob && (
                           <div className="flex flex-col gap-1">
                             <span className="text-[12px] font-semibold text-text-secondary">
@@ -988,7 +988,7 @@ export function DetailDrawer({
                             </span>
                             <SegmentedControl
                               value={requestKind}
-                              onChange={setRequestKind}
+                              onChange={(kind) => { setRequestKind(kind); setActionError(null); }}
                               ariaLabel={dict.drawerRequestedQosLabel}
                               options={[
                                 {
@@ -1004,57 +1004,72 @@ export function DetailDrawer({
                           </div>
                         )}
 
-                        <label className="flex flex-col gap-1">
-                          <span className="text-[12px] font-semibold text-text-secondary">
-                            {walltimeOnly ? dict.drawerTotalWalltimeLabel : dict.drawerRequestedWalltimeLabel}
-                          </span>
-                          <Input
-                            type="number"
-                            min={1}
-                            className="tabular-nums"
-                            value={requestedWalltime}
-                            required={walltimeOnly}
-                            placeholder={walltimeOnly ? "1440" : ""}
-                            onChange={(e) =>
-                              setRequestedWalltime(e.target.value)
-                            }
+                        {walltimeOnly ? (
+                          <ExtensionForm
+                            key={node.node_id + ":" + job.job_id}
+                            job={job} node={node} dict={dict} onRefresh={onRefresh}
+                            onCancel={() => setPriorityFormOpen(false)}
+                            onSubmitted={(message) => {
+                              setPriorityFormOpen(false);
+                              setPriorityReason("");
+                              setRequestedWalltime("");
+                              setActionNotice(message);
+                              onRefresh?.();
+                            }}
                           />
-                        </label>
+                        ) : (
+                          <form key={node.node_id + ":" + job.job_id} className="flex flex-col gap-2.5" onSubmit={handleSubmitPriority}>
+                            <label className="flex flex-col gap-1">
+                              <span className="text-[12px] font-semibold text-text-secondary">
+                                {dict.drawerRequestedWalltimeLabel}
+                              </span>
+                              <Input
+                                type="number"
+                                min={1}
+                                className="tabular-nums"
+                                value={requestedWalltime}
+                                onChange={(e) =>
+                                  setRequestedWalltime(e.target.value)
+                                }
+                              />
+                            </label>
 
-                        <label className="flex flex-col gap-1">
-                          <span className="text-[12px] font-semibold text-text-secondary">
-                            {dict.drawerReason}
-                          </span>
-                          <Input
-                            type="text"
-                            maxLength={500}
-                            value={priorityReason}
-                            placeholder={dict.drawerRequestReasonPlaceholder}
-                            onChange={(e) => setPriorityReason(e.target.value)}
-                          />
-                        </label>
+                            <label className="flex flex-col gap-1">
+                              <span className="text-[12px] font-semibold text-text-secondary">
+                                {dict.drawerReason}
+                              </span>
+                              <Input
+                                type="text"
+                                maxLength={500}
+                                value={priorityReason}
+                                placeholder={dict.drawerRequestReasonPlaceholder}
+                                onChange={(e) => setPriorityReason(e.target.value)}
+                              />
+                            </label>
 
-                        <div className="flex flex-wrap gap-2">
-                          <Button
-                            type="submit"
-                            size="sm"
-                            disabled={actionBusy || !priorityReason.trim()}
-                          >
-                            {actionBusy
-                              ? dict.drawerSubmitting
-                              : dict.drawerSubmitRequest}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="secondary"
-                            size="sm"
-                            disabled={actionBusy}
-                            onClick={() => setPriorityFormOpen(false)}
-                          >
-                            {dict.drawerCancelAction}
-                          </Button>
-                        </div>
-                      </form>
+                            <div className="flex flex-wrap gap-2">
+                              <Button
+                                type="submit"
+                                size="sm"
+                                disabled={actionBusy || !priorityReason.trim()}
+                              >
+                                {actionBusy
+                                  ? dict.drawerSubmitting
+                                  : dict.drawerSubmitRequest}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                disabled={actionBusy}
+                                onClick={() => setPriorityFormOpen(false)}
+                              >
+                                {dict.drawerCancelAction}
+                              </Button>
+                            </div>
+                          </form>
+                        )}
+                      </div>
                     )}
                   </>
                 ) : myEligibleSwapRequester && onOpenSwap ? (

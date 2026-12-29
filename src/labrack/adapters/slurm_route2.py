@@ -270,6 +270,15 @@ def _parse_slurm_duration_minutes(raw: str, *, minimum: int = 0) -> int:
     return max(minimum, total)
 
 
+def _has_finite_limit(raw: str) -> bool:
+    """Only measured limits can be extended, never legacy display fallbacks."""
+    text = raw.strip()
+    return bool(
+        re.fullmatch(r"(?:\d+-)?\d+(?::[0-5]\d){0,2}", text)
+        and _parse_slurm_duration_minutes(text) > 0
+    )
+
+
 def _parse_slurm_datetime(raw: str) -> Optional[datetime]:
     cleaned = raw.strip()
     if not cleaned or cleaned.lower() in {"unknown", "n/a", "none", "(null)"}:
@@ -1780,6 +1789,7 @@ class Route2SlurmAdapter:
                     walltime_limit_minutes=_parse_slurm_duration_minutes(
                         timelimit, minimum=1
                     ),
+                    walltime_limit_is_finite=_has_finite_limit(timelimit),
                     elapsed_minutes=_parse_slurm_duration_minutes(elapsed, minimum=0),
                     submitted_at=submitted_at,
                     started_at=started_at,
@@ -2524,6 +2534,7 @@ class Route2SlurmAdapter:
             cpus=max(1, cpus),
             mem_gb=mem_gb if mem_gb > 0.0 else 1.0,
             walltime_limit_minutes=walltime_minutes,
+            walltime_limit_is_finite=_has_finite_limit(parts[8]),
             elapsed_minutes=elapsed_minutes,
             submitted_at=submitted_at,
             started_at=started_at,
@@ -2811,6 +2822,7 @@ class Route2SlurmAdapter:
             walltime_limit_minutes=_parse_slurm_duration_minutes(
                 kv.get("TimeLimit", ""), minimum=1
             ),
+            walltime_limit_is_finite=_has_finite_limit(kv.get("TimeLimit", "")),
             elapsed_minutes=_parse_slurm_duration_minutes(
                 kv.get("RunTime", ""), minimum=0
             ),

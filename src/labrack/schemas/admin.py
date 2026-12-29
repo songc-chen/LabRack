@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from labrack.models import PublicJobView
 
@@ -16,13 +16,27 @@ class PriorityRequestCreate(BaseModel):
     node_id: str = Field(min_length=1)
     job_id: str = Field(min_length=1)
     requested_walltime_minutes: Optional[int] = Field(default=None, ge=1)
+    additional_minutes: Optional[int] = Field(default=None, strict=True, ge=1)
+    expected_walltime_minutes: Optional[int] = Field(default=None, strict=True, ge=1)
     # Preserve priority-only clients that omit both fields.
     requested_qos: Optional[Literal["priority", "long"]] = Field(
         default_factory=lambda data: (
-            "priority" if data.get("requested_walltime_minutes") is None else None
+            "priority"
+            if data.get("requested_walltime_minutes") is None and data.get("additional_minutes") is None
+            else None
         )
     )
-    reason: str = Field(min_length=1, max_length=500)
+    reason: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def check_extension(self) -> "PriorityRequestCreate":
+        if (self.additional_minutes is None) != (self.expected_walltime_minutes is None):
+            raise ValueError("Extra time requires the current time limit and the increase.")
+        if self.additional_minutes is not None and (
+            self.requested_walltime_minutes is not None or self.requested_qos is not None
+        ):
+            raise ValueError("Request extra time separately from an absolute limit or priority.")
+        return self
 
 
 class AdminRequestView(BaseModel):
@@ -36,6 +50,7 @@ class AdminRequestView(BaseModel):
     job_id: Optional[str] = None
     requested_qos: Optional[str] = None
     requested_walltime_minutes: Optional[int] = None
+    original_walltime_minutes: Optional[int] = None
     collaborators: List[str] = Field(default_factory=list)
     gpu_count: Optional[int] = None
     whole_node: bool = False

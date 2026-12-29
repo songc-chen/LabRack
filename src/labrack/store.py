@@ -190,6 +190,7 @@ class AdminRequestRecord:
     created_reservation_name: Optional[str]
     created_at: datetime
     reviewed_at: Optional[datetime] = None
+    original_walltime_minutes: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -408,6 +409,7 @@ CREATE TABLE IF NOT EXISTS admin_requests (
     job_id TEXT,
     requested_qos TEXT,
     requested_walltime_minutes INTEGER,
+    original_walltime_minutes INTEGER,
     collaborators_json TEXT NOT NULL,
     gpu_count INTEGER,
     whole_node INTEGER NOT NULL DEFAULT 0,
@@ -594,6 +596,12 @@ class OperationalStore:
             raise
 
     def _run_migrations(self) -> None:
+        if not any(
+            row["name"] == "original_walltime_minutes"
+            for row in self._conn.execute("PRAGMA table_info(admin_requests)")
+        ):
+            self._conn.execute("ALTER TABLE admin_requests ADD COLUMN original_walltime_minutes INTEGER")
+
         # Preserve legacy token and Inbox readers, including revoked and acted rows.
         self._conn.execute(
             "UPDATE auth_tokens SET scope='agent' WHERE scope='admin_agent' "
@@ -1752,6 +1760,7 @@ class OperationalStore:
             job_id=row["job_id"],
             requested_qos=row["requested_qos"],
             requested_walltime_minutes=row["requested_walltime_minutes"],
+            original_walltime_minutes=row["original_walltime_minutes"],
             collaborators=json.loads(row["collaborators_json"]),
             gpu_count=row["gpu_count"],
             whole_node=bool(row["whole_node"]),
@@ -1769,6 +1778,18 @@ class OperationalStore:
 
     def create_admin_request(self, record: AdminRequestRecord) -> AdminRequestRecord:
         with self._lock, self._conn:
+            if record.kind == "walltime" and record.original_walltime_minutes is not None:
+                pending = self._conn.execute(
+                    """SELECT * FROM admin_requests WHERE status = 'pending'
+                       AND kind = 'walltime' AND requester_user_id = ? AND node_id = ? AND job_id = ?
+                       AND original_walltime_minutes = ? AND requested_walltime_minutes = ?
+                       AND reason = ?""",
+                    (record.requester_user_id, record.node_id, record.job_id,
+                     record.original_walltime_minutes, record.requested_walltime_minutes,
+                     record.reason),
+                ).fetchone()
+                if pending is not None:
+                    return self._row_to_admin_request(pending)
             self._conn.execute(
                 """
                 INSERT INTO admin_requests (
@@ -1776,8 +1797,8 @@ class OperationalStore:
                     requested_qos, requested_walltime_minutes, collaborators_json,
                     gpu_count, whole_node, start_time, end_time, duration_hours,
                     reason, status, reviewed_by, review_note,
-                    created_reservation_name, created_at, reviewed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_reservation_name, created_at, reviewed_at, original_walltime_minutes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.request_id,
@@ -1800,6 +1821,7 @@ class OperationalStore:
                     record.created_reservation_name,
                     _to_iso(record.created_at),
                     _to_iso(record.reviewed_at) if record.reviewed_at else None,
+                    record.original_walltime_minutes,
                 ),
             )
         return record

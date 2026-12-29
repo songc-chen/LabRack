@@ -123,6 +123,7 @@ export interface PublicJobView {
   requested_mem_gb: number;
   enforceable_limit: EnforceableResourceLimit | null;
   walltime_limit_minutes: number;
+  walltime_limit_is_finite?: boolean;
   elapsed_minutes: number;
   remaining_minutes: number | null;
   submitted_at: string;
@@ -207,6 +208,8 @@ export interface NodeStatusView {
   cpu_partition_max_cpus: number | null;
   cpu_partition_max_mem_gb: number | null;
   cpu_partition_max_walltime_minutes: number;
+  long_qos_max_walltime_minutes?: number | null;
+  priority_qos_max_walltime_minutes?: number | null;
   host_resources: HostResourceBreakdown;
   gpus: GpuSlotView[];
   running_jobs: PublicJobView[];
@@ -672,13 +675,21 @@ export type AdminRequestStatus =
   | "declined"
   | "cancelled";
 
-export interface PriorityRequestPayload {
+export type PriorityRequestPayload = {
   node_id: string;
   job_id: string;
+  reason?: string;
+} & ({
   requested_qos?: "priority" | "long" | null;
   requested_walltime_minutes?: number | null;
-  reason: string;
-}
+  additional_minutes?: never;
+  expected_walltime_minutes?: never;
+} | {
+  requested_qos?: null;
+  requested_walltime_minutes?: never;
+  additional_minutes: number;
+  expected_walltime_minutes: number;
+});
 
 export interface AdminRequestView {
   request_id: string;
@@ -689,6 +700,7 @@ export interface AdminRequestView {
   job_id: string | null;
   requested_qos: string | null;
   requested_walltime_minutes: number | null;
+  original_walltime_minutes?: number | null;
   collaborators: string[];
   gpu_count: number | null;
   whole_node: boolean;

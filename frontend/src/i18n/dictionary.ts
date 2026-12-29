@@ -307,11 +307,26 @@ export interface Dictionary {
   badgeYieldedRequeued: string;
   actionPriority: string;
   actionPriorityPendingOpt: string;
-  drawerTotalWalltimeLabel: string;
+  extensionTitle: string;
+  extensionUnit: string;
+  extensionCustom: string;
+  extensionNoLimit: string;
+  durationSuffixes: [string, string, string];
+  drawerPriorityFormTitle: string;
+  extensionUnits: (amount: number) => Record<"h" | "d" | "m", string>;
+  extensionDeadline: string;
+  extensionTotal: string;
+  extensionNote: string;
+  extensionOptional: string;
+  extensionCancel: string;
+  extensionInvalid: string;
+  extensionMax: (value: string) => string;
+  extensionUnavailable: string;
+  extensionChanged: string;
+  extensionPending: (value: string, total: string) => string;
   drawerWalltimeError: string;
   actionCancel: string;
   actionReleaseEarly: string;
-  drawerPriorityFormTitle: string;
   drawerRequestedQosLabel: string;
   drawerRequestedWalltimeLabel: string;
   drawerRequestReasonPlaceholder: string;
@@ -954,15 +969,32 @@ const en: Dictionary = {
   actionYieldRequeue: "Yield & Re-queue",
   actionSwap: "Request Swap",
   actionRequestHandover: "Request Handover (#0)",
-  actionWalltimeExtension: "Extend Walltime",
+  actionWalltimeExtension: "Request extra time",
   badgeYieldedRequeued: "Yielded & re-queued",
   actionPriority: "Priority / Walltime",
   actionPriorityPendingOpt: "Priority QOS",
-  drawerTotalWalltimeLabel: "New total time limit (minutes)",
+  extensionTitle: "Request extra time",
+  extensionUnit: "Time unit",
+  extensionCustom: "Custom",
+  extensionNoLimit: "This job has no known finite time limit to extend.",
+  durationSuffixes: ["d", "h", "m"],
+  drawerPriorityFormTitle: "Request Priority QOS or Extended Walltime",
+  extensionUnits: (amount) => amount === 1
+    ? { h: "hour", d: "day", m: "minute" }
+    : { h: "hours", d: "days", m: "minutes" },
+  extensionDeadline: "Deadline if approved",
+  extensionTotal: "Total if approved",
+  extensionNote: "Note",
+  extensionOptional: "Optional",
+  extensionCancel: "Cancel",
+  extensionInvalid: "Enter at least one whole minute, e.g. 1h30m.",
+  extensionMax: (value) => `You can add up to ${value}.`,
+  extensionUnavailable: "This job is already at its time limit cap.",
+  extensionChanged: "The time limit changed. Review the updated preview and submit again.",
+  extensionPending: (value, total) => `+${value} requested (total ${total}). The current limit applies until approval.`,
   drawerWalltimeError: "Enter a whole number of at least 1 minute.",
   actionCancel: "Cancel Job",
   actionReleaseEarly: "Release Early",
-  drawerPriorityFormTitle: "Request Priority QOS or Extended Walltime",
   drawerRequestedQosLabel: "Request type",
   drawerRequestedWalltimeLabel: "Requested Walltime (minutes, optional)",
   drawerRequestReasonPlaceholder: "Reason (e.g. paper deadline or >72h run)…",
@@ -1659,15 +1691,30 @@ const zh: Dictionary = {
   actionYieldRequeue: "存盘让位并顺延",
   actionSwap: "申请换位",
   actionRequestHandover: "申请运行中交接 (#0)",
-  actionWalltimeExtension: "申请延长时长",
+  actionWalltimeExtension: "申请延期",
   badgeYieldedRequeued: "已让位顺延",
   actionPriority: "高优 / 延长时长",
   actionPriorityPendingOpt: "高优 QOS (Priority)",
-  drawerTotalWalltimeLabel: "新的总时限（分钟）",
+  extensionTitle: "申请延长运行时间",
+  extensionUnit: "时间单位",
+  extensionCustom: "自定义",
+  extensionNoLimit: "任务不限时或时限未知，无法延期。",
+  durationSuffixes: [" 天", " 小时", " 分钟"],
+  drawerPriorityFormTitle: "申请高优 QOS 或延长运行时间",
+  extensionUnits: () => ({ h: "小时", d: "天", m: "分钟" }),
+  extensionDeadline: "获批后截止时间",
+  extensionTotal: "获批后总时长",
+  extensionNote: "说明",
+  extensionOptional: "选填",
+  extensionCancel: "取消",
+  extensionInvalid: "请填写至少 1 分钟的时长，精确到分钟，例如 1小时30分钟。",
+  extensionMax: (value) => `最多还可延长 ${value}。`,
+  extensionUnavailable: "已达到时长上限，无法继续延期。",
+  extensionChanged: "任务时限已变化，请核对最新预览后重新提交。",
+  extensionPending: (value, total) => `已申请延长 ${value}，获批后总时长为 ${total}。审批通过前仍按原时限运行。`,
   drawerWalltimeError: "请输入大于等于 1 的整数分钟数。",
   actionCancel: "取消任务",
   actionReleaseEarly: "提前释放",
-  drawerPriorityFormTitle: "申请高优 QOS 或延长运行时间",
   drawerRequestedQosLabel: "申请类型",
   drawerRequestedWalltimeLabel: "申请时长（分钟，可选）",
   drawerRequestReasonPlaceholder: "请填写原因（例如：论文截稿冲刺或长周期训练）…",

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { exactDuration } from "@/utils/extension";
 import {
   AlertTriangle,
   CalendarClock,
@@ -222,6 +223,12 @@ function buildRequestSpec(req: AdminRequestView, lang: "en" | "zh"): string {
   const parts: string[] = [];
   if (req.kind === "priority") parts.push("QOS → priority");
   if (req.requested_walltime_minutes != null) {
+    if (req.kind === "walltime" && req.original_walltime_minutes != null &&
+        req.requested_walltime_minutes > req.original_walltime_minutes) {
+      const base = req.original_walltime_minutes;
+      const total = req.requested_walltime_minutes;
+      return `+${exactDuration(total - base, lang)} · ${exactDuration(base, lang)} → ${exactDuration(total, lang)}`;
+    }
     parts.push(
       `${lang === "zh" ? "总时限" : "TimeLimit"} → ${formatUsageMinutes(req.requested_walltime_minutes)}`,
     );

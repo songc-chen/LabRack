@@ -101,6 +101,7 @@ class RawSlurmJob(BaseModel):
     cpus: int = Field(default=1, ge=1)
     mem_gb: float = Field(default=1.0, gt=0.0)
     walltime_limit_minutes: int = Field(default=60, ge=1)
+    walltime_limit_is_finite: bool = True
     elapsed_minutes: int = Field(default=0, ge=0)
     submitted_at: datetime
     started_at: Optional[datetime] = None
@@ -379,6 +380,7 @@ class PublicJobView(BaseModel):
     requested_mem_gb: float
     enforceable_limit: Optional[EnforceableResourceLimit] = None
     walltime_limit_minutes: int
+    walltime_limit_is_finite: bool = True
     elapsed_minutes: int
     remaining_minutes: Optional[int] = None
     submitted_at: datetime
@@ -469,6 +471,8 @@ class NodeStatusView(BaseModel):
     cpu_partition_max_cpus: Optional[int] = None
     cpu_partition_max_mem_gb: Optional[float] = None
     cpu_partition_max_walltime_minutes: int = 1440
+    long_qos_max_walltime_minutes: Optional[int] = None
+    priority_qos_max_walltime_minutes: Optional[int] = None
     dev_qos_max_walltime_minutes: int = 120
     host_resources: HostResourceBreakdown
     gpus: List[GpuSlotView]

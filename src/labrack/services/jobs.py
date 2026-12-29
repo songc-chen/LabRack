@@ -1347,6 +1347,7 @@ class JobsService:
                 raw.enforced_limit if normalized in _ACTIVE_RUNNING_STATES else None
             ),
             walltime_limit_minutes=raw.walltime_limit_minutes,
+            walltime_limit_is_finite=raw.walltime_limit_is_finite,
             elapsed_minutes=raw.elapsed_minutes,
             remaining_minutes=remaining_minutes,
             submitted_at=raw.submitted_at,

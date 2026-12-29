@@ -6,6 +6,8 @@ import logging
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
+from functools import wraps
+from threading import Lock
 from typing import Callable, Dict, List, Optional
 
 from labrack.adapters.ports import (
@@ -15,6 +17,7 @@ from labrack.adapters.ports import (
     SlurmCommandError,
 )
 from labrack.config import HelperConfig, NodeConfig
+from labrack.duration import format_minutes
 from labrack.identity import DirectoryUserEntry, IdentityResolver
 from labrack.models import (
     PublicJobView,
@@ -65,6 +68,9 @@ def _ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+_MAX_SLURM_MINUTES = 2**32 - 2
+
+
 class AdminValidationError(ValueError):
     """Raised when a request or control command fails validation (HTTP 400)."""
 
@@ -89,6 +95,27 @@ class AdminUnavailableError(RuntimeError):
     """Raised when the target workstation's Slurm adapter is unreachable (HTTP 503)."""
 
 
+def _serialize_decision(method):
+    """Keep the pending check and Slurm write together in the single Hub worker."""
+
+    @wraps(method)
+    def decide(self, *args, **kwargs):
+        with self._decision_lock:
+            return method(self, *args, **kwargs)
+
+    return decide
+
+
+def _walltime_summary(record: AdminRequestRecord) -> str:
+    total = record.requested_walltime_minutes
+    original = record.original_walltime_minutes
+    if total is None:
+        return ""
+    if original is None or total <= original:
+        return f"TimeLimit → {total}m"
+    return f"+{format_minutes(total - original)}, {format_minutes(original)} → {format_minutes(total)}"
+
+
 class AdminService:
     """Manages priority/walltime exceptions, drain, emergency controls, and audits."""
 
@@ -103,6 +130,7 @@ class AdminService:
         clock: ClockFn = _utc_now,
     ) -> None:
         self._config = config
+        self._decision_lock = Lock()
         self._slurm = slurm
         self._store = store
         self._notifications = notifications
@@ -118,7 +146,7 @@ class AdminService:
     ) -> AdminRequestView:
         node = self._require_node(req.node_id)
         reason = req.reason.strip()
-        if not reason:
+        if req.requested_qos == "priority" and not reason:
             raise AdminValidationError("A non-empty reason is required.")
 
         raw_job = self._fetch_job_or_404(node.node_id, req.job_id)
@@ -148,11 +176,17 @@ class AdminService:
             )
 
         kind = "priority" if req.requested_qos == "priority" else "walltime"
-        self._validate_walltime(kind, req.requested_walltime_minutes)
+        minutes = req.requested_walltime_minutes
+        if (minutes is not None or req.additional_minutes is not None) and not raw_job.walltime_limit_is_finite:
+            raise AdminValidationError("Cannot change an unlimited or unknown job time limit.")
+        if req.additional_minutes is not None:
+            if req.expected_walltime_minutes != raw_job.walltime_limit_minutes:
+                raise AdminConflictError("The time limit changed. Refresh and review the new deadline.")
+            minutes = raw_job.walltime_limit_minutes + req.additional_minutes
+        self._validate_walltime(kind, minutes, raw_job)
         if (
             kind == "walltime" and normalized_state == "running"
-            and req.requested_walltime_minutes is not None
-            and req.requested_walltime_minutes <= raw_job.walltime_limit_minutes
+            and minutes is not None and minutes <= raw_job.walltime_limit_minutes
         ):
             raise AdminValidationError(
                 f"Request more than the current limit of {raw_job.walltime_limit_minutes}m."
@@ -167,7 +201,8 @@ class AdminService:
             node_id=node.node_id,
             job_id=raw_job.job_id,
             requested_qos="priority" if kind == "priority" else None,
-            requested_walltime_minutes=req.requested_walltime_minutes,
+            requested_walltime_minutes=minutes,
+            original_walltime_minutes=raw_job.walltime_limit_minutes if minutes is not None else None,
             collaborators=[],
             gpu_count=raw_job.gpu_count,
             whole_node=False,
@@ -182,13 +217,15 @@ class AdminService:
             created_at=now,
             reviewed_at=None,
         )
-        self._store.create_admin_request(record)
+        saved = self._store.create_admin_request(record)
+        if saved.request_id != request_id:
+            return self._to_request_view(saved)
 
         requester_ref = self._identity.resolve_user_ref(actor_user_id)
         requester_name = requester_ref.display_name if requester_ref else actor_user_id
         target = "Priority QOS" if kind == "priority" else "Walltime"
-        if req.requested_walltime_minutes is not None:
-            target += f" (TimeLimit → {req.requested_walltime_minutes}m)"
+        if minutes is not None:
+            target += f" ({_walltime_summary(record)})"
         for admin in self._identity.list_admins():
             self._notifications.send_private_notification(
                 recipient_user_id=admin.user_id,
@@ -199,7 +236,8 @@ class AdminService:
                 ),
                 body=(
                     f"{requester_name} requested {target} "
-                    f"for job #{raw_job.job_id} on {node.display_name}. Reason: {reason}"
+                    f"for job #{raw_job.job_id} on {node.display_name}."
+                    + (f" Reason: {reason}" if reason else "")
                 ),
                 deep_link="/admin",
                 action_payload={
@@ -332,6 +370,7 @@ class AdminService:
     # Approve / Decline Requests
     # ------------------------------------------------------------------
 
+    @_serialize_decision
     def approve_request(
         self,
         admin_user_id: str,
@@ -362,7 +401,7 @@ class AdminService:
             "Exclusive Reservations have been retired; use Interactive Leases instead."
         )
 
-    def _validate_walltime(self, kind: str, minutes: Optional[int]) -> None:
+    def _validate_walltime(self, kind: str, minutes: Optional[int], job: RawSlurmJob) -> None:
         if minutes is None:
             if kind == "walltime":
                 raise AdminValidationError("Specify the target walltime in minutes.")
@@ -370,9 +409,14 @@ class AdminService:
         policy = self._config.policy
         maximum = (
             policy.priority_qos_max_walltime_minutes
-            if kind == "priority"
+            if kind == "priority" or job.qos == "priority"
             else policy.long_qos_max_walltime_minutes
         )
+        if kind == "walltime" and job.gpu_count == 0:
+            cpu_cap = self._require_node(job.node_id).cpu_partition_max_walltime_minutes
+            maximum = min(maximum, cpu_cap) if maximum is not None else cpu_cap
+        if minutes > _MAX_SLURM_MINUTES:
+            raise AdminValidationError("Time limit exceeds the Slurm minute range.")
         if minutes < 1 or (maximum is not None and minutes > maximum):
             if maximum is not None:
                 raise AdminValidationError(f"Requested walltime must be between 1 and {maximum}m.")
@@ -404,7 +448,28 @@ class AdminService:
                 f"Cannot approve {record.kind} for a job in state {raw_job.raw_state}."
             )
         minutes = record.requested_walltime_minutes
-        self._validate_walltime(record.kind, minutes)
+        owner = self._identity.resolve(record.node_id, raw_job.local_username)
+        if owner.user_id != record.requester_user_id:
+            raise AdminConflictError("The job owner changed. Decline this outdated request.")
+        if minutes is not None and not raw_job.walltime_limit_is_finite:
+            raise AdminConflictError("The job time limit is now unlimited or unknown.")
+        if (
+            minutes is not None and record.original_walltime_minutes is None
+            and minutes < raw_job.walltime_limit_minutes
+        ):
+            raise AdminConflictError(
+                "This legacy request would shorten the job without a recorded original limit. "
+                "Decline it and ask the owner to confirm a new request."
+            )
+        if (
+            record.original_walltime_minutes is not None
+            and record.original_walltime_minutes != raw_job.walltime_limit_minutes
+        ):
+            raise AdminConflictError(
+                f"The limit changed to {raw_job.walltime_limit_minutes}m. "
+                "Decline this request and ask the owner to confirm a new extension."
+            )
+        self._validate_walltime(record.kind, minutes, raw_job)
         if (
             record.kind == "walltime" and normalized_state == "running"
             and minutes is not None and minutes <= raw_job.walltime_limit_minutes
@@ -457,6 +522,7 @@ class AdminService:
                 "requester_user_id": record.requester_user_id,
                 "applied_qos": target_qos or raw_job.qos,
                 "requested_walltime_minutes": record.requested_walltime_minutes,
+                "original_walltime_minutes": record.original_walltime_minutes,
             },
             created_at=now,
         )
@@ -469,7 +535,7 @@ class AdminService:
                 f"Your {record.kind} request for job #{record.job_id} on {record.node_id} "
                 f"was approved (QOS: {target_qos or raw_job.qos}"
                 + (
-                    f", walltime: {record.requested_walltime_minutes}m"
+                    f", walltime: {_walltime_summary(record)}"
                     if record.requested_walltime_minutes is not None
                     else ""
                 )
@@ -496,6 +562,7 @@ class AdminService:
         )
         return self._to_request_view(updated)
 
+    @_serialize_decision
     def decline_request(
         self,
         admin_user_id: str,
@@ -542,7 +609,9 @@ class AdminService:
             title=f"Declined: {record.kind} request on {record.node_id}",
             body=(
                 f"Your {record.kind} request ({record.request_id}) on {record.node_id} "
-                f"was declined." + (f" Reason: {note}" if note else "")
+                f"was declined."
+                + (f" Requested: {_walltime_summary(record)}." if record.original_walltime_minutes else "")
+                + (f" Reason: {note}" if note else "")
             ),
             deep_link="/inbox",
             action_payload={
@@ -1119,6 +1188,7 @@ class AdminService:
             job_id=record.job_id,
             requested_qos=record.requested_qos,
             requested_walltime_minutes=record.requested_walltime_minutes,
+            original_walltime_minutes=record.original_walltime_minutes,
             collaborators=list(record.collaborators),
             gpu_count=record.gpu_count,
             whole_node=record.whole_node,
@@ -1173,6 +1243,7 @@ class AdminService:
             requested_mem_gb=raw.mem_gb,
             enforceable_limit=raw.enforced_limit,
             walltime_limit_minutes=raw.walltime_limit_minutes,
+            walltime_limit_is_finite=raw.walltime_limit_is_finite,
             elapsed_minutes=raw.elapsed_minutes,
             remaining_minutes=remaining_minutes,
             submitted_at=raw.submitted_at,

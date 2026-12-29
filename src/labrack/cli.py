@@ -29,12 +29,14 @@ from labrack.client import (
 from labrack.commands_coord import register_coord_commands
 from labrack.commands_dev import add_dev_parser, handle_dev
 from labrack.commands_mcp import add_mcp_parser, ensure_cli_auth, handle_mcp
+from labrack.duration import format_minutes
 
 ClientFactory = Callable[[Optional[str], Optional[str]], LabApiClient]
 SubprocessRunner = Callable[[List[str]], int]
 SubcommandRegistrar = Callable[[argparse._SubParsersAction], None]
 
 _EXTRA_REGISTRARS: List[SubcommandRegistrar] = []
+_COMPACT_DURATION = re.compile(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?", re.IGNORECASE)
 
 
 def register_command_group(registrar: SubcommandRegistrar) -> None:
@@ -70,9 +72,7 @@ def parse_walltime(raw: str) -> int:
         return total
 
     # Compact duration tokens: e.g. 2d, 12h, 30m, 1h30m
-    token_match = re.fullmatch(
-        r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?", text
-    )
+    token_match = _COMPACT_DURATION.fullmatch(text)
     if token_match and any(token_match.groups()):
         days = int(token_match.group(1) or 0)
         hours = int(token_match.group(2) or 0)
@@ -673,9 +673,13 @@ def _handle_request(
     sub = getattr(args, "request_cmd", None)
     if sub in ("priority", "walltime", "long"):
         walltime_minutes: Optional[int] = None
-        if getattr(args, "walltime", None):
+        extra = getattr(args, "add", None)
+        if extra is not None and not _COMPACT_DURATION.fullmatch(extra.strip()):
+            err.write("Error: Specify extra time with units, e.g. --add 1h30m or --add 7d.\n")
+            return 1
+        if extra is not None or getattr(args, "walltime", None) is not None:
             try:
-                walltime_minutes = parse_walltime(args.walltime)
+                walltime_minutes = parse_walltime(extra if extra is not None else args.walltime)
             except ValueError as exc:
                 err.write(f"Error: {exc}\n")
                 return 1
@@ -690,6 +694,10 @@ def _handle_request(
             "requested_walltime_minutes": walltime_minutes,
             "reason": args.reason,
         }
+        if extra is not None:
+            job = client.get_job_detail(node_id, args.job_id)["job"]
+            payload["additional_minutes"] = payload.pop("requested_walltime_minutes")
+            payload["expected_walltime_minutes"] = job["walltime_limit_minutes"]
         res = client.submit_priority_request(payload)
         if getattr(args, "json", False):
             out.write(json.dumps(res, indent=2) + "\n")
@@ -699,6 +707,9 @@ def _handle_request(
             if res.get("requested_walltime_minutes") is not None
             else ""
         )
+        if extra is not None:
+            total = format_minutes(res["requested_walltime_minutes"])
+            wall_note = f", +{extra.strip()}, proposed total={total}"
         out.write(
             f"Submitted {sub} request {res['request_id']} for job #{res['job_id']} "
             f"on {res['node_id']} (status={res['status']}{wall_note}).\n"
@@ -1069,19 +1080,22 @@ def build_parser(
 
     for req_kind, req_help in (
         ("priority", "Request admin-approved priority QOS for a queued job"),
-        ("walltime", "Request a new total time limit for a pending or running job"),
+        ("walltime", "Request extra time or a new total for a pending or running job"),
         ("long", "Alias for walltime"),
     ):
         rp = req_sub.add_parser(req_kind, parents=[common], help=req_help)
         rp.add_argument("job_id", help="Slurm Job ID to elevate/extend")
         rp.add_argument("--node", help="Target workstation ID (auto-detected if omitted)")
-        rp.add_argument(
+        duration = rp.add_mutually_exclusive_group(required=req_kind != "priority")
+        if req_kind != "priority":
+            duration.add_argument("--add", help="Extra time beyond the current limit (e.g. 1h30m, 7d)")
+        duration.add_argument(
             "--walltime",
-            required=req_kind != "priority",
             help="Requested total walltime (e.g. 24h, 4d, 5760m)",
         )
         rp.add_argument(
-            "--reason", required=True, help="Concise justification for administrator review"
+            "--reason", required=req_kind == "priority", default="",
+            help="Note for the reviewer (required for priority only)",
         )
         rp.add_argument("--json", action="store_true", help="Emit JSON output")
 

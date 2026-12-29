@@ -19,6 +19,7 @@ from labrack.adapters.ilink_clawbot import (
 )
 from labrack.adapters.ports import AdapterError
 from labrack.config import HelperConfig
+from labrack.duration import format_minutes
 from labrack.identity import IdentityResolver
 from labrack.models import NodeStatusView
 from labrack.schemas.admin import AdminDecisionRequest, PriorityRequestCreate
@@ -129,14 +130,7 @@ def _normalize_colloquial(text: str) -> str:
 def _format_minutes(minutes: Optional[int]) -> str:
     if minutes is None or minutes < 0:
         return "—"
-    total = int(minutes)
-    if total < 60:
-        return f"{total}m"
-    days, rem = divmod(total, 1440)
-    hours, mins = divmod(rem, 60)
-    if days > 0:
-        return f"{days}d{hours}h" if hours else f"{days}d"
-    return f"{hours}h{mins}m" if mins else f"{hours}h"
+    return format_minutes(int(minutes))
 
 
 def _format_eta(now: datetime, estimated: Optional[datetime], *, zh: bool) -> Optional[str]:
@@ -2626,8 +2620,8 @@ class WeChatClawBotService:
                 PriorityRequestCreate(
                     node_id=target_item.node_id,
                     job_id=target_item.job_id,
-                    requested_walltime_minutes=new_total,
-                    reason="Requested via WeChat",
+                    additional_minutes=delta_minutes,
+                    expected_walltime_minutes=current_limit,
                 ),
             )
         except AdminForbiddenError as exc:
@@ -2643,10 +2637,10 @@ class WeChatClawBotService:
 
         return (
             f"✅ 已提交延长时长申请：#{target_item.job_id} @ {target_item.node_id}"
-            f"（{_format_minutes(current_limit)} → {_format_minutes(new_total)}，单号 {view.request_id}），已通知管理员审批。"
+            f"（+{_format_minutes(delta_minutes)}，{_format_minutes(current_limit)} → {_format_minutes(new_total)}，单号 {view.request_id}），已通知管理员审批。"
             if zh
             else f"Submitted walltime extension request for #{target_item.job_id} @ {target_item.node_id} "
-            f"({_format_minutes(current_limit)} -> {_format_minutes(new_total)}, id {view.request_id})."
+            f"(+{_format_minutes(delta_minutes)}, {_format_minutes(current_limit)} -> {_format_minutes(new_total)}, id {view.request_id})."
         )
 
     # ------------------------------------------------------------------
@@ -2914,6 +2908,9 @@ class WeChatClawBotService:
                 kind_lbl = "优先队列" if req.kind == "priority" else "延长时长"
                 detail = (
                     f"{req.requester_user_id} · {req.node_id} #{req.job_id} · {kind_lbl}"
+                    + (f" +{_format_minutes(req.requested_walltime_minutes - req.original_walltime_minutes)}"
+                       if req.original_walltime_minutes and req.requested_walltime_minutes
+                       and req.requested_walltime_minutes > req.original_walltime_minutes else "")
                     + (
                         f" → {_format_minutes(req.requested_walltime_minutes)}"
                         if req.requested_walltime_minutes

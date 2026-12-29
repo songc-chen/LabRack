@@ -17,9 +17,13 @@ import type {
   AdminUsageWindowDays,
   AdminUsageWorkload,
   PublicJobView,
+  PriorityRequestPayload,
+  AdminRequestView,
 } from "../types/api";
 
 export type {
+  PriorityRequestPayload,
+  AdminRequestView,
   AdminMaintenanceCreateRequest,
   AdminMaintenanceDeleteResponse,
   AdminMaintenanceResponse,
@@ -51,38 +55,6 @@ export type AdminRequestStatus =
   | "approved"
   | "declined"
   | "cancelled";
-
-export interface PriorityRequestPayload {
-  node_id: string;
-  job_id: string;
-  requested_qos?: "priority" | "long" | null;
-  requested_walltime_minutes?: number | null;
-  reason: string;
-}
-
-export interface AdminRequestView {
-  request_id: string;
-  kind: AdminRequestKind;
-  requester_user_id: string;
-  requester_display_name: string | null;
-  node_id: string;
-  job_id: string | null;
-  requested_qos: string | null;
-  requested_walltime_minutes: number | null;
-  collaborators: string[];
-  gpu_count: number | null;
-  whole_node: boolean;
-  start_time: string | null;
-  end_time: string | null;
-  duration_hours: number | null;
-  reason: string;
-  status: AdminRequestStatus;
-  reviewed_by: string | null;
-  review_note: string | null;
-  created_reservation_name: string | null;
-  created_at: string;
-  reviewed_at: string | null;
-}
 
 export interface AdminDrainPreview {
   node_id: string;

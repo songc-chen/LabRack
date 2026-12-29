@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -15,6 +17,8 @@ from labrack.adapters import (
     FakeTelemetryAdapter,
     InMemoryPrivateNotifier,
 )
+from labrack.adapters.ports import AdapterError
+from labrack.adapters.slurm_route2 import Route2SlurmAdapter
 from labrack.api import create_app
 from labrack.api.routers.admin import router as admin_router
 from labrack.config import HelperConfig, UserIdentityConfig, load_config
@@ -437,6 +441,189 @@ def test_batch_walltime_uses_state_at_approval(monkeypatch, state, minutes, qos,
     updated = slurm.get_job("node-1", "101")
     assert updated.walltime_limit_minutes == (minutes if expected_calls else 720)
     assert updated.qos == ("long" if "long" in expected_calls else "normal")
+
+
+def test_legacy_walltime_record_survives_store_upgrade(tmp_path):
+    path = str(tmp_path / "requests.db")
+    OperationalStore(path).close()
+    db = sqlite3.connect(path)
+    with db:
+        db.execute("ALTER TABLE admin_requests DROP COLUMN original_walltime_minutes")
+        db.execute(
+            """INSERT INTO admin_requests
+               (request_id, kind, requester_user_id, node_id, job_id, requested_walltime_minutes,
+                collaborators_json, reason, status, created_at)
+               VALUES ('old', 'walltime', 'bob', 'node-1', '101', 1440, '[]', 'Keep', 'pending', ?)""",
+            (INITIAL_NOW.isoformat(),),
+        )
+    db.close()
+    for _ in range(2):
+        store = OperationalStore(path)
+        record = store.get_admin_request("old")
+        assert record.original_walltime_minutes is None
+        assert record.requested_walltime_minutes == 1440
+        assert record.status == "pending"
+        store.close()
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "PENDING"])
+def test_incremental_walltime_retries_and_repeated_approval(state):
+    job = RawSlurmJob(
+        node_id="node-1", job_id="101", local_username="bob", qos="long",
+        raw_state=state, walltime_limit_minutes=10000, submitted_at=INITIAL_NOW,
+    )
+    client, app, slurm, _, _, store, clock = _build_m6_harness(jobs=[job])
+    owner = _mint_token(client, clock, node_id="node-1", local_username="bob")
+    admin = _mint_token(client, clock, node_id="node-1", local_username="alice_w1")
+
+    def submit(base, extra, **fields):
+        return client.post(
+            "/api/v1/requests/priority", headers=_auth(owner),
+            json={"node_id": "node-1", "job_id": "101", "expected_walltime_minutes": base,
+                  "additional_minutes": extra, **fields},
+        )
+
+    def approve(request_id):
+        return client.post(
+            f"/api/v1/admin/requests/{request_id}/approve", headers=_auth(admin), json={},
+        )
+
+    for invalid in (0, -1, 1.5, True, None):
+        assert submit(10000, invalid).status_code == 422
+    assert submit(10000, 10, requested_walltime_minutes=11000).status_code == 422
+    assert submit(10000, 10, requested_qos="priority").status_code == 422
+    assert submit(9999, 60).status_code == 409
+    assert client.post("/api/v1/requests/priority", headers=_auth(owner), json={
+        "node_id": "node-1", "job_id": "101", "requested_qos": "priority",
+    }).status_code == 400
+    assert store.list_admin_requests() == []
+    first = submit(10000, 10080).json()
+    assert first["original_walltime_minutes"] == 10000
+    assert first["requested_walltime_minutes"] == 20080
+    assert first["reason"] == ""
+    assert submit(10000, 10080, reason="  ").json() == first
+    assert len(store.list_admin_requests()) == 1
+    competing = submit(10000, 11000).json()
+    assert approve(first["request_id"]).status_code == 200
+    assert approve(first["request_id"]).status_code == 409
+    assert approve(competing["request_id"]).status_code == 409
+    assert submit(10000, 10080).status_code == 409
+    assert slurm.get_job("node-1", "101").walltime_limit_minutes == 20080
+    second = submit(20080, 90, reason=" One more epoch ").json()
+    app.state.config.policy.long_qos_max_walltime_minutes = 20100
+    assert approve(second["request_id"]).status_code == 400
+    assert submit(20080, 30).status_code == 400
+    app.state.config.policy.long_qos_max_walltime_minutes = None
+    result = approve(second["request_id"]).json()
+    assert result["reason"] == "One more epoch"
+    assert result["requested_walltime_minutes"] == 20170
+    assert slurm.get_job("node-1", "101").walltime_limit_minutes == 20170
+    assert len([a for a in store.list_audit_log() if a.action == "walltime_request_approved"]) == 2
+    inbox = client.get("/api/v1/inbox", headers=_auth(owner)).json()["messages"]
+    assert any("+1h30m" in msg["body"] and "14d10m" in msg["body"] for msg in inbox)
+
+
+@pytest.mark.parametrize("failure", ["decline", "expired", "owner", "scheduler"])
+def test_unapplied_extensions_leave_the_limit_untouched(monkeypatch, failure):
+    job = RawSlurmJob(
+        node_id="node-1", job_id="101", local_username="bob", qos="long",
+        raw_state="RUNNING", walltime_limit_minutes=720, submitted_at=INITIAL_NOW,
+    )
+    client, _, slurm, _, _, store, clock = _build_m6_harness(jobs=[job])
+    owner = _mint_token(client, clock, node_id="node-1", local_username="bob")
+    admin = _mint_token(client, clock, node_id="node-1", local_username="alice_w1")
+    payload = {"node_id": "node-1", "job_id": "101", "expected_walltime_minutes": 720,
+               "additional_minutes": 90}
+    request_id = client.post(
+        "/api/v1/requests/priority", headers=_auth(owner), json=payload,
+    ).json()["request_id"]
+    if failure in {"expired", "owner"}:
+        changes = {"raw_state": "TIMEOUT"} if failure == "expired" else {"local_username": "alice_w1"}
+        monkeypatch.setattr(slurm, "get_job", lambda *_: job.model_copy(update=changes))
+
+    def reject(*args):
+        assert failure == "scheduler"
+        raise AdapterError("Scheduler refused the time change")
+
+    monkeypatch.setattr(slurm, "update_job_walltime", reject)
+    action = "decline" if failure == "decline" else "approve"
+    result = client.post(
+        f"/api/v1/admin/requests/{request_id}/{action}", headers=_auth(admin), json={},
+    )
+    assert result.status_code == {"decline": 200, "scheduler": 400}.get(failure, 409)
+    expected = "declined" if action == "decline" else "pending"
+    assert store.get_admin_request(request_id).status == expected
+    assert not any(a.action == "walltime_request_approved" for a in store.list_audit_log())
+    assert slurm.get_job("node-1", "101").walltime_limit_minutes == 720
+
+
+@pytest.mark.parametrize("limit", ["UNLIMITED", "N/A", "INVALID", ""])
+def test_extension_never_uses_placeholder_limits(monkeypatch, limit):
+    adapter = Route2SlurmAdapter(load_config(EXAMPLE_CONFIG_PATH), clock=lambda: INITIAL_NOW)
+
+    def parse(value):
+        detail, _ = adapter._parse_scontrol_job_line_with_presence(
+            "node-1", f"JobId=101 UserId=bob(1000) JobState=RUNNING QOS=long TresPerNode=gres/gpu:1 TimeLimit={value}",
+        )
+        summary = adapter._parse_squeue_line(
+            "node-1", f"101|bob|main|long|RUNNING|None|1|1G|{value}|01:00:00|N/A|N/A",
+        )
+        assert summary.walltime_limit_is_finite == detail.walltime_limit_is_finite
+        return detail
+
+    try:
+        finite = parse("7-00:00:00")
+        unknown = parse(limit)
+    finally:
+        adapter.close()
+    assert finite.walltime_limit_is_finite and not unknown.walltime_limit_is_finite
+    client, _, slurm, _, _, store, clock = _build_m6_harness(jobs=[finite])
+    owner = _mint_token(client, clock, node_id="node-1", local_username="bob")
+    admin = _mint_token(client, clock, node_id="node-1", local_username="alice_w1")
+    payload = {"node_id": "node-1", "job_id": "101", "expected_walltime_minutes": 10080,
+               "additional_minutes": 60}
+    request = client.post("/api/v1/requests/priority", headers=_auth(owner), json=payload).json()
+    assert request.get("requested_walltime_minutes") == 10140, request
+    monkeypatch.setattr(slurm, "get_job", lambda *_: unknown)
+    payload["expected_walltime_minutes"] = unknown.walltime_limit_minutes
+    assert client.post("/api/v1/requests/priority", headers=_auth(owner), json=payload).status_code == 400
+    result = client.post(
+        f"/api/v1/admin/requests/{request['request_id']}/approve", headers=_auth(admin), json={},
+    )
+    assert result.status_code == 409
+    assert store.get_admin_request(request["request_id"]).status == "pending"
+
+
+@pytest.mark.parametrize("qos,legacy", [(None, False), ("priority", False), (None, True)])
+def test_queued_total_cannot_overwrite_a_later_approved_increase(qos, legacy):
+    job = RawSlurmJob(
+        node_id="node-1", job_id="101", local_username="bob", raw_state="PENDING",
+        walltime_limit_minutes=60, submitted_at=INITIAL_NOW,
+    )
+    client, _, slurm, _, _, store, clock = _build_m6_harness(jobs=[job])
+    owner = _mint_token(client, clock, node_id="node-1", local_username="bob")
+    admin = _mint_token(client, clock, node_id="node-1", local_username="alice_w1")
+
+    def submit(**fields):
+        return client.post("/api/v1/requests/priority", headers=_auth(owner), json={
+            "node_id": "node-1", "job_id": "101", "reason": "Finish training", **fields,
+        }).json()["request_id"]
+
+    def approve(request_id):
+        return client.post(
+            f"/api/v1/admin/requests/{request_id}/approve", headers=_auth(admin), json={},
+        ).status_code
+
+    old = submit(requested_walltime_minutes=120, requested_qos=qos)
+    if legacy:
+        record = store.get_admin_request(old)
+        old = "before-migration"
+        store.create_admin_request(replace(record, request_id=old, original_walltime_minutes=None))
+    assert approve(submit(expected_walltime_minutes=60, additional_minutes=120)) == 200
+    assert approve(old) == 409
+    updated = slurm.get_job("node-1", "101")
+    assert updated.walltime_limit_minutes == 180
+    assert updated.qos != "priority"
 
 
 def test_running_walltime_rejects_reductions_and_reversed_approvals(monkeypatch):

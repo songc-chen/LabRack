@@ -300,6 +300,26 @@ def test_cli_request_priority_long_and_reservation_end_to_end(
         assert json.loads(output)["requested_qos"] is None
         assert json.loads(output)["requested_walltime_minutes"] == 1500
 
+        code, output, error = _run_cli(
+            app, ["request", "walltime", "502", "--add", "1h30m", "--json"], token=bob_cli,
+        )
+        assert code == 0, error
+        assert json.loads(output)["original_walltime_minutes"] == 1440
+        assert json.loads(output)["requested_walltime_minutes"] == 1530
+        assert json.loads(output)["reason"] == ""
+        code, output, error = _run_cli(
+            app, ["request", "long", "502", "--add", "7d"], token=bob_cli,
+        )
+        assert code == 0, error
+        assert "+7d" in output and "total=8d" in output and "pending" in output
+        code, _, error = _run_cli(
+            app, ["request", "walltime", "502", "--add", "7"], token=bob_cli,
+        )
+        assert code == 1 and "units" in error
+        for args in (["priority", "501"], ["walltime", "502", "--add", "1d", "--walltime", "2d"]):
+            with pytest.raises(SystemExit):
+                _run_cli(app, ["request", *args], token=bob_cli)
+
         # 3. `labrack request reservation` is retired (argparse rejects unknown subcommand)
         with pytest.raises(SystemExit):
             _run_cli(

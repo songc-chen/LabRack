@@ -1027,7 +1027,12 @@ def test_v2_zero_dead_links_extend_snooze_and_contextual_admin_approval(
         assert asyncio.run(h["wechat"].poll_once()) == 1
         ext_reply = h["transport"].sent_messages[-1].text
         assert "已提交延长时长申请" in ext_reply
+        assert "+4h" in ext_reply
         assert "#301" in ext_reply
+        extension = next(r for r in h["store"].list_admin_requests() if r.job_id == "301")
+        assert extension.original_walltime_minutes == 720
+        assert extension.requested_walltime_minutes == 960
+        assert extension.reason == ""
 
         # Admin approves contextually with bare `批` (no UUID typing).
         h["transport"].push_inbound(
